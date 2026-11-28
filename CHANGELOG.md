@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `eryx` - [0.16.4](https://github.com/eryx-org/eryx/compare/eryx-v0.16.3...eryx-v0.16.4) - 2026-11-28
+
+### Added
+- *(net)* deny HTTP rules, and 64 KiB of injected headers ([#1260](https://github.com/eryx-org/eryx/pull/1260))
+
 ## `eryx-precompile` - [0.16.3](https://github.com/eryx-org/eryx/compare/eryx-precompile-v0.16.2...eryx-precompile-v0.16.3) - 2026-11-27
 
 ### Other
