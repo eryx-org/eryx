@@ -327,6 +327,10 @@ path matches any one whole segment, such as an ID:
 `/api/dashboards/*/permissions` matches `/api/dashboards/abc/permissions` and
 anything under it, but not `/api/dashboards/permissions` or
 `/api/dashboards/a/b/permissions`. In an allow rule, `*` is just a character.
+A deny rule's queries match the raw query or the query decoded (`+` as a
+space, escapes decoded), so `type=%73ecret` can't slip past `type=secret`, and
+a query that won't decode always matches. Listing `GET` in a deny rule covers
+`HEAD` too, since servers answer `HEAD` with the `GET` handler.
 A host only deny rules match
 accepts every request none of them matches, but, like any host with rules,
 still refuses a request whose target isn't a path or an absolute URL or whose

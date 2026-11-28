@@ -728,13 +728,14 @@ message HeaderInjection {
   // method, path and query, as NetworkConfig.http_rules match), and no deny
   // rule may. A rule with only `host` set covers every request to that host.
   // At least one allow rule; the allow rules' hosts are the hosts the
-  // injection is for. Each
-  // rule's host is stricter than elsewhere: an exact name
-  // ("api.example.com"), an IP address, or "*." and a name of two labels or
-  // more ("*.example.com", its subdomains only), each optionally with ":port"
-  // to match only that port ("api.example.com:443", "[::1]:8443"). No other
-  // "*" ("*" and "*:443" are refused), since it could match a host the guest
-  // controls.
+  // injection is for. Each allow rule's host is stricter than elsewhere: an
+  // exact name ("api.example.com"), an IP address, or "*." and a name of two
+  // labels or more ("*.example.com", its subdomains only), each optionally
+  // with ":port" to match only that port ("api.example.com:443",
+  // "[::1]:8443"). No other "*" ("*" and "*:443" are refused), since it could
+  // match a host the guest controls. A deny rule's host only narrows, so it
+  // takes any host pattern. Requests a deny rule excludes don't get
+  // strip_headers applied either.
   repeated HttpRule http_rules = 2;
   // Header names dropped from every request this injection matches, without
   // being replaced: a header the server would act on alongside the injected
@@ -813,10 +814,12 @@ message HttpRule {
   // paths that way, and a "*" segment matches any one whole segment
   // ("/api/dashboards/*/permissions" matches
   // "/api/dashboards/abc/permissions/x"; in an allow rule "*" is just a
-  // character). A host only deny rules match accepts every request none
-  // of them matches whose target is a path or an absolute URL with an
-  // unambiguous path. In HeaderInjection.http_rules, a deny rule keeps the
-  // headers off the requests it matches.
+  // character). Its queries match the raw query or the query decoded ("+"
+  // as a space, escapes decoded), and any query that won't decode; listing
+  // "GET" covers "HEAD" too. A host only deny rules match accepts every
+  // request none of them matches whose target is a path or an absolute URL
+  // with an unambiguous path. In HeaderInjection.http_rules, a deny rule
+  // keeps the headers off the requests it matches.
   bool deny = 5;
 }
 

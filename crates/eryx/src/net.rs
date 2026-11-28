@@ -838,12 +838,15 @@ impl NetConfig {
 /// - A deny rule ([`HttpRule::deny`]) refuses what it matches, and wins over
 ///   every allow rule. It matches as above, except that its paths are
 ///   compared ignoring ASCII case and `;` parameters (`/Admin;x/users`
-///   matches `/admin`), since some servers route paths that way, and a `*`
+///   matches `/admin`; so does `/x/;p/admin` for `/x/admin`), since some
+///   servers route paths that way, and a `*`
 ///   segment matches any one whole segment: `/api/dashboards/*/permissions`
 ///   matches `/api/dashboards/abc/permissions/x` but not
 ///   `/api/dashboards/permissions`. (In an allow rule, `*` is just a
-///   character.) A request whose target can't be checked is refused, as
-///   with allow rules.
+///   character.) Its queries match the raw query or the query decoded (`+`
+///   as a space, escapes decoded), and any query that won't decode. Listing
+///   `GET` covers `HEAD` too, which servers answer with the `GET` handler. A
+///   request whose target can't be checked is refused, as with allow rules.
 ///
 /// ```
 /// use eryx::{HttpRule, NetConfig};
@@ -989,18 +992,40 @@ impl HttpRule {
     /// Whether this rule matches `method` on `target` by its methods, paths
     /// and queries (not its host).
     fn matches(&self, method: &str, target: &RequestTarget) -> bool {
+        if self.deny {
+            return self.deny_matches(method, target);
+        }
         let method_ok =
             self.methods.is_empty() || self.methods.iter().any(|m| m.eq_ignore_ascii_case(method));
-        let path_ok = self.paths.is_empty()
-            || if self.deny {
-                let path = fold_path(&target.path);
-                self.paths
-                    .iter()
-                    .any(|p| deny_path_is_under(&path, &fold_path(p)))
-            } else {
-                self.paths.iter().any(|p| path_is_under(&target.path, p))
-            };
+        let path_ok =
+            self.paths.is_empty() || self.paths.iter().any(|p| path_is_under(&target.path, p));
         method_ok && path_ok && self.queries.matches(&target.query)
+    }
+
+    /// [`HttpRule::matches`] for a deny rule, which errs towards matching
+    /// where a server could read the request as one it covers: `GET` covers
+    /// `HEAD`, paths are folded ([`fold_path`]), and a query matches if it
+    /// does raw or decoded, or can't be decoded, or a pattern doesn't compile.
+    fn deny_matches(&self, method: &str, target: &RequestTarget) -> bool {
+        let method_ok = self.methods.is_empty()
+            || self.methods.iter().any(|m| {
+                m.eq_ignore_ascii_case(method)
+                    || (m.eq_ignore_ascii_case("GET") && method.eq_ignore_ascii_case("HEAD"))
+            });
+        let path = fold_path(&target.path);
+        let path_ok = self.paths.is_empty()
+            || self
+                .paths
+                .iter()
+                .any(|p| deny_path_is_under(&path, &fold_path(p)));
+        let query_ok = self.queries.patterns.is_empty()
+            || match (&self.queries.compiled, decode_query(&target.query)) {
+                (Ok(regexes), Some(decoded)) => regexes
+                    .iter()
+                    .any(|re| re.is_match(&target.query) || re.is_match(&decoded)),
+                _ => true,
+            };
+        method_ok && path_ok && query_ok
     }
 }
 
@@ -1100,13 +1125,42 @@ pub(crate) fn request_matches_rules(
 }
 
 /// `path` as a deny rule compares it: ASCII lowercase, without each
-/// segment's `;` parameters.
+/// segment's `;` parameters, and without the empty segments that leaves
+/// inside it (a server that strips `/a/;x/b` to `/a//b` may collapse that to
+/// `/a/b`). A trailing empty segment (a trailing `/`) stays.
 fn fold_path(path: &str) -> String {
-    path.split('/')
+    let segments: Vec<&str> = path
+        .split('/')
         .map(|segment| segment.split(';').next().unwrap_or_default())
+        .collect();
+    let last = segments.len().saturating_sub(1);
+    segments
+        .iter()
+        .enumerate()
+        .filter(|&(i, s)| i == 0 || i == last || !s.is_empty())
+        .map(|(_, s)| *s)
         .collect::<Vec<_>>()
         .join("/")
         .to_ascii_lowercase()
+}
+
+/// The raw `query` decoded as a server reads a form query: `+` as a space,
+/// percent-escapes decoded. `None` for a malformed escape or bytes that
+/// aren't UTF-8.
+fn decode_query(query: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(query.len());
+    let mut bytes = query.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'%' => {
+                let hex = [bytes.next()?, bytes.next()?];
+                decoded.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+            }
+            b'+' => decoded.push(b' '),
+            _ => decoded.push(b),
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// [`path_is_under`], with each `*` segment of `prefix` matching any one
@@ -3066,6 +3120,11 @@ mod tests {
         assert_eq!(grafana("/api/dashboards/permissions"), Ok(()));
         assert_eq!(grafana("/api/dashboards/a/b/permissions"), Ok(()));
         assert_eq!(grafana("/api/dashboards/abc/permissionsx"), Ok(()));
+        assert_eq!(grafana("/api/search?q=%zz"), Err(true));
+        assert_eq!(
+            check("grafana.example.com", "HEAD", "/api/search?type=secret"),
+            Err(true)
+        );
         for denied in [
             "/api/serviceaccounts",
             "/api/serviceaccounts/",
@@ -3082,6 +3141,10 @@ mod tests {
             "/api/dashboards/abc/permissions/x",
             "/API/Dashboards/abc;v=1/Permissions",
             "/api/dashboards/*/permissions",
+            "/api/;x/serviceaccounts",
+            "/api/search?type=%73ecret",
+            "/api/search?q=a+b&type=secre%74",
+            "/api/search?type=secret&bad=%zz",
         ] {
             assert_eq!(grafana(denied), Err(true), "{denied}");
         }
