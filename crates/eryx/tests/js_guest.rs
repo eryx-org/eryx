@@ -902,9 +902,9 @@ async fn crafted_snapshot(encoding: &[u8]) -> eryx::StateSnapshot {
     eryx::StateSnapshot::from_bytes(&crafted).unwrap()
 }
 
-/// QuickJS encoding header: version 28, a checksum that is accepted for
+/// QuickJS encoding header: version 29 (quickjs-ng 0.18), a checksum that is accepted for
 /// any data, and no atoms.
-const HEADER: [u8; 6] = [28, 0xff, 0xff, 0xff, 0xff, 0];
+const HEADER: [u8; 6] = [29, 0xff, 0xff, 0xff, 0xff, 0];
 
 /// Crafted encodings the parser must refuse: functions and modules
 /// (bytecode), SharedArrayBuffers and out-of-range object references.
