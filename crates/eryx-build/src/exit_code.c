@@ -5,8 +5,11 @@
 // so every non-zero status reached the host as 1: awk's `exit 3`, git's
 // 128, `curl -f`'s 22. This calls `exit-with-code` (WASI 0.2.12) instead.
 //
-// - `_Exit` replaces wasi-libc's (`exit` and `_exit` end in it), so an
-//   explicit `exit(n)` passes on `n & 0xff`, as a native exit status does.
+// - `_Exit` and `_exit` replace wasi-libc's (`exit` ends in `_Exit`), so an
+//   explicit `exit(n)` or `_exit(n)` passes on `n & 0xff`, as a native exit
+//   status does. Both are needed: wasi-libc defines them in one archive
+//   member, so a program calling `_exit` would pull that member in and
+//   clash with this `_Exit`.
 // - `__wrap___main_void` (linked with `--wrap=__main_void`) turns a
 //   non-zero return from `main` into `exit(n)`, as native `_start` does.
 //
@@ -22,6 +25,10 @@ _Noreturn void exit(int status);
 _Noreturn void _Exit(int status) {
     eryx_exit_with_code(status & 0xff);
     __builtin_unreachable();
+}
+
+_Noreturn void _exit(int status) {
+    _Exit(status);
 }
 
 int __real___main_void(void);
