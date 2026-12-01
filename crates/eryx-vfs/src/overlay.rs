@@ -529,8 +529,9 @@ impl VfsStorage for OverlayStorage {
     }
 
     /// Only the root, which [`Self::new`] made, so a preopen of the overlay
-    /// finds it there; below it a directory needs the lower layer, which
-    /// only the async [`mkdir`](VfsStorage::mkdir) can ask.
+    /// finds it there (an overlay serves one run, so nothing has removed it
+    /// yet); below it a directory needs the lower layer, which only the
+    /// async [`mkdir`](VfsStorage::mkdir) can ask.
     fn mkdir_sync(&self, path: &str) -> VfsResult<()> {
         if path.trim_end_matches('/') == self.root.trim_end_matches('/') {
             return Ok(());

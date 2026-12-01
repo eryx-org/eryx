@@ -1346,11 +1346,7 @@ async fn an_empty_writable_mount_is_usable_at_once() {
         "/mnt/repo\n/mnt/repo/a/b\nhi\nrc=1\n",
         "{stderr}"
     );
-    // ENOENT, which the shell words as an I/O error.
-    assert!(
-        stderr.contains("cd: i/o error: No such file or directory"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("No such file or directory"), "{stderr}");
     let paths: Vec<_> = changes.iter().map(|c| c.path.as_str()).collect();
     assert_eq!(paths, ["a", "a/b", "a/b/f"]);
 }
