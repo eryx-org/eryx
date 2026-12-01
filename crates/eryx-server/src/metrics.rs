@@ -13,6 +13,9 @@ use crate::proto::eryx::v1::FailureKind;
 pub(crate) const EXECUTIONS_TOTAL: &str = "eryx_executions_total";
 /// Callbacks invoked, by `callback` and `outcome`.
 pub(crate) const CALLBACK_INVOCATIONS_TOTAL: &str = "eryx_callback_invocations_total";
+/// Bytes executions' guests and their children sent and received over the
+/// network, by `direction`.
+const NET_BYTES_TOTAL: &str = "eryx_net_bytes_total";
 /// Shell executions finished, by `exit_class`.
 pub(crate) const SHELL_EXECUTIONS_TOTAL: &str = "eryx_shell_executions_total";
 
@@ -117,7 +120,17 @@ pub fn register_zero(callbacks: &[String]) {
             .increment(0);
         }
     }
+    for direction in ["sent", "received"] {
+        metrics::counter!(NET_BYTES_TOTAL, "direction" => direction).increment(0);
+    }
+    eryx::register_net_metrics();
     crate::mounts::register_zero();
+}
+
+/// Count the bytes an execution's network handler saw, once it's done.
+pub(crate) fn record_traffic(traffic: eryx::NetTraffic) {
+    metrics::counter!(NET_BYTES_TOTAL, "direction" => "sent").increment(traffic.sent);
+    metrics::counter!(NET_BYTES_TOTAL, "direction" => "received").increment(traffic.received);
 }
 
 /// The `failure_kind` label of an execution that failed with `kind`.
@@ -175,6 +188,9 @@ mod tests {
             r#"eryx_mount_nested_listings_rejected_total{reason="bad_name"} 0"#,
             "eryx_mount_access_reports_truncated_total 0",
             "eryx_executions_in_flight 0",
+            r#"eryx_net_bytes_total{direction="received"} 0"#,
+            r#"eryx_net_denied_total{reason="host_not_allowed"} 0"#,
+            r#"eryx_net_proxy_requests_total{result="refused"} 0"#,
             r#"eryx_execution_duration_seconds_bucket{le="0.25"} 1"#,
         ] {
             assert!(
