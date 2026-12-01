@@ -114,6 +114,8 @@ hex.workspace = true
 http.workspace = true
 # CIDR matching for the network policy
 ipnet.workspace = true
+# Child command counters (process/count.rs); no-ops without a recorder
+metrics.workspace = true
 # Secrets support
 rand.workspace = true
 # HTTP rule query patterns
@@ -234,6 +236,8 @@ anyhow.workspace = true
 async-trait.workspace = true
 criterion.workspace = true
 crossterm.workspace = true
+# Renders the command counters in the tests
+metrics-exporter-prometheus.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 # `all-arch` pulls in Cranelift's non-host backends so the CPU-feature tests
 # can check aarch64 configuration from an x86 runner (eryx has no ARM test job).
