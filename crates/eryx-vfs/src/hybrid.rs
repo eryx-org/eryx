@@ -908,9 +908,11 @@ impl<S: VfsStorage + Clone> HybridVfsCtx<S> {
     /// storage can back several preopens. Renames between it and another
     /// storage fail with `EXDEV`, like renames between filesystems.
     ///
-    /// `guest_path` is created in a writable `storage` if it's missing; a
-    /// read-only one (`dir_perms` without `MUTATE`) is left untouched, so it
-    /// should already contain it.
+    /// `guest_path` is created in a writable `storage` if it's missing (with
+    /// [`mkdir_sync`](VfsStorage::mkdir_sync), so only where the storage can:
+    /// an [`OverlayStorage`](crate::OverlayStorage) has only its root, which
+    /// it made itself); a read-only one (`dir_perms` without `MUTATE`) is
+    /// left untouched, so it should already contain it.
     pub fn add_storage_preopen(
         &mut self,
         guest_path: impl Into<String>,
