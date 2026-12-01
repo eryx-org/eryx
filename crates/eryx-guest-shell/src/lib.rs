@@ -24,6 +24,7 @@
 #![allow(clippy::expect_used)] // single-threaded guest: a broken invariant traps either way
 
 mod call;
+mod cd;
 mod chmod;
 mod command;
 mod env;
@@ -208,6 +209,9 @@ fn register_builtins(shell: &mut Shell) {
     shell
         .builtins_mut()
         .register("env", builtins::Registration::of::<env::EnvCommand>());
+    shell
+        .builtins_mut()
+        .register("cd", builtins::Registration::of::<cd::CdCommand>());
     shell
         .builtins_mut()
         .register("xargs", builtins::Registration::of::<xargs::XargsCommand>());

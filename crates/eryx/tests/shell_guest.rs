@@ -116,6 +116,57 @@ result='{"sum": 3}'
     assert_eq!(out.result.as_deref(), Some("{\"sum\": 3}"));
 }
 
+/// `cd` says which directory it couldn't change to and why, as bash does,
+/// and still changes to one that's there.
+#[tokio::test]
+async fn cd_failures_name_the_directory() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+
+    let out = sandbox
+        .execute(
+            "cd /nope; echo \"rc=$?\"; echo x > /tmp/f; cd /tmp/f; echo \"rc=$?\"; \
+             cd /tmp && pwd",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), "rc=1\nrc=1\n/tmp\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "cd: /nope: No such file or directory\ncd: /tmp/f: Not a directory\n"
+    );
+
+    // `-` names $OLDPWD and a bare cd $HOME; an error that isn't about the
+    // directory is said once, under cd's name.
+    let out = sandbox
+        .execute("OLDPWD=/gone cd -; HOME=/nohome cd; cd -@ /tmp; echo \"rc=$?\"")
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with(
+            "cd: /gone: No such file or directory\ncd: /nohome: No such file or directory\ncd: "
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cd: cd:"), "{stderr}");
+    assert!(!stderr.contains("error: "), "{stderr}");
+    assert!(!out.stdout_utf8().unwrap().contains("rc=0"), "{out:?}");
+
+    // An unset $OLDPWD or $HOME is said under cd's name too.
+    let out = sandbox
+        .execute("unset OLDPWD HOME; cd -; echo \"rc=$?\"; cd; echo \"rc=$?\"")
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), "rc=1\nrc=1\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "cd: OLDPWD not set\ncd: HOME not set\n"
+    );
+}
+
 #[tokio::test]
 async fn nonzero_exit_is_a_script_failure_with_output() {
     let Some(builder) = shell_sandbox() else {
