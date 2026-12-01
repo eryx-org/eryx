@@ -278,13 +278,15 @@ pub struct GoToolchain {
 impl Default for GoToolchain {
     /// The fork eryx-build builds Go commands with: WASI 0.3.0 as the
     /// wasmtime version eryx uses implements it, with `os.Exit` codes above
-    /// 1 kept (eryx-org/eryx-commands#32). This is the one place the default
-    /// pin lives; bump all three together.
+    /// 1 kept (eryx-org/eryx-commands#32), stdin read through
+    /// `wasi:cli/stdin`, and the wasm32 and `cabi_realloc` fixes in
+    /// sd2k/go#1 and #2. This is the one place the default pin lives; bump
+    /// all three together.
     fn default() -> Self {
         Self {
             repo: "https://github.com/sd2k/go.git".into(),
-            git_ref: "wasip3-0.3.0-go1.27.4-exit-code".into(),
-            commit: "331bf58bd2672eda182895f30fd2c688721deba7".into(),
+            git_ref: "wasip3-0.3.0-go1.27.4-branches-notetsleepg".into(),
+            commit: "22be732cfcb66fd065080fba878f908fcd97bd97".into(),
         }
     }
 }

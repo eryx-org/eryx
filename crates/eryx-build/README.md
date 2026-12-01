@@ -40,7 +40,7 @@ is documented on the `Manifest` type in `src/manifest.rs`.
 
 ### The Go fork
 
-The Go lane needs a WASI 0.3 port of Go: the `wasip3-0.3.0-go1.27.4-exit-code`
+The Go lane needs a WASI 0.3 port of Go: the `wasip3-0.3.0-go1.27.4-branches-notetsleepg`
 branch of [sd2k/go](https://github.com/sd2k/go), at the commit eryx-build pins
 (`GoToolchain::default` in `src/manifest.rs`). Build it once with
 
@@ -82,7 +82,7 @@ manifest for one of them sets `std_tool`:
 ```toml
 [source]
 repo = "https://github.com/sd2k/go.git"
-ref = "wasip3-0.3.0-go1.27.4-exit-code"
+ref = "wasip3-0.3.0-go1.27.4-branches-notetsleepg"
 commit = "<the toolchain's commit>"
 dir = "scratch/go-src"
 
