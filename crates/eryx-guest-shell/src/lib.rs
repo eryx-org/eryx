@@ -32,6 +32,7 @@ mod input;
 mod jobs;
 mod subshell;
 mod timeout;
+mod which;
 mod xargs;
 
 use std::cell::{Cell, RefCell};
@@ -221,6 +222,11 @@ fn register_builtins(shell: &mut Shell) {
         "timeout",
         builtins::Registration::of::<timeout::TimeoutCommand>(),
     );
+    // Host commands aren't files, so a `which` that scans `$PATH` can't
+    // find them; this one looks in the command table too.
+    shell
+        .builtins_mut()
+        .register("which", builtins::Registration::of::<which::WhichCommand>());
     // The host lists `grep` when this execution's allowed commands include
     // it (or there's no allow-list), so it can be narrowed like a command.
     let commands = eryx::process::process::list_commands();
@@ -900,7 +906,8 @@ mod tests {
                 .into_keys()
                 .chain(
                     [
-                        "invoke", "grep", "env", "xargs", "chmod", "kill", "timeout", "sh", "bash",
+                        "invoke", "grep", "env", "xargs", "chmod", "kill", "timeout", "which",
+                        "sh", "bash",
                     ]
                     .map(String::from),
                 )
