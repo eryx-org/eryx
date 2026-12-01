@@ -116,6 +116,29 @@ result='{"sum": 3}'
     assert_eq!(out.result.as_deref(), Some("{\"sum\": 3}"));
 }
 
+/// `cd` says which directory it couldn't change to and why, as bash does,
+/// and still changes to one that's there.
+#[tokio::test]
+async fn cd_failures_name_the_directory() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+
+    let out = sandbox
+        .execute(
+            "cd /nope; echo \"rc=$?\"; echo x > /tmp/f; cd /tmp/f; echo \"rc=$?\"; \
+             cd /tmp && pwd",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), "rc=1\nrc=1\n/tmp\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "cd: /nope: No such file or directory\ncd: /tmp/f: Not a directory\n"
+    );
+}
+
 #[tokio::test]
 async fn nonzero_exit_is_a_script_failure_with_output() {
     let Some(builder) = shell_sandbox() else {
