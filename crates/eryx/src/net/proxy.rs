@@ -643,15 +643,22 @@ impl ProxyError {
 /// Serve one connection from a child, replying with the error if it's
 /// refused before any response has started.
 async fn serve(shared: &Shared, mut client: TcpStream) -> Result<(), ProxyError> {
-    // All held for as long as the connection is open.
-    let permits = shared
-        .budgets
-        .iter()
-        .map(NetBudget::try_acquire)
-        .collect::<Result<Vec<_>, _>>();
+    // All held for as long as the connection is open. Children open them in
+    // bursts (a CLI fanning out requests, each its own CONNECT), so one past
+    // the limit waits for another to close, as connecting would, up to the
+    // connect timeout, before it's refused. A waiting one is a child socket,
+    // so the children's socket limits bound how many wait.
+    let permits = tokio::time::timeout(shared.connect_timeout, async {
+        let mut permits = Vec::with_capacity(shared.budgets.len());
+        for budget in &shared.budgets {
+            permits.push(budget.acquire().await?);
+        }
+        Ok::<_, tokio::sync::AcquireError>(permits)
+    })
+    .await;
     let result = match permits {
-        Err(_) => Err(ProxyError::Busy),
-        Ok(_permits) => route(shared, &mut client).await,
+        Ok(Ok(_permits)) => route(shared, &mut client).await,
+        Ok(Err(_)) | Err(_) => Err(ProxyError::Busy),
     };
     if let Err(e) = &result
         && let Some(response) = e.response(&shared.policy)
@@ -1147,6 +1154,12 @@ mod tests {
             .allow_internal_host("*.test")
             .with_resolver(Localhost)
             .with_root_cert(cert.to_vec())
+    }
+
+    /// [`config`] with a short connect timeout, which is also how long a
+    /// child's connection past the connection limit waits for a slot.
+    fn quick(cert: &[u8]) -> NetConfig {
+        config(cert).with_connect_timeout(Duration::from_millis(300))
     }
 
     fn secrets() -> HashMap<String, SecretConfig> {
@@ -1972,13 +1985,15 @@ mod tests {
             .allow_internal_host("*.test")
             .with_resolver(Elsewhere);
         let proxy = proxy(
-            config(&cert).with_max_connections(1),
+            quick(&cert).with_max_connections(1),
             ChildNetwork::Narrow(Box::new(narrow)),
             false,
         );
         // Reaches the upstream through the sandbox's resolver.
         let (held, status) = connect_to(&proxy, &format!("api.test:{port}")).await;
         assert!(status.contains(" 200 "), "{status}");
+        // Into use, so the proxy keeps it open.
+        let held = tls(&proxy, held, "api.test").await;
         // The sandbox's one-connection limit applies while that's open.
         let (_, status) = connect_to(&proxy, &format!("api.test:{port}")).await;
         assert!(status.contains(" 503 "), "{status}");
@@ -1992,7 +2007,7 @@ mod tests {
         let (port, cert, _) = upstream(true).await;
         let target = format!("api.test:{port}");
         let mut guest =
-            crate::net::ConnectionManager::new(config(&cert).with_max_connections(2), secrets())
+            crate::net::ConnectionManager::new(quick(&cert).with_max_connections(2), secrets())
                 .unwrap();
         let children = guest.child_network(ChildNetwork::Inherit).unwrap().unwrap();
         let inspecting = children.start_proxy(false).unwrap();
@@ -2013,13 +2028,56 @@ mod tests {
         assert!(status.contains(" 200 "), "{status}");
     }
 
+    /// A burst of a child's connections past the limit waits for slots
+    /// instead of failing: with a limit of 2, 6 at once each get through as
+    /// earlier ones close. One still waiting at the connect timeout is
+    /// refused.
+    #[tokio::test]
+    async fn connections_past_the_limit_wait_for_a_slot() {
+        let (port, cert, _) = upstream(true).await;
+        let target = format!("api.test:{port}");
+        let shared = Arc::new(proxy(
+            config(&cert)
+                .with_max_connections(2)
+                .with_connect_timeout(Duration::from_secs(10)),
+            ChildNetwork::Inherit,
+            true,
+        ));
+        let tries = (0..6).map(|_| {
+            let (proxy, target) = (Arc::clone(&shared), target.clone());
+            tokio::spawn(async move {
+                let (held, status) = connect_to(&proxy, &target).await;
+                // Held a moment, so the others have to wait for it.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(held);
+                status
+            })
+        });
+        for status in futures::future::join_all(tries).await {
+            let status = status.unwrap();
+            assert!(status.contains(" 200 "), "{status}");
+        }
+
+        let limited = proxy(
+            quick(&cert).with_max_connections(1),
+            ChildNetwork::Inherit,
+            true,
+        );
+        let (_held, status) = connect_to(&limited, &target).await;
+        assert!(status.contains(" 200 "), "{status}");
+        let started = std::time::Instant::now();
+        let (_, status) = connect_to(&limited, &target).await;
+        assert!(status.contains(" 503 "), "{status}");
+        assert!(started.elapsed() >= Duration::from_millis(250));
+    }
+
     /// A narrowed limit holds across both of the children's proxies, below
     /// the guest's.
     #[tokio::test]
     async fn narrow_limits_all_the_childrens_proxies_together() {
         let (port, cert, _) = upstream(true).await;
         let target = format!("api.test:{port}");
-        let guest = crate::net::ConnectionManager::new(config(&cert), secrets()).unwrap();
+        let guest = crate::net::ConnectionManager::new(quick(&cert), secrets()).unwrap();
         let narrow = NetConfig::permissive()
             .allow_internal_host("*.test")
             .with_max_connections(1);
@@ -2030,8 +2088,9 @@ mod tests {
         let inspecting = children.start_proxy(false).unwrap();
         let tunnelling = children.start_proxy(true).unwrap();
 
-        let (_child, status) = connect_to(&inspecting, &target).await;
+        let (child, status) = connect_to(&inspecting, &target).await;
         assert!(status.contains(" 200 "), "{status}");
+        let _child = tls(&inspecting, child, "api.test").await;
         let (_, status) = connect_to(&tunnelling, &target).await;
         assert!(status.contains(" 503 "), "{status}");
     }
@@ -2212,7 +2271,7 @@ mod tests {
     async fn a_narrowed_childrens_network_counts_against_every_budget() {
         let (port, cert, _) = upstream(true).await;
         let target = format!("api.test:{port}");
-        let guest = crate::net::ConnectionManager::new(config(&cert), secrets()).unwrap();
+        let guest = crate::net::ConnectionManager::new(quick(&cert), secrets()).unwrap();
         let children = guest
             .child_network(ChildNetwork::Narrow(Box::new(
                 NetConfig::permissive()
@@ -2226,8 +2285,9 @@ mod tests {
             .unwrap();
         let narrowed = command.start_proxy(false).unwrap();
         let others = children.start_proxy(false).unwrap();
-        let (_held, status) = connect_to(&narrowed, &target).await;
+        let (held, status) = connect_to(&narrowed, &target).await;
         assert!(status.contains(" 200 "), "{status}");
+        let _held = tls(&narrowed, held, "api.test").await;
         let (_, status) = connect_to(&others, &target).await;
         assert!(status.contains(" 503 "), "{status}");
 

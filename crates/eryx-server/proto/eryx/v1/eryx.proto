@@ -677,7 +677,8 @@ message NetworkConfig {
   // separately by blocked_networks.
   repeated string blocked_hosts = 2;
   // Maximum concurrent connections (0 = default 10). Clamped to the server's
-  // --max-connections.
+  // --max-connections. A child's connection past it waits for one to close,
+  // up to connect_timeout_ms, and then gets a 503 from its proxy.
   uint32 max_connections = 3;
   // Connection timeout in milliseconds (0 = default 30s). Clamped to the
   // server's --max-io-timeout-ms.

@@ -276,7 +276,9 @@ impl NetConfig {
 
     /// Set the maximum number of concurrent connections, the execution's and
     /// its child processes' together (see
-    /// [`ConnectionManager::child_network`]). A child past it gets a `503`.
+    /// [`ConnectionManager::child_network`]). A child's connection past it
+    /// waits for one to close, up to the connect timeout, and then gets a
+    /// `503`.
     #[must_use]
     pub fn with_max_connections(mut self, max: u32) -> Self {
         self.max_connections = max;
@@ -1550,6 +1552,17 @@ impl NetBudget {
             .as_ref()
             .map(|budget| Arc::clone(budget).try_acquire_owned())
             .transpose()
+    }
+
+    /// A connection's share, waiting for one to come free (`None` if
+    /// connections are unlimited).
+    pub(crate) async fn acquire(
+        &self,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, tokio::sync::AcquireError> {
+        match &self.connections {
+            Some(budget) => Arc::clone(budget).acquire_owned().await.map(Some),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn bytes(&self) -> &ByteMeter {
