@@ -2716,10 +2716,14 @@ impl ChildRun {
             Err(e) => return (Err(e), 0),
         };
 
+        let mut trapped = None;
         let code = async {
             match self.pre.run(&mut store).await {
                 Err(e) => Err(format!("instantiate: {e}")),
-                Ok(Err(e)) => Err(format!("{}: {e}", self.argv[0])),
+                Ok(Err(e)) => {
+                    trapped = Some(trap_notice(&self.argv[0], &e));
+                    Err(format!("{}: {e}", self.argv[0]))
+                }
                 Ok(Ok(code)) => Ok(code),
             }
         }
@@ -2729,6 +2733,8 @@ impl ChildRun {
         if code.is_err() && store.data().limits.refused() {
             self.notices
                 .write(&self._args.budget.pool_full(&self.argv[0]));
+        } else if let Some(notice) = trapped {
+            self.notices.write(&notice);
         }
         let fuel_used = self.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
         // Dropping the store closes the child's ends of its pipes, which ends
@@ -2792,6 +2798,17 @@ impl ChildRun {
         // Dropping the store closes the child's ends of its pipes.
         drop(store);
         (code, fuel_used)
+    }
+}
+
+/// What the shell's stderr is told when a child command stops other than by
+/// exiting: the trap, or only that the host failed it, since a host error
+/// can name host details. The full error, with its wasm backtrace, goes to
+/// the log alone (`child command failed`).
+fn trap_notice(cmd: &str, e: &wasmtime::Error) -> String {
+    match e.downcast_ref::<wasmtime::Trap>() {
+        Some(trap) => format!("eryx: {cmd}: trapped: {trap}\n"),
+        None => format!("eryx: {cmd}: failed in the host\n"),
     }
 }
 
