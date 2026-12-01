@@ -109,7 +109,14 @@ pub fn build(manifest: &Manifest) -> Result<()> {
     let component = output_dir.join("component.wasm");
     match manifest.build.system {
         CBuildSystem::Single => {
-            build_single(manifest, &clang, &source_dir, &component, &shim_objs)?;
+            build_single(
+                manifest,
+                &clang,
+                &source_dir,
+                &component,
+                &repo_root,
+                &shim_objs,
+            )?;
         }
         CBuildSystem::Cmake => {
             build_cmake(
@@ -163,6 +170,30 @@ fn substitute(s: &str, deps: &[Dep], repo_root: &Path) -> Result<String> {
             .replace(&format!("{{dep:{}:build}}", dep.name), &path_str(&build)?);
     }
     Ok(out)
+}
+
+/// [`substitute`] each of `flags` against the main build's deps. A
+/// placeholder left over names no dep (or isn't `:src`/`:build`), and is an
+/// error, rather than reaching the compiler as a path that doesn't exist.
+fn substitute_all(flags: &[String], manifest: &Manifest, repo_root: &Path) -> Result<Vec<String>> {
+    flags
+        .iter()
+        .map(|f| {
+            let flag = substitute(f, &manifest.deps, repo_root)?;
+            if let Some(start) = flag.find("{dep:") {
+                let placeholder = flag[start..]
+                    .split_inclusive('}')
+                    .next()
+                    .unwrap_or_default();
+                bail!(
+                    "'{}': flag `{f}` has `{placeholder}`, which isn't `{{dep:NAME:src}}` or \
+                     `{{dep:NAME:build}}` for one of its [[deps]]",
+                    manifest.name
+                );
+            }
+            Ok(flag)
+        })
+        .collect()
 }
 
 /// `dep`'s `cflags` and `cmake_flags`, with placeholders for the `earlier`
@@ -277,12 +308,14 @@ fn build_dep(
 }
 
 /// `single` mode: one `clang --target=wasm32-wasip2` invocation that links a
-/// component directly.
+/// component directly. `cflags` and `link_flags` get `{dep:…}`/`{repo}`
+/// substituted.
 fn build_single(
     manifest: &Manifest,
     clang: &Path,
     source_dir: &Path,
     component: &Path,
+    repo_root: &Path,
     shim_objs: &[String],
 ) -> Result<()> {
     if manifest.build.sources.is_empty() {
@@ -295,11 +328,20 @@ fn build_single(
         "=== [{}] compile + link to wasip2 component ===",
         manifest.name
     );
-    let clang_s = path_str(clang)?;
-    let component_s = path_str(component)?;
+    let args = single_args(manifest, component, repo_root, shim_objs)?;
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+    run(&path_str(clang)?, &args_ref, source_dir, &[])
+}
 
+/// The clang arguments for a `single` build.
+fn single_args(
+    manifest: &Manifest,
+    component: &Path,
+    repo_root: &Path,
+    shim_objs: &[String],
+) -> Result<Vec<String>> {
     let mut args: Vec<String> = vec!["--target=wasm32-wasip2".to_string()];
-    args.extend(manifest.build.cflags.iter().cloned());
+    args.extend(substitute_all(&manifest.build.cflags, manifest, repo_root)?);
     args.extend(
         manifest
             .build
@@ -307,12 +349,15 @@ fn build_single(
             .iter()
             .map(|s| s.to_string_lossy().into_owned()),
     );
-    args.extend(manifest.build.link_flags.iter().cloned());
+    args.extend(substitute_all(
+        &manifest.build.link_flags,
+        manifest,
+        repo_root,
+    )?);
     args.extend(shim_objs.iter().cloned());
     args.push("-o".to_string());
-    args.push(component_s);
-    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
-    run(&clang_s, &args_ref, source_dir, &[])
+    args.push(path_str(component)?);
+    Ok(args)
 }
 
 /// `cmake` mode: configure + build a CMake project with the wasi-sdk wasip2
@@ -342,23 +387,16 @@ fn build_cmake(
     }
     let build_dir = output_dir.join("build");
 
-    // Substitute placeholders in cmake/link flags, then append shim objects.
-    let cmake_flags: Vec<String> = manifest
-        .build
-        .cmake_flags
-        .iter()
-        .map(|f| substitute(f, &manifest.deps, repo_root))
-        .collect::<Result<_>>()?;
-    let mut link_parts: Vec<String> = manifest
-        .build
-        .link_flags
-        .iter()
-        .map(|f| substitute(f, &manifest.deps, repo_root))
-        .collect::<Result<_>>()?;
+    // Substitute placeholders in c/cmake/link flags, then append shim objects.
+    let cmake_flags = substitute_all(&manifest.build.cmake_flags, manifest, repo_root)?;
+    let mut link_parts = substitute_all(&manifest.build.link_flags, manifest, repo_root)?;
     link_parts.extend(shim_objs.iter().cloned());
 
     let toolchain_arg = format!("-DCMAKE_TOOLCHAIN_FILE={}", path_str(toolchain)?);
-    let cflags_arg = format!("-DCMAKE_C_FLAGS={}", manifest.build.cflags.join(" "));
+    let cflags_arg = format!(
+        "-DCMAKE_C_FLAGS={}",
+        substitute_all(&manifest.build.cflags, manifest, repo_root)?.join(" ")
+    );
     let linker_arg = format!("-DCMAKE_EXE_LINKER_FLAGS={}", link_parts.join(" "));
     let build_dir_s = path_str(&build_dir)?;
     let source_dir_s = path_str(source_dir)?;
@@ -405,12 +443,7 @@ fn build_autotools(
             manifest.name
         )
     })?;
-    let subst = |flags: &[String]| -> Result<Vec<String>> {
-        flags
-            .iter()
-            .map(|f| substitute(f, &manifest.deps, repo_root))
-            .collect()
-    };
+    let subst = |flags: &[String]| substitute_all(flags, manifest, repo_root);
     let cflags = subst(&manifest.build.cflags)?.join(" ");
     let mut ldflags = subst(&manifest.build.link_flags)?;
     // As `-Wl,` linker inputs: libtool refuses a bare object in LDFLAGS when
@@ -470,9 +503,7 @@ fn compile_c(
 ) -> Result<String> {
     let obj = path_str(&output_dir.join(format!("{name}.o")))?;
     let mut args: Vec<String> = vec!["--target=wasm32-wasip2".into()];
-    for flag in &manifest.build.cflags {
-        args.push(substitute(flag, &manifest.deps, repo_root)?);
-    }
+    args.extend(substitute_all(&manifest.build.cflags, manifest, repo_root)?);
     args.extend(extra.iter().cloned());
     args.extend(["-c".into(), path_str(source)?, "-o".into(), obj.clone()]);
     let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -623,12 +654,7 @@ fn build_make(
             manifest.name
         )
     })?;
-    let subst = |flags: &[String]| -> Result<Vec<String>> {
-        flags
-            .iter()
-            .map(|f| substitute(f, &manifest.deps, repo_root))
-            .collect()
-    };
+    let subst = |flags: &[String]| substitute_all(flags, manifest, repo_root);
     let mut ldflags = subst(&manifest.build.link_flags)?;
     ldflags.extend(shim_objs.iter().cloned());
     let bin = |tool: &str| path_str(&sdk.join("bin").join(tool));
@@ -724,8 +750,77 @@ mod tests {
         assert!(err.to_string().contains("isn't built before it"), "{err}");
     }
 
-    /// A C program's exit status survives, from `main`'s return and from
-    /// `exit`, mod 256 as natively. Opt-in: it needs `WASI_SDK_PATH`, and
+    /// A `single` build substitutes placeholders in `cflags` and `link_flags`.
+    #[test]
+    fn single_substitutes_flags() {
+        let manifest: Manifest = toml::from_str(
+            r#"
+            name = "t"
+            license = "MIT"
+            lang = "c"
+            [source]
+            repo = "https://example.com/t"
+            ref = "0"
+            dir = "."
+            [build]
+            sources = ["t.c"]
+            cflags = ["-I{dep:z:src}", "-DR={repo}"]
+            link_flags = ["{dep:z:build}/libz.a"]
+            [output]
+            dir = "."
+            [[deps]]
+            name = "z"
+            license = "Zlib"
+            dir = "scratch/z"
+            "#,
+        )
+        .unwrap();
+        let args = single_args(&manifest, Path::new("/o/c.wasm"), Path::new("/r"), &[]).unwrap();
+        assert_eq!(
+            args,
+            [
+                "--target=wasm32-wasip2",
+                "-I/r/scratch/z",
+                "-DR=/r",
+                "t.c",
+                "/r/scratch/z/build/libz.a",
+                "-o",
+                "/o/c.wasm",
+            ]
+        );
+    }
+
+    /// A placeholder for a dep the manifest doesn't have is an error that
+    /// names it.
+    #[test]
+    fn unknown_dep_placeholder_is_an_error() {
+        let manifest: Manifest = toml::from_str(
+            r#"
+            name = "t"
+            license = "MIT"
+            lang = "c"
+            [source]
+            repo = "https://example.com/t"
+            ref = "0"
+            dir = "."
+            [build]
+            sources = ["t.c"]
+            cflags = ["-I{dep:zz:src}/include"]
+            [output]
+            dir = "."
+            [[deps]]
+            name = "z"
+            license = "Zlib"
+            dir = "scratch/z"
+            "#,
+        )
+        .unwrap();
+        let err = single_args(&manifest, Path::new("/o/c.wasm"), Path::new("/r"), &[]).unwrap_err();
+        assert!(err.to_string().contains("`{dep:zz:src}`"), "{err}");
+    }
+
+    /// A C program's exit status survives, from `main`'s return, `exit` and
+    /// `_exit`, mod 256 as natively. Opt-in: it needs `WASI_SDK_PATH`, and
     /// `wit-bindgen` and `wasmtime` on PATH (`mise exec --` provides them).
     #[test]
     #[ignore = "needs WASI_SDK_PATH, wit-bindgen and wasmtime"]
@@ -737,7 +832,9 @@ mod tests {
         std::fs::write(
             dir.join("t.c"),
             "#include <stdlib.h>\n\
+             #include <unistd.h>\n\
              int main(int argc, char **argv) {\n\
+                 if (argc > 3) _exit(atoi(argv[3]));\n\
                  if (argc > 2) exit(atoi(argv[2]));\n\
                  return atoi(argv[1]);\n\
              }\n",
@@ -761,8 +858,8 @@ mod tests {
         .unwrap();
         let objs = exit_code_objs(&manifest, &clang, &dir).unwrap();
         let component = dir.join("t.wasm");
-        build_single(&manifest, &clang, &dir, &component, &objs).unwrap();
-        let cases: [(&[&str], i32); 7] = [
+        build_single(&manifest, &clang, &dir, &component, &dir, &objs).unwrap();
+        let cases: [(&[&str], i32); 9] = [
             (&["0"], 0),
             (&["3"], 3),
             (&["42"], 42),
@@ -770,6 +867,8 @@ mod tests {
             (&["0", "255"], 255),
             (&["256"], 0),
             (&["0", "257"], 1),
+            (&["0", "0", "9"], 9),
+            (&["0", "0", "258"], 2),
         ];
         for (args, want) in cases {
             let status = std::process::Command::new("wasmtime")

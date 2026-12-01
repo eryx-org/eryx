@@ -2826,6 +2826,66 @@ mod tests {
         assert!(is_err(err, |e| matches!(e, crate::VfsError::NotFile(_))));
     }
 
+    /// Host symlinks in a host directory are followed when they're relative
+    /// and stay inside it, as a package manager's links into its own store
+    /// do; an absolute one (even to a file inside) or one that climbs out is
+    /// refused, so a link can't reach past the mount.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_symlinks_resolve_only_inside_the_directory() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mount");
+        std::fs::create_dir_all(root.join("store/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir_all(temp.path().join("outside")).unwrap();
+        std::fs::write(root.join("store/pkg/index.js"), "inside").unwrap();
+        std::fs::write(temp.path().join("outside/index.js"), "outside").unwrap();
+        symlink("../store/pkg", root.join("node_modules/relative")).unwrap();
+        symlink(root.join("store/pkg"), root.join("node_modules/absolute")).unwrap();
+        symlink("../../outside", root.join("node_modules/escape")).unwrap();
+
+        let mut ctx = real_ctx(&root, |d| d);
+        let mut table = ResourceTable::new();
+        let mut state = HybridVfsState::new(&mut ctx, &mut table);
+        let mnt = preopen(&mut state, 0);
+        for (link, want) in [
+            ("relative", Some(&b"inside"[..])),
+            ("absolute", None),
+            ("escape", None),
+        ] {
+            let path = format!("node_modules/{link}/index.js");
+            let opened = state
+                .open_at(
+                    borrow(&mnt),
+                    types::PathFlags::SYMLINK_FOLLOW,
+                    path.clone(),
+                    types::OpenFlags::empty(),
+                    types::DescriptorFlags::READ,
+                )
+                .await;
+            let stat = state
+                .stat_at(
+                    borrow(&mnt),
+                    types::PathFlags::SYMLINK_FOLLOW,
+                    format!("node_modules/{link}"),
+                )
+                .await;
+            match want {
+                Some(want) => {
+                    let file = opened.unwrap();
+                    let (data, _) = state.read(borrow(&file), 64, 0).await.unwrap();
+                    assert_eq!(data, want, "{path}");
+                    assert_eq!(stat.unwrap().type_, types::DescriptorType::Directory);
+                }
+                None => {
+                    assert!(opened.is_err(), "{path} opened");
+                    assert!(stat.is_err(), "{link} stat");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn guest_symlinks_are_refused_on_host_directories() {
         let temp = tempfile::tempdir().unwrap();
