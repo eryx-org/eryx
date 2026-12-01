@@ -69,6 +69,18 @@ struct Args {
     #[arg(long, default_value = "0.0.0.0:9090", env = "ERYX_METRICS_ADDR")]
     metrics_addr: SocketAddr,
 
+    /// A callback name the callback metrics label by name. Clients declare
+    /// callbacks, so others are counted as `other`, which keeps the label's
+    /// values bounded. Repeat for more names; in the environment, separate
+    /// them with `,`.
+    #[arg(
+        long = "metrics-callback-name",
+        env = "ERYX_METRICS_CALLBACK_NAMES",
+        value_name = "NAME",
+        value_delimiter = ','
+    )]
+    metrics_callback_names: Vec<String>,
+
     /// Guest languages to accept, comma-separated; a request for any other
     /// is rejected. Each gets its own sandbox pool, sized by the pool flags:
     /// Python's is created at startup, the others' on their first request.
@@ -748,6 +760,11 @@ fn spawn_pool_maintenance(
                 ("language", language.to_owned()),
                 ("environment", environment.clone()),
             ];
+            // Every tick, so the series exists before the first eviction.
+            metrics::counter!("eryx_sandbox_pool_evictions_total", &labels)
+                .increment(evicted as u64);
+            metrics::gauge!("eryx_sandbox_pool_min_idle", &labels)
+                .set(pool.config().min_idle as f64);
             metrics::gauge!("eryx_sandbox_pool_in_use", &labels).set(stats.in_use as f64);
             metrics::gauge!("eryx_sandbox_pool_available", &labels).set(stats.available as f64);
             metrics::gauge!("eryx_sandbox_pool_total", &labels).set(stats.total as f64);
@@ -880,8 +897,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Install the Prometheus metrics exporter. It starts an HTTP listener
     // that serves /metrics for scraping.
-    let prom_builder =
-        metrics_exporter_prometheus::PrometheusBuilder::new().with_http_listener(args.metrics_addr);
+    let prom_builder = eryx_server::metrics::builder()?.with_http_listener(args.metrics_addr);
     prom_builder.install().map_err(|e| {
         format!(
             "failed to install prometheus metrics exporter on {}: {e}",
@@ -889,6 +905,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     })?;
     tracing::info!(%args.metrics_addr, "prometheus metrics endpoint started");
+    eryx_server::metrics::register_zero(&args.metrics_callback_names);
 
     // Python's pool is built and prewarmed up front, as before; the other
     // languages' on their first request. --runtime-cwasm, --stdlib and
@@ -1071,6 +1088,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_max_message_size(args.max_message_size)
         .with_limits(limits)
         .with_shell_commands(shell_command_names)
+        .with_metrics_callback_names(args.metrics_callback_names.iter().cloned())
         .with_journal_ttl(Duration::from_secs(args.journal_ttl_secs));
 
     // The overall ("") status starts as SERVING; the pool is already warm here.

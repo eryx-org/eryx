@@ -39,6 +39,7 @@ Every flag also has an environment variable, so the server is easy to configure 
 | `--http2-keepalive-interval-secs` | `ERYX_HTTP2_KEEPALIVE_INTERVAL_SECS` | `60` | Interval between HTTP/2 keepalive pings to each client; `0` disables them. |
 | `--http2-keepalive-timeout-secs` | `ERYX_HTTP2_KEEPALIVE_TIMEOUT_SECS` | `20` | How long to wait for a ping acknowledgement before closing the connection. |
 | `--metrics-addr` | `ERYX_METRICS_ADDR` | `0.0.0.0:9090` | Address of the Prometheus `/metrics` endpoint. |
+| `--metrics-callback-name` | `ERYX_METRICS_CALLBACK_NAMES` | *(none)* | A callback name the [callback metrics](#observability) label by name; others are counted as `other`, since clients declare callbacks and their names aren't a bounded set. Repeat for more; comma-separated in the environment. |
 | `--runtime-cwasm` | `ERYX_RUNTIME_CWASM` | *(embedded)* | Path to a [pre-compiled runtime](./precompile.md) (e.g. with numpy/polars baked in). |
 | `--stdlib` | `ERYX_STDLIB` | *(embedded)* | Python stdlib directory; only used with `--runtime-cwasm`. |
 | `--site-packages` | `ERYX_SITE_PACKAGES` | *(none)* | The site-packages directory `--runtime-cwasm` was pre-initialized with (`eryx-precompile compile --preinit --site-packages DIR`), mounted at `/site-packages` for Python and `--shell-python`. Needed for any module a package imports after pre-initialization (e.g. pandas' `describe()` imports `numpy.rec`); only used with `--runtime-cwasm`. |
@@ -401,7 +402,24 @@ This matters for [secrets](./secrets.md): a `SecretConfig.value` is transmitted 
 
 ## Observability
 
-- **Metrics** — a Prometheus exporter serves `/metrics` on `--metrics-addr`, exposing pool gauges (in-use/available/total/max), acquisition and creation counters, execution counters/histograms, and counters of [nested listings](#nested-listings). For [mounts](#mounts):
+- **Metrics** — a Prometheus exporter serves `/metrics` on `--metrics-addr`, exposing pool gauges (in-use/available/total/max), acquisition and creation counters, execution counters/histograms, and counters of [nested listings](#nested-listings). Durations and sizes are histograms (`_bucket`, `_sum`, `_count`), so they aggregate across replicas: use `histogram_quantile(0.99, sum by (le) (rate(eryx_execution_duration_seconds_bucket[5m])))`. Counters whose labels are known up front are registered at zero on startup, so a dashboard can tell zero from absent and `increase()` sees the first event.
+
+  | Metric | Type | Labels | What |
+  |--------|------|--------|------|
+  | `eryx_executions_total` | counter | `status`: `success`, `error`, `cancelled`, `panic`; `failure_kind`: `none`, `script_failed`, `timeout`, `fuel_exhausted`, `sandbox_error`, `cancelled`, `suspended`, `panic` | Finished executions. `failure_kind` is the result's `FailureKind`; `status="cancelled"` is a client that went away mid-run. |
+  | `eryx_execution_duration_seconds` | histogram | | How long an execution that ran to a result took. |
+  | `eryx_execution_peak_memory_bytes` | histogram | | An execution's peak guest memory (`ExecuteStats.peak_memory_bytes`). |
+  | `eryx_execution_fuel_consumed` | histogram | | An execution's fuel (`ExecuteStats.fuel_consumed`). |
+  | `eryx_executions_in_flight` | gauge | | Executions running now. |
+  | `eryx_shell_executions_total` | counter | `exit_class`: `0`, `1`, `2`, `126`, `127`, `signal` (128+n), `other`, `none` (no exit status: it timed out, ran out of fuel, ...) | Finished shell scripts by exit status. |
+  | `eryx_callback_invocations_total` | counter | `callback`: a `--metrics-callback-name`, or `other`; `outcome`: `ok`, `error`, `suspend`, `client_closed`, `abandoned` (its execution ended first: timeout, cancellation) | Callback invocations. |
+  | `eryx_callback_duration_seconds` | histogram | `callback` | A callback's round trip to the client. |
+  | `eryx_sandbox_pool_acquire_duration_seconds` | histogram | `language`, `environment` | Taking a sandbox from its pool, including any wait. |
+  | `eryx_sandbox_pool_min_idle` | gauge | `language`, `environment` | The pool's `--pool-min-idle`. |
+  | `eryx_sandbox_pool_evictions_total` | counter | `language`, `environment` | Idle sandboxes evicted after `--pool-idle-timeout-secs`. |
+  | `eryx_build_info` | gauge | `version` | Always 1; the server's version. |
+
+  For [mounts](#mounts):
 
   | Metric | Type | Labels | What |
   |--------|------|--------|------|
@@ -411,7 +429,7 @@ This matters for [secrets](./secrets.md): a `SecretConfig.value` is transmitted 
   | `eryx_mount_limit_hits_total` | counter | `limit`: `ops`, `transfer_bytes`, `cache_bytes`, `listing_bytes`, `dir_entries`, `write_bytes` | Operations refused at a [`--max-mount*` limit](#running-the-server). `listing_bytes` and `dir_entries` count a whole answer that's over the limit: if a nested listing in it is what overflowed, that is also counted as a rejected nested listing, by its own reason. |
   | `eryx_mount_accesses_reported` | histogram | | Paths each run [reported as used](#reporting-what-the-code-used), for requests with `report_access`. |
   | `eryx_mount_access_reports_truncated_total` | counter | | Access reports cut short by `--max-mount-access-entries`. |
-- **Tracing** — the server reads the W3C `traceparent`/`tracestate` headers from incoming gRPC metadata, so its spans become children of the caller's trace. When a callback is dispatched, `CallbackRequest.trace_context` carries a `traceparent` so the client can link its callback-handling spans back to the server-side span. Each `FsRequest` has a server-side `fs_request` span (with its `op`, and the failure as `error`), and its `trace_context` carries that span's `traceparent` the same way.
+- **Tracing** — the server reads the W3C `traceparent`/`tracestate` headers from incoming gRPC metadata, so its spans become children of the caller's trace. When a callback is dispatched, `CallbackRequest.trace_context` carries a `traceparent` so the client can link its callback-handling spans back to the server-side span. An `execute` span whose execution fails (anything but success or suspension) has error status, with the `failure_kind` as its description. Each `FsRequest` has a server-side `fs_request` span (with its `op`, and the failure as `error`; error status if the request itself failed rather than the client answering, e.g., not found), and its `trace_context` carries that span's `traceparent` the same way.
 
 ## Next Steps
 

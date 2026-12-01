@@ -414,6 +414,9 @@ pub struct EryxService {
     /// The shell's commands, which `ExecuteRequest.commands` may name;
     /// `None` if not given (see [`Self::with_shell_commands`]).
     shell_commands: Option<Arc<HashSet<String>>>,
+    /// The callback names metrics label by name (see
+    /// [`Self::with_metrics_callback_names`]).
+    metrics_callback_names: Arc<HashSet<String>>,
 }
 
 impl EryxService {
@@ -434,6 +437,7 @@ impl EryxService {
             limits: ServerLimits::default(),
             journal_ttl: DEFAULT_JOURNAL_TTL,
             shell_commands: None,
+            metrics_callback_names: Arc::default(),
         }
     }
 
@@ -498,6 +502,15 @@ impl EryxService {
     #[must_use]
     pub fn with_shell_commands(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.shell_commands = Some(Arc::new(names.into_iter().collect()));
+        self
+    }
+
+    /// The callback names the callback metrics label by name; every other
+    /// callback is counted as `other`. Clients declare callbacks, so only
+    /// names the operator lists keep the label's values bounded.
+    #[must_use]
+    pub fn with_metrics_callback_names(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.metrics_callback_names = Arc::new(names.into_iter().collect());
         self
     }
 
@@ -793,6 +806,8 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             networking = net_config.is_some(),
             secrets = secrets.len(),
             env = env.len(),
+            // Set when the execution fails (see `record_result`)
+            otel.status_description = tracing::field::Empty,
         );
         if let Err(e) = span.set_parent(parent_cx) {
             tracing::debug!("failed to set parent trace context: {e}");
@@ -833,6 +848,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
         let inbound_closed = CancellationToken::new();
         let cbs = callbacks::build_callbacks(
             &declarations,
+            &self.metrics_callback_names,
             server_tx.clone(),
             Arc::clone(&pending),
             inbound_closed.clone(),
@@ -872,7 +888,14 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
 
         // 5. Acquire sandbox from pool and configure for this request.
         let acquire_start = Instant::now();
-        let mut sandbox = match pool.acquire().await {
+        let acquired = pool.acquire().await;
+        metrics::histogram!(
+            "eryx_sandbox_pool_acquire_duration_seconds",
+            "language" => language.as_str(),
+            "environment" => environment.clone(),
+        )
+        .record(acquire_start.elapsed().as_secs_f64());
+        let mut sandbox = match acquired {
             Ok(s) => s,
             Err(e) => {
                 let stats = pool.stats();
@@ -1002,6 +1025,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
         let sandbox_held_start = Instant::now();
         tokio::spawn(
             async move {
+                let _in_flight = InFlight::start();
                 let params = SessionParams {
                     code: &code,
                     globals: &globals,
@@ -1056,6 +1080,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                         .record(f64::from(mounts.requests()));
                 }
 
+                record_result(result_msg.as_ref().ok(), language);
                 match result_msg {
                     Ok(mut result_msg) => {
                         // The writable mounts' changes, unless the client
@@ -1080,8 +1105,12 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                     }
                     Err(_) => {
                         tracing::error!("execution panicked");
-                        metrics::counter!("eryx_executions_total", "status" => "panic")
-                            .increment(1);
+                        metrics::counter!(
+                            crate::metrics::EXECUTIONS_TOTAL,
+                            "status" => "panic",
+                            "failure_kind" => "panic",
+                        )
+                        .increment(1);
                         // Without this the stream would end with OK status and no
                         // ExecuteResult.
                         let _ = resp_tx_final
@@ -1177,11 +1206,62 @@ async fn send_mount_accesses(
     }
 }
 
+/// Counts the executions running, while it lives.
+struct InFlight;
+
+impl InFlight {
+    fn start() -> Self {
+        metrics::gauge!("eryx_executions_in_flight").increment(1.0);
+        Self
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        metrics::gauge!("eryx_executions_in_flight").decrement(1.0);
+    }
+}
+
+/// Record a finished execution's resource use and a shell script's exit
+/// status, and mark the request's span as failed unless it succeeded or
+/// suspended. `None` is a panic.
+fn record_result(result: Option<&ExecuteResult>, language: eryx::Language) {
+    let span = tracing::Span::current();
+    let Some(result) = result else {
+        span.record("otel.status_description", "panic");
+        return;
+    };
+    let kind = result.failure_kind();
+    if !matches!(kind, FailureKind::Unspecified | FailureKind::Suspended) {
+        // Only the kind: the error text may come from the script
+        span.record(
+            "otel.status_description",
+            crate::metrics::failure_kind_label(kind),
+        );
+    }
+    if let Some(stats) = &result.stats {
+        metrics::histogram!("eryx_execution_peak_memory_bytes")
+            .record(stats.peak_memory_bytes as f64);
+        metrics::histogram!("eryx_execution_fuel_consumed").record(stats.fuel_consumed as f64);
+    }
+    if language == eryx::Language::Shell {
+        // No exit status: it timed out, ran out of fuel, ...
+        let exit_class = result.exit_code.map_or("none", crate::metrics::exit_class);
+        metrics::counter!(crate::metrics::SHELL_EXECUTIONS_TOTAL, "exit_class" => exit_class)
+            .increment(1);
+    }
+}
+
 /// The result reported when the client disconnects before execution finishes.
 fn cancelled_result() -> ExecuteResult {
     tracing::warn!("client disconnected, aborting execution");
     metrics::counter!("eryx_executions_cancelled_total").increment(1);
-    metrics::counter!("eryx_executions_total", "status" => "cancelled").increment(1);
+    metrics::counter!(
+        crate::metrics::EXECUTIONS_TOTAL,
+        "status" => "cancelled",
+        "failure_kind" => "cancelled",
+    )
+    .increment(1);
     ExecuteResult {
         success: false,
         error: "execution cancelled: client disconnected".to_string(),
@@ -1870,7 +1950,12 @@ async fn execute_with_session(
                 snapshot_bytes = snapshot_bytes.len(),
                 "session execution completed"
             );
-            metrics::counter!("eryx_executions_total", "status" => "success").increment(1);
+            metrics::counter!(
+                crate::metrics::EXECUTIONS_TOTAL,
+                "status" => "success",
+                "failure_kind" => "none",
+            )
+            .increment(1);
             metrics::histogram!("eryx_execution_duration_seconds").record(duration.as_secs_f64());
             // The structured result is a programmatic side channel, so scrubbing is
             // opt-in (params.scrub_result), independent of the stdout/stderr policy.
@@ -1930,7 +2015,12 @@ async fn execute_with_session(
                 failure_kind = ?failure_kind,
                 "session execution completed"
             );
-            metrics::counter!("eryx_executions_total", "status" => "error").increment(1);
+            metrics::counter!(
+                crate::metrics::EXECUTIONS_TOTAL,
+                "status" => "error",
+                "failure_kind" => crate::metrics::failure_kind_label(failure_kind),
+            )
+            .increment(1);
             metrics::histogram!("eryx_execution_duration_seconds").record(duration.as_secs_f64());
             // For a script exception the traceback is already in `stderr`
             // (CPython-style); `error` is reserved for sandbox failures, so leave
