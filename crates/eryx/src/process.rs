@@ -2716,10 +2716,17 @@ impl ChildRun {
             Err(e) => return (Err(e), 0),
         };
 
+        let mut trapped = None;
         let code = async {
             match self.pre.run(&mut store).await {
-                Err(e) => Err(format!("instantiate: {e}")),
-                Ok(Err(e)) => Err(format!("{}: {e}", self.argv[0])),
+                Err(e) => {
+                    trapped = trap_notice(&self.argv[0], &e);
+                    Err(format!("instantiate: {e}"))
+                }
+                Ok(Err(e)) => {
+                    trapped = trap_notice(&self.argv[0], &e);
+                    Err(format!("{}: {e}", self.argv[0]))
+                }
                 Ok(Ok(code)) => Ok(code),
             }
         }
@@ -2729,6 +2736,8 @@ impl ChildRun {
         if code.is_err() && store.data().limits.refused() {
             self.notices
                 .write(&self._args.budget.pool_full(&self.argv[0]));
+        } else if let Some(notice) = trapped {
+            self.notices.write(&notice);
         }
         let fuel_used = self.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
         // Dropping the store closes the child's ends of its pipes, which ends
@@ -2792,6 +2801,21 @@ impl ChildRun {
         // Dropping the store closes the child's ends of its pipes.
         drop(store);
         (code, fuel_used)
+    }
+}
+
+/// What the shell's stderr is told when a child command stops other than by
+/// exiting, while starting or running: the trap, that it ran out of fuel,
+/// or only that it failed, since other errors can name host details. None
+/// for an interrupt: the execution's own error (a timeout, say) reports it.
+/// The full error, with its wasm backtrace, goes to the log alone (`child
+/// command failed`).
+fn trap_notice(cmd: &str, e: &wasmtime::Error) -> Option<String> {
+    match e.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::Interrupt) => None,
+        Some(wasmtime::Trap::OutOfFuel) => Some(format!("eryx: {cmd}: ran out of fuel\n")),
+        Some(trap) => Some(format!("eryx: {cmd}: trapped: {trap}\n")),
+        None => Some(format!("eryx: {cmd}: failed (the host's log has why)\n")),
     }
 }
 
