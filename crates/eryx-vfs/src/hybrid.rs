@@ -154,6 +154,18 @@ impl RestrictedDir {
         })
     }
 
+    /// A handle on `dir`, a directory just opened at `guest_path` with
+    /// [`open_with`](Self::open_with), as [`open_dir`](Self::open_dir)
+    /// would give. Not allowed on a single-file mount.
+    pub fn subdir_from(
+        &self,
+        guest_path: &str,
+        dir: std::fs::File,
+    ) -> std::io::Result<RestrictedDir> {
+        self.check_unrestricted(guest_path)?;
+        Ok(RestrictedDir::new(dir))
+    }
+
     /// Create a subdirectory. Not allowed on a single-file mount.
     pub fn create_dir(&self, guest_path: &str) -> std::io::Result<()> {
         self.check_allowed(guest_path)?;
@@ -896,9 +908,11 @@ impl<S: VfsStorage + Clone> HybridVfsCtx<S> {
     /// storage can back several preopens. Renames between it and another
     /// storage fail with `EXDEV`, like renames between filesystems.
     ///
-    /// `guest_path` is created in a writable `storage` if it's missing; a
-    /// read-only one (`dir_perms` without `MUTATE`) is left untouched, so it
-    /// should already contain it.
+    /// `guest_path` is created in a writable `storage` if it's missing (with
+    /// [`mkdir_sync`](VfsStorage::mkdir_sync), so only where the storage can:
+    /// an [`OverlayStorage`](crate::OverlayStorage) has only its root, which
+    /// it made itself); a read-only one (`dir_perms` without `MUTATE`) is
+    /// left untouched, so it should already contain it.
     pub fn add_storage_preopen(
         &mut self,
         guest_path: impl Into<String>,

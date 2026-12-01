@@ -133,6 +133,13 @@ the execution's. Two things in common toolchains lose it:
 A WASI preview 1 module (`wasm32-wasip1`) reports only 0 or 1 whatever it
 does, because eryx adapts it into a component when it loads it.
 
+A registered command that traps, rather than exiting, fails with status
+134, and the shell's stderr names the trap (or says it ran out of fuel), for
+example
+`` eryx: boom: trapped: wasm trap: wasm `unreachable` instruction executed ``.
+The full error, with its wasm backtrace, goes to the host's log, as a
+`child command failed` warning.
+
 ### Starting directory
 
 A command gets the shell's directory as `PWD`, but WASI has no working

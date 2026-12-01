@@ -4237,7 +4237,8 @@ mod tests {
         );
         assert!(result.is_ok(), "Large header substitution should succeed");
 
-        let substituted = String::from_utf8(result.unwrap()).unwrap();
+        let (substituted, _) = result.unwrap();
+        let substituted = String::from_utf8(substituted).unwrap();
 
         // Verify the secret was substituted
         assert!(
@@ -6064,7 +6065,8 @@ mod tests {
 
     /// Request framing with `requests` sent and awaiting responses.
     fn sent(requests: impl IntoIterator<Item = RequestKind>) -> HttpParsingState {
-        let requests: std::collections::VecDeque<_> = requests.into_iter().collect();
+        let requests: std::collections::VecDeque<_> =
+            requests.into_iter().map(Into::into).collect();
         HttpParsingState {
             started: !requests.is_empty(),
             requests,
@@ -6079,7 +6081,7 @@ mod tests {
         let masker = state.masker.as_mut().unwrap();
         masker.feed(
             b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n",
-            &mut std::collections::VecDeque::from([RequestKind::Other]),
+            &mut std::collections::VecDeque::from([RequestKind::Other.into()]),
         );
         masker.out.clear();
         state

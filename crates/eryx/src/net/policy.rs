@@ -34,7 +34,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use super::credential::Credential;
-use super::response::{self, CARRY_GRACE, CLOSED, RequestKind, UNSOLICITED};
+use super::response::{self, CARRY_GRACE, CLOSED, RequestKind, SentRequest, UNSOLICITED};
 use super::{
     Body, IpNet, MAX_HEADER_LEN, NetConfig, TcpError, TlsError, embedded_ipv4, find_header_end,
     host_matches_pattern, is_absolute_form, is_http2, read_buf_len, request_authorities,
@@ -491,13 +491,13 @@ impl NetPolicy {
     }
 
     /// Substitute secret placeholders in HTTP headers sent to `target_host`
-    /// on `port`.
+    /// on `port`, and say whether any was.
     pub(super) fn substitute_http_headers(
         &self,
         headers: &[u8],
         target_host: &str,
         port: u16,
-    ) -> Result<Vec<u8>, TcpError> {
+    ) -> Result<(Vec<u8>, bool), TcpError> {
         let text = String::from_utf8_lossy(headers);
 
         // The server routes by the Host header (or an absolute-form target),
@@ -515,6 +515,7 @@ impl NetPolicy {
         let request = request_line(&text).unwrap_or_default();
 
         let mut result = String::new();
+        let mut substituted = false;
 
         let mut lines = text.lines();
         // Request line (GET /path HTTP/1.1), passed through as is.
@@ -544,6 +545,7 @@ impl NetPolicy {
                             .into(),
                     ));
                 }
+                substituted |= substituted_value != value;
                 result.push_str(&format!("{name}: {substituted_value}\r\n"));
             } else {
                 result.push_str(line);
@@ -552,7 +554,7 @@ impl NetPolicy {
         }
 
         result.push_str("\r\n"); // End of headers
-        Ok(result.into_bytes())
+        Ok((result.into_bytes(), substituted))
     }
 
     /// Substitute secret placeholders in the value `text` of the header
@@ -692,9 +694,9 @@ pub(super) struct HttpParsingState {
     pub(super) skipped_crlf: bool,
     /// Whether a write was refused, after which every write is.
     pub(super) failed: bool,
-    /// The kinds of the requests sent and still awaiting a response, which
-    /// the connection's [`ResponseMasker`] frames those responses by.
-    pub(super) requests: VecDeque<RequestKind>,
+    /// The requests sent and still awaiting a response, which the
+    /// connection's [`ResponseMasker`] frames those responses by.
+    pub(super) requests: VecDeque<SentRequest>,
 }
 
 /// Lock a connection's framing state, which its framer (writes) and masker
@@ -802,8 +804,10 @@ impl RequestFramer {
             Vec::new()
         };
         masks.extend(self.credentials.iter().flat_map(|c| c.masks()));
-        let masker = response::ResponseMasker::new(masks)
-            .map(|m| m.carrying_credential(!self.credentials.is_empty()));
+        let masker = response::ResponseMasker::new(masks).map(|m| {
+            m.carrying_credential(!self.credentials.is_empty())
+                .for_origin(self.over_tls, &self.host, self.port)
+        });
         ResponseMasker {
             masker,
             error: None,
@@ -930,22 +934,25 @@ impl RequestFramer {
                     state.started = true;
                     state.skipped_crlf = false;
                     state.switches = switches_protocols(&headers);
-                    state.requests.push_back(RequestKind::of(&headers));
+                    state.requests.push_back(RequestKind::of(&headers).into());
                     if checked {
                         policy.check_http_rules(&headers, host, port, http_only)?;
                     }
-                    let headers = if self.substitute {
+                    let (headers, substituted) = if self.substitute {
                         policy.substitute_http_headers(&headers, host, port)?
                     } else {
-                        headers
+                        (headers, false)
                     };
                     // After substitution, so no placeholder is ever expanded
                     // inside a credential.
-                    let headers = if self.credentials.is_empty() {
-                        headers
+                    let (headers, injected) = if self.credentials.is_empty() {
+                        (headers, false)
                     } else {
                         inject_credentials(&headers, &self.credentials, host, port, self.over_tls)?
                     };
+                    if let Some(sent) = state.requests.back_mut() {
+                        sent.credentialed = substituted || injected;
+                    }
                     if self.http_only {
                         out.extend(to_origin_form(&headers, &self.authority));
                     } else {
@@ -1046,7 +1053,7 @@ fn to_origin_form(headers: &[u8], connected: &str) -> Vec<u8> {
 /// an echo of one (a log of earlier requests, say) can't be fetched in
 /// pieces shorter than the masks. A `CONNECT` or `Upgrade` request gets none
 /// (the framer refuses them on these connections anyway): what follows it
-/// isn't framed or masked.
+/// isn't framed or masked. Also says whether any credential was applied.
 ///
 /// # Errors
 ///
@@ -1059,7 +1066,7 @@ fn inject_credentials(
     host: &str,
     port: u16,
     over_tls: bool,
-) -> Result<Vec<u8>, TcpError> {
+) -> Result<(Vec<u8>, bool), TcpError> {
     // `request_body` has checked that the headers are UTF-8, and the
     // request line parses (`classify`).
     let text = String::from_utf8_lossy(headers);
@@ -1104,11 +1111,12 @@ fn inject_credentials(
         out.push_str(line);
         out.push_str("\r\n");
     }
+    let injected = !applied.is_empty();
     for credential in applied {
         out.push_str(&credential.header_lines());
     }
     out.push_str("Accept-Encoding: identity\r\n\r\n");
-    Ok(out.into_bytes())
+    Ok((out.into_bytes(), injected))
 }
 
 /// Frames and masks the responses read from one connection, by the requests
@@ -1278,6 +1286,58 @@ mod tests {
         }
     }
 
+    /// A request a header injection or a substituted secret went with is
+    /// marked credentialed, and only its response loses a `Location`
+    /// pointing elsewhere.
+    #[test]
+    fn offsite_redirects_are_dropped_only_after_credentialed_requests() {
+        let secret = SecretConfig {
+            placeholder: "PH_KEY".into(),
+            ..SecretConfig::new("real-key", vec!["api.test".into()])
+        };
+        let policy = Arc::new(
+            NetPolicy::new(
+                NetConfig::default(),
+                HashMap::from([("KEY".to_string(), secret)]),
+            )
+            .unwrap(),
+        );
+        let credentials = [Arc::new(
+            Credential::bearer("tok")
+                .for_hosts(["api.test:443"])
+                .for_paths(["/api/"]),
+        )];
+        let mut framer = policy
+            .request_framer("api.test", 443, true)
+            .with_credentials(&credentials);
+        let sent = framer
+            .frame(
+                b"GET /api/x HTTP/1.1\r\nHost: api.test\r\n\r\n\
+                  GET /plain HTTP/1.1\r\nHost: api.test\r\n\r\n\
+                  GET /k HTTP/1.1\r\nHost: api.test\r\nX-Key: PH_KEY\r\n\r\n",
+            )
+            .unwrap();
+        assert!(String::from_utf8(sent).unwrap().contains("X-Key: real-key"));
+        let flags: Vec<bool> = lock(&framer.state)
+            .requests
+            .iter()
+            .map(|r| r.credentialed)
+            .collect();
+        assert_eq!(flags, [true, false, true]);
+
+        let mut read = framer.response_masker();
+        let masker = read.masker.as_mut().unwrap();
+        let redirect =
+            b"HTTP/1.1 302 Found\r\nLocation: https://blobs.test/x\r\nContent-Length: 0\r\n\r\n";
+        masker.feed(&redirect.repeat(3), &mut lock(&framer.state).requests);
+        let bare = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n";
+        let kept = std::str::from_utf8(redirect).unwrap();
+        assert_eq!(
+            String::from_utf8(std::mem::take(&mut masker.out)).unwrap(),
+            [bare, kept, bare].concat()
+        );
+    }
+
     /// No policy, outer or narrowed, is built from a config that doesn't
     /// validate, and the error is the config's own.
     #[test]
@@ -1403,7 +1463,9 @@ mod tests {
         ];
         let inject = |head: &str, credentials: &[Arc<Credential>]| {
             String::from_utf8(
-                inject_credentials(head.as_bytes(), credentials, "api.test", 443, true).unwrap(),
+                inject_credentials(head.as_bytes(), credentials, "api.test", 443, true)
+                    .unwrap()
+                    .0,
             )
             .unwrap()
         };
@@ -1440,7 +1502,9 @@ mod tests {
         };
         let inject = |head: &str, credentials: &[Arc<Credential>]| {
             String::from_utf8(
-                inject_credentials(head.as_bytes(), credentials, "api.test", 443, true).unwrap(),
+                inject_credentials(head.as_bytes(), credentials, "api.test", 443, true)
+                    .unwrap()
+                    .0,
             )
             .unwrap()
         };

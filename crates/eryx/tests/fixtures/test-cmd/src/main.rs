@@ -302,6 +302,8 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_secs(secs.parse().unwrap_or(0)));
             Ok(String::new())
         }
+        // Abort: a wasm trap (`unreachable`), not an exit.
+        ["abort"] => std::process::abort(),
         ["spin"] => loop {
             std::hint::spin_loop();
         },

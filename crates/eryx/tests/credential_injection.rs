@@ -134,7 +134,8 @@ def get(url):
 /// to their host and port, under their paths, over TLS. A guest-sent copy is
 /// replaced, never kept or doubled; the echoed values come back masked, and
 /// the script has no env var, placeholder or error message holding them. A
-/// redirect to another host gets nothing; one to the same host is matched
+/// redirect to another host loses its `Location`, so the script sees the
+/// `302` and goes nowhere; one to the same host is followed and matched
 /// again. Over plain HTTP the request is refused rather than sent without
 /// them.
 #[tokio::test]
@@ -203,7 +204,7 @@ print('leak: {ACCESS} {ID}')
         public.len() == 1 && public[0].contains("Bearer guest") && !public[0].contains(ACCESS),
         "{public:?}"
     );
-    // Not to another host (directly or redirected) or port.
+    // Not to another host or port; the redirect there isn't followed.
     for head in requests.iter().filter(|r| r.contains("other.test")) {
         assert!(
             !head.contains(ACCESS) && !head.contains(ID),
@@ -215,8 +216,12 @@ print('leak: {ACCESS} {ID}')
             .iter()
             .filter(|r| r.contains("Host: other.test"))
             .count(),
-        2,
+        1,
         "{requests:?}"
+    );
+    assert!(
+        out.contains("redirect other: error: HTTP Error 302"),
+        "{out}"
     );
     let other_port_seen = seen2.lock().unwrap().clone();
     assert_eq!(other_port_seen.len(), 1, "{other_port_seen:?}");

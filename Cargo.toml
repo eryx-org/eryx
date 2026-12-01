@@ -82,6 +82,7 @@ tonic-prost-build = "0.14"
 tracing = "0.1"
 tracing-error = "0.2"
 tracing-opentelemetry = "0.34"
+url = "2.5"            # redirect targets on credentialed requests
 uuid = "1"
 walkdir = "2.5"
 # Browser WASM bindings. Exact pin: must match the mise `cargo:wasm-bindgen-cli`

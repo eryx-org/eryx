@@ -179,6 +179,10 @@ With [mounts](#mounts), the server also sends **`FsRequest`** messages as the co
 
 If the client disconnects, the server cancels the in-flight execution, including CPU-bound code, and returns the sandbox to the pool promptly instead of waiting for timeouts. A client may instead half-close its side of the stream (e.g. grpc-go's `CloseSend()`) and keep reading: execution then runs to completion, but any callback the script awaits after that fails immediately, since no response can arrive.
 
+### What a server supports
+
+An older server ignores fields it doesn't know without an error, so a client that relies on one checks for it. `GetInfo` returns the server's `version` (for logs) and its `capabilities`: mount access reports (`report_access`), write budgets (`max_write_bytes`), nested listings, header injections, and redirect redaction (a credentialed request's redirect elsewhere loses its `Location`). A server older than `GetInfo` answers `UNIMPLEMENTED` and supports none of them. Every `ExecuteResult` lists the same `capabilities`, from the server that ran the code: behind a load balancer that may not be the one `GetInfo` asked, so check the result before applying a run's changes.
+
 ## Configuring a request
 
 `ExecuteRequest` mirrors the sandbox configuration available in the Rust API. Each knob maps to a feature documented elsewhere in this guide:
