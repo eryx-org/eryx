@@ -68,6 +68,7 @@ Every flag also has an environment variable, so the server is easy to configure 
 | `--shell-command` | `ERYX_SHELL_COMMANDS` (`;`-separated) | *(none)* | A shell command, `NAME[,NAME...]=PATH[@sha256:<hex>]`: a `.wasm` or `.cwasm` file, the `.wasm` optionally pinned to its digest. Repeatable; empty entries and an empty variable mean none. See [Commands from a registry](#commands-from-a-registry) and [External Commands](./sandboxes.md#external-commands). |
 | `--shell-command-tunnels` | `ERYX_SHELL_COMMAND_TUNNELS` (`,`-separated) | *(none)* | Let a `--shell-command` name open blind `CONNECT` tunnels through the child proxy (no secret substitution, no HTTP rules). A request can turn it off (`commands`), not on. |
 | `--shell-command-spawn` | `ERYX_SHELL_COMMAND_SPAWN` (`,`-separated) | *(none)* | Let a `--shell-command` name run commands itself, as git runs `git`. A request can turn it off (`commands`), not on. |
+| `--shell-command-mount` | `ERYX_SHELL_COMMAND_MOUNTS` (`;`-separated) | *(none)* | `NAME[,NAME...]=HOST:GUEST[:ro]`: mount host directory `HOST` read-only at `GUEST` for those `--shell-command` names and the commands they spawn, not for the shell or other commands. Refer to [Command mounts](#command-mounts). |
 | `--max-child-host-bytes` | `ERYX_MAX_CHILD_HOST_BYTES` | `67108864` (64 MiB) | Ceiling on `resource_limits.max_child_host_bytes`, and the value for requests that set none: the host memory a shell execution's commands' arguments and environments may hold at once. |
 | `--max-child-memory-bytes` | `ERYX_MAX_CHILD_MEMORY_BYTES` | `268435456` (256 MiB) | Ceiling on `resource_limits.max_child_memory_bytes`, and the value for requests that set none: the memory a shell execution's running commands may hold together, on top of `--max-memory-bytes`. Raising it raises the host memory one execution can use. |
 | `--tls-cert` | `ERYX_TLS_CERT` | *(off)* | PEM certificate chain; enables TLS. Requires `--tls-key`. |
@@ -105,9 +106,18 @@ A request with `language = LANGUAGE_SHELL` runs a shell script against the serve
 - **Which commands:** `allowed_commands` narrows a request to some of them.
 - **Per command:** `commands` narrows what each one gets: a narrower network for its children, or no tunnels or spawning. A server older than this field ignores it, as proto3 does any unknown field, so a client can only count on `no_tunnels`, `no_spawn` or a narrower network being enforced by a server new enough to know `commands`.
 - **Network:** commands only reach it through `network_config.child_network`. There's none without it.
-- **Limits:** `resource_limits.max_child_host_bytes` bounds their arguments and environments, under `--max-child-host-bytes`, and `resource_limits.max_child_memory_bytes` the memory they hold together, under `--max-child-memory-bytes`.
+- **Limits:** `resource_limits.max_child_host_bytes` bounds their arguments and environments, under `--max-child-host-bytes`, and `resource_limits.max_child_memory_bytes` the memory they hold together, under `--max-child-memory-bytes`. That is one pool per execution, shared by every running command, including those a command spawns; there's no per-command limit, so one command can use all of it. A running command keeps the memory it has grown to until it exits, so a command that spawns another while it runs needs room for both.
 - **Results:** `ExecuteResult.exit_code` is the script's exit status. Trace events report each command as `process_start` and `process_end`, with `pid` and `exit_code`; a command spawned by another command carries its spawner's pid as `ppid`.
 - **Sessions:** `persist_state` and `state_snapshot` carry the shell's variables and functions across requests, as for the other guests.
+
+### Command mounts
+
+`--shell-command-mount NAME[,NAME...]=HOST:GUEST[:ro]` (`ERYX_SHELL_COMMAND_MOUNTS`, entries separated by `;`) gives some commands a host directory that nothing else in the execution sees, such as a dependency tree baked into the server's image for a build command.
+- **Who sees it:** the named commands, and any command they spawn (`--shell-command-spawn`). Name a command too if the shell runs it directly as well as through another. The shell itself and other commands don't see it.
+- **Read-only:** always. `:ro` is optional, and any other mode fails startup.
+- **At startup:** each name must be a `--shell-command`, `HOST` and `GUEST` must be absolute paths without `.`, `..`, empty parts or a trailing `/` (and `GUEST` not `/`), and `HOST` must be a directory. Anything else fails startup, naming the entry.
+- **Symlinks:** a relative link inside the directory is followed if it stays inside. An absolute link, even to a file inside, and one that climbs out, are refused. A tree with absolute links, as some package managers make, needs them rewritten to relative ones first.
+- **Limits:** the server reads the directory itself, so the `--max-mount-*` limits on a request's client-served `mounts` don't apply to it. `--max-open-host-files` does: it counts the files open at once, not in total.
 
 ### Environments
 
