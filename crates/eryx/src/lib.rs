@@ -146,7 +146,7 @@ pub use language::Language;
 pub use library::RuntimeLibrary;
 pub use net::{
     ChildNetwork, ChildProxy, ConnectionManager, Credential, DEFAULT_BLOCKED_NETWORKS, HttpRule,
-    IpNet, NetConfig, NetTraffic, Resolver, TcpError, TlsError,
+    IpNet, NetConfig, NetTraffic, Resolver, TcpError, TlsError, register_net_metrics,
 };
 pub use package::{ExtractedPackage, PackageFormat};
 pub use pool::{PoolConfig, PoolError, PoolStats, PooledSandbox, SandboxPool};

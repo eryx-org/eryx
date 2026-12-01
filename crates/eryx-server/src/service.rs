@@ -1731,6 +1731,7 @@ async fn execute_with_session(
         let handler = tokio::spawn(async move {
             let result = run_net_handler(rx, manager).await;
             tracing::info!("network handler stopped");
+            crate::metrics::record_traffic(result);
             result
         });
         (Some(tx), Some(handler), child_net)

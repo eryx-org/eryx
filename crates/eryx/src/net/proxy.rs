@@ -34,6 +34,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
+use super::count::{self, Denial};
 use super::credential::Credential;
 use super::policy::{NetPolicy, RequestFramer, ResponseMasker};
 use super::{
@@ -533,6 +534,7 @@ impl Shared {
             .filter_map(|b| b.bytes().max())
             .min()
             .unwrap_or_default();
+        count::deny(Denial::ByteLimit);
         ProxyError::Refused(format!(
             "network limit reached: {max} bytes sent and received"
         ))
@@ -650,9 +652,21 @@ async fn serve(shared: &Shared, mut client: TcpStream) -> Result<(), ProxyError>
         .map(NetBudget::try_acquire)
         .collect::<Result<Vec<_>, _>>();
     let result = match permits {
-        Err(_) => Err(ProxyError::Busy),
+        Err(_) => {
+            count::deny(Denial::ConnectionLimit);
+            Err(ProxyError::Busy)
+        }
         Ok(_permits) => route(shared, &mut client).await,
     };
+    count::proxied(match &result {
+        Ok(()) => "ok",
+        Err(ProxyError::BadRequest(_)) => "bad_request",
+        Err(ProxyError::Refused(_)) => "refused",
+        Err(ProxyError::AuthRequired) => "auth_required",
+        Err(ProxyError::Busy) => "busy",
+        Err(ProxyError::Upstream(_)) => "upstream_error",
+        Err(ProxyError::Io(_)) => "client_error",
+    });
     if let Err(e) = &result
         && let Some(response) = e.response(&shared.policy)
     {
@@ -741,11 +755,13 @@ async fn connect(
 
     if shared.allow_tunnels {
         if policy.has_http_rules(host, port) {
+            count::deny(Denial::TunnelRefused);
             return Err(ProxyError::Refused(format!(
                 "{host} has HTTP rules, so it can't be tunnelled"
             )));
         }
         if shared.credentials.iter().any(|c| c.for_host(host, port)) {
+            count::deny(Denial::TunnelRefused);
             return Err(ProxyError::Refused(format!(
                 "{host} has a credential, so it can't be tunnelled"
             )));
@@ -1335,6 +1351,36 @@ mod tests {
         let proxy = super::tests::proxy(blocked, ChildNetwork::Inherit, false);
         let (_, status) = connect_to(&proxy, &format!("api.test:{port}")).await;
         assert!(status.contains(" 403 "), "{status}");
+    }
+
+    /// The proxy's requests are counted by result, and its refusals by
+    /// reason, never by host.
+    #[tokio::test]
+    async fn proxied_requests_and_refusals_are_counted() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (port, cert, _) = upstream(false).await;
+        let proxy = proxy(config(&cert), ChildNetwork::Inherit, false);
+        let (_, status) = connect_to(&proxy, &format!("evil.test:{port}")).await;
+        assert!(status.contains(" 403 "), "{status}");
+        let ruled = config(&cert).allow_http(crate::net::HttpRule::new("api.test"));
+        let proxy = super::tests::proxy(ruled, ChildNetwork::Inherit, true);
+        let (_, status) = connect_to(&proxy, &format!("api.test:{port}")).await;
+        assert!(status.contains(" 403 "), "{status}");
+
+        let rendered = handle.render();
+        for series in [
+            r#"eryx_net_proxy_requests_total{result="refused"} 2"#,
+            r#"eryx_net_denied_total{reason="host_not_allowed"} 1"#,
+            r#"eryx_net_denied_total{reason="tunnel_refused"} 1"#,
+        ] {
+            assert!(
+                rendered.contains(series),
+                "missing {series} in:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("evil.test"), "{rendered}");
     }
 
     /// Inside a CONNECT, only HTTP/1.1 requests for that host go through.

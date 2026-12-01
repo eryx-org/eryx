@@ -19,6 +19,8 @@ use std::time::Duration;
 
 pub use ipnet::IpNet;
 
+mod count;
+pub use count::register_net_metrics;
 mod credential;
 mod policy;
 mod proxy;
@@ -1689,10 +1691,13 @@ impl ConnectionManager {
     }
 
     fn over_limit(&self) -> TcpError {
-        TcpError::NotPermitted(format!(
-            "network limit reached: {} bytes sent and received",
-            self.budget.bytes().max().unwrap_or_default()
-        ))
+        count::refuse(
+            count::Denial::ByteLimit,
+            format!(
+                "network limit reached: {} bytes sent and received",
+                self.budget.bytes().max().unwrap_or_default()
+            ),
+        )
     }
 
     /// `Err` once the byte limit is spent.
@@ -1904,10 +1909,12 @@ impl ConnectionManager {
         // handshakes it wouldn't count, as the proxy refuses them.
         self.check_bytes_left()?;
 
-        let permit = self
-            .budget
-            .try_acquire()
-            .map_err(|_| TcpError::NotPermitted("connection limit reached".into()))?;
+        let permit = self.budget.try_acquire().map_err(|_| {
+            count::refuse(
+                count::Denial::ConnectionLimit,
+                "connection limit reached".into(),
+            )
+        })?;
 
         let connect_timeout =
             Self::effective_timeout(self.policy.config.connect_timeout, timeout_ms);
@@ -2516,7 +2523,12 @@ fn is_http2(data: &[u8]) -> bool {
 /// since the host checks read it as a host and a port, and a server might
 /// read anything else differently.
 fn request_body(headers: &[u8]) -> Result<Body, TcpError> {
-    let ambiguous = |what: &str| TcpError::NotPermitted(format!("ambiguous HTTP request: {what}"));
+    let ambiguous = |what: &str| {
+        count::refuse(
+            count::Denial::MalformedHttp,
+            format!("ambiguous HTTP request: {what}"),
+        )
+    };
     let text = std::str::from_utf8(headers).map_err(|_| ambiguous("headers are not UTF-8"))?;
     let lines = text
         .strip_suffix("\r\n\r\n")
@@ -4964,6 +4976,53 @@ mod tests {
         let err = m.tls_upgrade(handle, "127.0.0.1", 0).await.unwrap_err();
         assert!(matches!(&err, TlsError::Tcp(e) if limit(e)), "{err}");
         assert!(m.tcp_connections.contains_key(&handle));
+    }
+
+    /// Connections, failed dials and refusals are counted by closed labels,
+    /// never by host.
+    #[tokio::test]
+    async fn connections_and_refusals_are_counted() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // A port nothing listens on: bound, then let go.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let config = NetConfig::permissive()
+            .block_host("blocked.example")
+            .with_max_connections(1);
+        let mut m = ConnectionManager::new(config, HashMap::new()).unwrap();
+
+        let err = m.tcp_connect("blocked.example", 443, 0).await.unwrap_err();
+        assert!(matches!(err, TcpError::NotPermitted(_)), "{err}");
+        let err = m
+            .tcp_connect("127.0.0.1", closed_port, 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TcpError::ConnectionRefused), "{err}");
+        let (connected, _server) = tokio::join!(m.tcp_connect("127.0.0.1", port, 0), async {
+            listener.accept().await.unwrap().0
+        });
+        connected.unwrap();
+        let err = m.tcp_connect("127.0.0.1", port, 0).await.unwrap_err();
+        assert!(matches!(err, TcpError::NotPermitted(_)), "{err}");
+
+        let rendered = handle.render();
+        for series in [
+            r#"eryx_net_denied_total{reason="host_blocked"} 1"#,
+            r#"eryx_net_denied_total{reason="connection_limit"} 1"#,
+            r#"eryx_net_connect_failures_total{reason="refused"} 1"#,
+            r#"eryx_net_connections_total{transport="tcp"} 1"#,
+        ] {
+            assert!(
+                rendered.contains(series),
+                "missing {series} in:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("blocked.example"), "{rendered}");
     }
 
     /// A write reports the guest's own length, all of the (substituted) bytes
