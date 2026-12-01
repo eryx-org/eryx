@@ -1105,7 +1105,6 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                         .record(f64::from(mounts.requests()));
                 }
 
-                record_result(result_msg.as_ref().ok(), language);
                 match result_msg {
                     Ok(mut result_msg) => {
                         // The writable mounts' changes, unless the client
@@ -1120,6 +1119,8 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                             send_mount_changes(mounts, &server_tx_result, &mut result_msg).await;
                             send_mount_accesses(mounts, &server_tx_result, &mut result_msg).await;
                         }
+                        // After the mounts' changes, which can fail the run
+                        record_result(Some(&result_msg), language);
                         result_msg.capabilities = capabilities();
                         let msg = ServerMessage {
                             message: Some(server_message::Message::ExecuteResult(Box::new(
@@ -1130,6 +1131,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                         let _ = server_tx_result.send(msg).await;
                     }
                     Err(_) => {
+                        record_result(None, language);
                         tracing::error!("execution panicked");
                         metrics::counter!(
                             crate::metrics::EXECUTIONS_TOTAL,
@@ -1265,10 +1267,16 @@ fn record_result(result: Option<&ExecuteResult>, language: eryx::Language) {
             crate::metrics::failure_kind_label(kind),
         );
     }
+    // Zero is "not measured" (a suspension, or an error with no stats),
+    // which would drag the quantiles down.
     if let Some(stats) = &result.stats {
-        metrics::histogram!("eryx_execution_peak_memory_bytes")
-            .record(stats.peak_memory_bytes as f64);
-        metrics::histogram!("eryx_execution_fuel_consumed").record(stats.fuel_consumed as f64);
+        if stats.peak_memory_bytes > 0 {
+            metrics::histogram!("eryx_execution_peak_memory_bytes")
+                .record(stats.peak_memory_bytes as f64);
+        }
+        if stats.fuel_consumed > 0 {
+            metrics::histogram!("eryx_execution_fuel_consumed").record(stats.fuel_consumed as f64);
+        }
     }
     if language == eryx::Language::Shell {
         // No exit status: it timed out, ran out of fuel, ...

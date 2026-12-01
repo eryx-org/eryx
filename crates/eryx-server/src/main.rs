@@ -936,7 +936,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tracer_provider = setup_tracing()?;
 
-    let args = Args::parse();
+    let mut args = Args::parse();
     // A zero ceiling would fail (or forbid) every request rather than mean
     // "unlimited", so refuse it up front.
     for (flag, value) in [
@@ -1006,6 +1006,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     })?;
     tracing::info!(%args.metrics_addr, "prometheus metrics endpoint started");
+    // An empty ERYX_METRICS_CALLBACK_NAMES (or a stray comma) names nothing.
+    args.metrics_callback_names.retain(|name| !name.is_empty());
     eryx_server::metrics::register_zero(&args.metrics_callback_names);
 
     // Python's pool is built and prewarmed up front, as before; the other
