@@ -63,7 +63,14 @@ fn parse(args: &[String]) -> Result<Request, String> {
 /// shell has run and hashed), then the files of that name in `$PATH`.
 fn locate<SE: ShellExtensions>(shell: &Shell<SE>, name: &str, all: bool) -> Vec<PathBuf> {
     if name.contains('/') {
-        return if shell.absolute_path(name).is_file() {
+        // A file, or a host command's table path (`which "$(which ls)"`),
+        // which runs too but isn't a file.
+        let path = shell.absolute_path(name);
+        let host_command = path.starts_with(crate::COMMAND_DIR)
+            && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                shell.program_location_cache().get(n).as_deref() == Some(path.as_path())
+            });
+        return if host_command || path.is_file() {
             vec![PathBuf::from(name)]
         } else {
             vec![]

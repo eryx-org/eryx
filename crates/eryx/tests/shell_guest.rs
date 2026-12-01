@@ -1557,6 +1557,7 @@ which ls; echo "ls=$?"
 which tool; echo "tool=$?"
 which cat; which -a cat
 which /tmp/bin/tool ./nope
+which "$(which ls)" /eryx/bin/nope; echo "abs=$?"
 which nope; echo "nope=$?"
 which ls nope; echo "some=$?"
 which echo f dir /tmp/bin; echo "skipped=$?"
@@ -1568,7 +1569,7 @@ which -x ls; echo "bad=$?"
     assert_eq!(
         stdout,
         "/eryx/bin/ls\nls=0\n/tmp/bin/tool\ntool=0\n/eryx/bin/cat\n/eryx/bin/cat\n/tmp/bin/cat\n\
-         /tmp/bin/tool\nnope=1\n/eryx/bin/ls\nsome=1\nskipped=1\nnone=1\nbad=2\n"
+         /tmp/bin/tool\n/eryx/bin/ls\nabs=1\nnope=1\n/eryx/bin/ls\nsome=1\nskipped=1\nnone=1\nbad=2\n"
     );
     assert_eq!(
         stderr,
