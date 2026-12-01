@@ -35,7 +35,7 @@ pub(super) const PROXY_RESULTS: [&str; 7] = [
     "auth_required",
     "busy",
     "upstream_error",
-    "client_error",
+    "io_error",
 ];
 
 /// Why the policy refused a connection or a request: the `reason` label.

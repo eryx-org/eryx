@@ -88,6 +88,16 @@ impl Outcome {
         }
     }
 
+    /// A command that failed to instantiate with `error`: a trap in its
+    /// start function is classified as one, anything else couldn't start it.
+    pub(super) fn instantiate_failed(error: &wasmtime::Error, refused: bool) -> Self {
+        match error.downcast_ref::<wasmtime::Trap>() {
+            Some(_) => Self::trapped(error, refused),
+            None if refused => Outcome::MemoryLimit,
+            None => Outcome::SpawnFailed,
+        }
+    }
+
     /// A command that stopped with `error` other than by exiting; `refused`
     /// if the child memory pool refused it memory.
     pub(super) fn trapped(error: &wasmtime::Error, refused: bool) -> Self {

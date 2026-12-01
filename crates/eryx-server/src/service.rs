@@ -1092,10 +1092,10 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                     &cancel_exec,
                 ))
                 .catch_unwind();
-                let result_msg = tokio::select! {
-                    result = execution => result,
-                    () = cancel_exec.cancelled() => Ok(cancelled_result()),
-                    () = resp_tx_final.closed() => Ok(cancelled_result()),
+                let (result_msg, disconnected) = tokio::select! {
+                    result = execution => (result, false),
+                    () = cancel_exec.cancelled() => (Ok(cancelled_result()), true),
+                    () = resp_tx_final.closed() => (Ok(cancelled_result()), true),
                 };
                 let panicked = result_msg.is_err();
                 // Fail anything still asking the client, and free the cache.
@@ -1120,7 +1120,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                             send_mount_accesses(mounts, &server_tx_result, &mut result_msg).await;
                         }
                         // After the mounts' changes, which can fail the run
-                        record_result(Some(&result_msg), language);
+                        record_result(Some(&result_msg), disconnected, language);
                         result_msg.capabilities = capabilities();
                         let msg = ServerMessage {
                             message: Some(server_message::Message::ExecuteResult(Box::new(
@@ -1131,14 +1131,8 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                         let _ = server_tx_result.send(msg).await;
                     }
                     Err(_) => {
-                        record_result(None, language);
+                        record_result(None, false, language);
                         tracing::error!("execution panicked");
-                        metrics::counter!(
-                            crate::metrics::EXECUTIONS_TOTAL,
-                            "status" => "panic",
-                            "failure_kind" => "panic",
-                        )
-                        .increment(1);
                         // Without this the stream would end with OK status and no
                         // ExecuteResult.
                         let _ = resp_tx_final
@@ -1250,16 +1244,36 @@ impl Drop for InFlight {
     }
 }
 
-/// Record a finished execution's resource use and a shell script's exit
-/// status, and mark the request's span as failed unless it succeeded or
-/// suspended. `None` is a panic.
-fn record_result(result: Option<&ExecuteResult>, language: eryx::Language) {
+/// Count a finished execution, as its client gets it (after its mounts'
+/// changes, which can fail it), with its resource use and a shell script's
+/// exit status, and mark the request's span as failed unless it succeeded or
+/// suspended. `None` is a panic; `disconnected`, a client that went away.
+fn record_result(result: Option<&ExecuteResult>, disconnected: bool, language: eryx::Language) {
     let span = tracing::Span::current();
     let Some(result) = result else {
         span.record("otel.status_description", "panic");
+        metrics::counter!(
+            crate::metrics::EXECUTIONS_TOTAL,
+            "status" => "panic",
+            "failure_kind" => "panic",
+        )
+        .increment(1);
         return;
     };
     let kind = result.failure_kind();
+    let status = if disconnected {
+        "cancelled"
+    } else if result.success {
+        "success"
+    } else {
+        "error"
+    };
+    metrics::counter!(
+        crate::metrics::EXECUTIONS_TOTAL,
+        "status" => status,
+        "failure_kind" => crate::metrics::failure_kind_label(kind),
+    )
+    .increment(1);
     if !matches!(kind, FailureKind::Unspecified | FailureKind::Suspended) {
         // Only the kind: the error text may come from the script
         span.record(
@@ -1290,12 +1304,6 @@ fn record_result(result: Option<&ExecuteResult>, language: eryx::Language) {
 fn cancelled_result() -> ExecuteResult {
     tracing::warn!("client disconnected, aborting execution");
     metrics::counter!("eryx_executions_cancelled_total").increment(1);
-    metrics::counter!(
-        crate::metrics::EXECUTIONS_TOTAL,
-        "status" => "cancelled",
-        "failure_kind" => "cancelled",
-    )
-    .increment(1);
     ExecuteResult {
         success: false,
         error: "execution cancelled: client disconnected".to_string(),
@@ -1985,12 +1993,6 @@ async fn execute_with_session(
                 snapshot_bytes = snapshot_bytes.len(),
                 "session execution completed"
             );
-            metrics::counter!(
-                crate::metrics::EXECUTIONS_TOTAL,
-                "status" => "success",
-                "failure_kind" => "none",
-            )
-            .increment(1);
             metrics::histogram!("eryx_execution_duration_seconds").record(duration.as_secs_f64());
             // The structured result is a programmatic side channel, so scrubbing is
             // opt-in (params.scrub_result), independent of the stdout/stderr policy.
@@ -2052,12 +2054,6 @@ async fn execute_with_session(
                 failure_kind = ?failure_kind,
                 "session execution completed"
             );
-            metrics::counter!(
-                crate::metrics::EXECUTIONS_TOTAL,
-                "status" => "error",
-                "failure_kind" => crate::metrics::failure_kind_label(failure_kind),
-            )
-            .increment(1);
             metrics::histogram!("eryx_execution_duration_seconds").record(duration.as_secs_f64());
             // For a script exception the traceback is already in `stderr`
             // (CPython-style); `error` is reserved for sandbox failures, so leave

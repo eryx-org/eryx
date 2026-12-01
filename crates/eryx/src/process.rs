@@ -2762,11 +2762,7 @@ impl ChildRun {
         let (code, outcome, trapped) = match ran {
             Err(e) => (
                 Err(format!("instantiate: {e}")),
-                if refused {
-                    count::Outcome::MemoryLimit
-                } else {
-                    count::Outcome::SpawnFailed
-                },
+                count::Outcome::instantiate_failed(&e, refused),
                 trap_notice(&self.argv[0], &e),
             ),
             Ok(Err(e)) => (
