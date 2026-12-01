@@ -5179,3 +5179,232 @@ async fn header_injections_reach_shell_commands_with_scrubbed_proxies() {
     );
     assert!(!stdout.contains("eryx:"), "{stdout}");
 }
+
+/// `GetInfo` names the server's version and the protocol features it
+/// honours, and every `ExecuteResult` lists the same features.
+#[tokio::test]
+async fn capabilities_are_reported_by_get_info_and_every_result() {
+    use eryx_server::proto::eryx::v1::{Capability, GetInfoRequest};
+
+    let channel = start_server().await;
+    let info = EryxClient::new(channel.clone())
+        .get_info(GetInfoRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+    let want = [
+        Capability::MountAccessReports,
+        Capability::MountWriteBudget,
+        Capability::NestedListings,
+        Capability::HeaderInjections,
+        Capability::RedirectRedaction,
+    ]
+    .map(|c| c as i32);
+    assert_eq!(info.capabilities, want);
+    for code in ["1", "raise SystemExit(3)"] {
+        let result = execute_request(
+            channel.clone(),
+            ExecuteRequest {
+                code: code.to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.capabilities, want, "{code}");
+    }
+}
+
+/// A server on 127.0.0.1 whose `/api/away` and `/public/away` redirect to
+/// another host with a signed URL, `/api/home` to `/api/landed` on its own,
+/// and which answers anything else `200 landed`.
+async fn redirecting_server() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let path = head.split(' ').nth(1).unwrap_or_default();
+                let response = match path {
+                    "/api/away" | "/public/away" => {
+                        let to = "http://elsewhere.test/log?sig=SIGNED";
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Location: {to}\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    }
+                    "/api/home" => "HTTP/1.1 302 Found\r\nLocation: /api/landed\r\n\
+                                    Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                    _ => "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nlanded"
+                        .to_string(),
+                };
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// The network config of the redirect tests: a header injection for
+/// `/api` on the redirecting server, over plain HTTP.
+fn redirect_network(port: u16) -> eryx_server::proto::eryx::v1::NetworkConfig {
+    use eryx_server::proto::eryx::v1::{HeaderInjection, HttpHeader, HttpRule, NetworkConfig};
+    NetworkConfig {
+        allowed_hosts: vec!["127.0.0.1".to_string()],
+        // Replaces the default list, which blocks loopback.
+        blocked_hosts: vec!["blocked.invalid".to_string()],
+        allowed_networks: vec!["127.0.0.0/8".to_string()],
+        allow_plaintext_secrets: true,
+        header_injections: vec![HeaderInjection {
+            headers: vec![HttpHeader {
+                name: "Authorization".to_string(),
+                value: "Bearer redirect-token-0123456789".to_string(),
+            }],
+            http_rules: vec![HttpRule {
+                host: format!("127.0.0.1:{port}"),
+                paths: vec!["/api".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// A response to a request a header injection went with loses a
+/// `Location` and `Content-Location` pointing at another host (#1268), so
+/// the guest never sees the signed URL and its client stops at the `302`;
+/// a redirect on the same host is followed, and a response to a request
+/// with no injection keeps its headers.
+#[tokio::test]
+async fn credentialed_redirects_elsewhere_lose_their_location() {
+    let port = redirecting_server().await;
+    let limits = eryx_server::service::ServerLimits {
+        allow_plaintext_secrets: true,
+        ..Default::default()
+    };
+    let channel = start_server_with(2, |pool| EryxService::new(pool).with_limits(limits)).await;
+    let code = format!(
+        "import http.client, urllib.request\n\
+         def raw(path):\n\
+         \x20   c = http.client.HTTPConnection('127.0.0.1', {port}, timeout=10)\n\
+         \x20   c.request('GET', path)\n\
+         \x20   r = c.getresponse()\n\
+         \x20   return f'{{r.status}} {{r.getheader(\"Location\")}} {{r.getheader(\"Content-Location\")}}'\n\
+         def follow(path):\n\
+         \x20   try:\n\
+         \x20       return urllib.request.urlopen(f'http://127.0.0.1:{port}{{path}}', timeout=10).read().decode()\n\
+         \x20   except Exception as e:\n\
+         \x20       return f'error: {{e}}'\n\
+         print('away:', raw('/api/away'))\n\
+         print('follow away:', follow('/api/away'))\n\
+         print('home:', follow('/api/home'))\n\
+         print('public:', raw('/public/away'))\n"
+    );
+    let result = execute_request(
+        channel,
+        ExecuteRequest {
+            code,
+            network_config: Some(redirect_network(port)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        result.success,
+        "{} {}",
+        result.error,
+        result.stderr.to_lossy()
+    );
+    let stdout = result.stdout.to_lossy();
+    assert!(stdout.contains("away: 302 None None\n"), "{stdout}");
+    assert!(
+        stdout.contains("follow away: error: HTTP Error 302"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("home: landed\n"), "{stdout}");
+    let signed = "http://elsewhere.test/log?sig=SIGNED";
+    assert!(
+        stdout.contains(&format!("public: 302 {signed} {signed}\n")),
+        "{stdout}"
+    );
+}
+
+/// JavaScript's `fetch` stops at a credentialed redirect elsewhere, which
+/// has no `Location` left to follow, and follows one on the same host.
+#[cfg(feature = "javascript")]
+#[tokio::test]
+async fn credentialed_redirects_elsewhere_stop_javascripts_fetch() {
+    use eryx_server::proto::eryx::v1::Language;
+
+    let port = redirecting_server().await;
+    let create: eryx_server::service::PoolFactory = Arc::new(|| {
+        Box::pin(async {
+            let config = PoolConfig::default().with_max_size(1);
+            Ok(Arc::new(
+                SandboxPool::new(Sandbox::embedded().javascript(), config).await?,
+            ))
+        })
+    });
+    let limits = eryx_server::service::ServerLimits {
+        allow_plaintext_secrets: true,
+        ..Default::default()
+    };
+    let channel = start_server_with(2, |pool| {
+        EryxService::new(pool)
+            .with_limits(limits)
+            .with_lazy_pool(eryx::Language::JavaScript, create)
+    })
+    .await;
+    let code = format!(
+        "for (const path of ['/api/away', '/api/home', '/public/away']) {{\n\
+         \x20 const r = await fetch(`http://127.0.0.1:{port}${{path}}`, {{ redirect: 'manual' }});\n\
+         \x20 console.log(path, r.status, r.headers.get('location'));\n\
+         }}\n\
+         const away = await fetch('http://127.0.0.1:{port}/api/away');\n\
+         console.log('follow away', away.status, away.redirected);\n\
+         const home = await fetch('http://127.0.0.1:{port}/api/home');\n\
+         console.log('follow home', home.status, home.redirected, await home.text());\n"
+    );
+    let result = execute_request(
+        channel,
+        ExecuteRequest {
+            code,
+            language: Language::Javascript as i32,
+            network_config: Some(redirect_network(port)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        result.success,
+        "{} {}",
+        result.error,
+        result.stderr.to_lossy()
+    );
+    let stdout = result.stdout.to_lossy();
+    assert_eq!(
+        stdout,
+        "/api/away 302 null\n\
+         /api/home 302 /api/landed\n\
+         /public/away 302 http://elsewhere.test/log?sig=SIGNED\n\
+         follow away 302 false\n\
+         follow home 200 true landed\n",
+    );
+}

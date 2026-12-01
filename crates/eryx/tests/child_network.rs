@@ -1164,6 +1164,75 @@ async fn credentials_go_to_their_commands_only() {
     assert!(out.contains(INJECTED), "{out}");
 }
 
+/// An upstream on 127.0.0.1 that redirects `/away` to another host, with a
+/// signed URL, and `/home` to a path on its own.
+async fn redirector() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let location = if String::from_utf8_lossy(&head).contains("/away ") {
+                    "http://elsewhere.test/log?sig=SIGNED"
+                } else {
+                    "/landed"
+                };
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\n\
+                     Content-Location: {location}\r\nContent-Length: 0\r\n\
+                     Connection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// A response to a command's credentialed request loses a `Location` and
+/// `Content-Location` pointing at another host (#1268), and keeps one on
+/// its own; a command without the credential gets the redirect whole.
+#[tokio::test]
+async fn credentialed_redirects_elsewhere_lose_their_location() {
+    let port = redirector().await;
+    let sandbox = shell(network())
+        .with_credential(
+            eryx::Credential::bearer(INJECTED)
+                .for_hosts(["api.test"])
+                .allow_plaintext()
+                .for_commands(["tc"]),
+        )
+        .build()
+        .unwrap();
+    let get = |cmd: &str, path: &str| format!("{cmd} proxy-get http://api.test:{port}{path}");
+    let out = run(&sandbox, &get("tc", "/away")).await;
+    assert!(out.contains("302 Found"), "{out}");
+    assert!(
+        !out.contains("elsewhere.test") && !out.contains("SIGNED"),
+        "{out}"
+    );
+    assert!(!out.to_ascii_lowercase().contains("location:"), "{out}");
+    let out = run(&sandbox, &get("tc", "/home")).await;
+    assert!(
+        out.contains("Location: /landed\r\n") && out.contains("Content-Location: /landed\r\n"),
+        "{out}"
+    );
+    let out = run(&sandbox, &get("tc3", "/away")).await;
+    assert!(
+        out.contains("Location: http://elsewhere.test/log?sig=SIGNED\r\n"),
+        "{out}"
+    );
+}
+
 /// An execution's credential wins over the sandbox's for a header both set,
 /// so a per-request token overrides a sandbox-wide default.
 #[tokio::test]

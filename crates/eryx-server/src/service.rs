@@ -27,9 +27,9 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use crate::callbacks::{self, CallbackResult, PendingCallbacks};
 use crate::proto::eryx::v1::eryx_server::EryxServer;
 use crate::proto::eryx::v1::{
-    CallbackOutcome, ClientMessage, ExecuteResult, ExecuteStats, FailureKind, FileKind,
-    ServerMessage, SupportingFile, SuspendedCallback, callback_response, client_message,
-    server_message,
+    CallbackOutcome, Capability, ClientMessage, ExecuteResult, ExecuteStats, FailureKind, FileKind,
+    GetInfoRequest, GetInfoResponse, ServerMessage, SupportingFile, SuspendedCallback,
+    callback_response, client_message, server_message,
 };
 
 /// Adapts tonic's [`MetadataMap`] to OpenTelemetry's [`Extractor`] trait,
@@ -537,9 +537,34 @@ impl EryxService {
     }
 }
 
+/// The protocol features this server honours, which older servers ignore
+/// without an error, as `GetInfo` and every `ExecuteResult` list them.
+const CAPABILITIES: [Capability; 5] = [
+    Capability::MountAccessReports,
+    Capability::MountWriteBudget,
+    Capability::NestedListings,
+    Capability::HeaderInjections,
+    Capability::RedirectRedaction,
+];
+
+/// [`CAPABILITIES`] as the proto carries them.
+fn capabilities() -> Vec<i32> {
+    CAPABILITIES.map(|c| c as i32).to_vec()
+}
+
 #[tonic::async_trait]
 impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
     type ExecuteStream = ReceiverStream<Result<ServerMessage, Status>>;
+
+    async fn get_info(
+        &self,
+        _request: Request<GetInfoRequest>,
+    ) -> Result<Response<GetInfoResponse>, Status> {
+        Ok(Response::new(GetInfoResponse {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            capabilities: capabilities(),
+        }))
+    }
 
     async fn execute(
         &self,
@@ -1070,6 +1095,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                             send_mount_changes(mounts, &server_tx_result, &mut result_msg).await;
                             send_mount_accesses(mounts, &server_tx_result, &mut result_msg).await;
                         }
+                        result_msg.capabilities = capabilities();
                         let msg = ServerMessage {
                             message: Some(server_message::Message::ExecuteResult(Box::new(
                                 result_msg,
@@ -1920,6 +1946,8 @@ async fn execute_with_session(
                 fs_changes: 0,
                 fs_accesses: 0,
                 fs_accesses_truncated: false,
+                // Set as the result is sent.
+                capabilities: Vec::new(),
             }
         }
         Err(e) => {
@@ -1982,6 +2010,8 @@ async fn execute_with_session(
                 fs_changes: 0,
                 fs_accesses: 0,
                 fs_accesses_truncated: false,
+                // Set as the result is sent.
+                capabilities: Vec::new(),
             }
         }
     }
@@ -2121,6 +2151,18 @@ fn trace_event(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    /// Every capability the proto defines is reported, so adding one there
+    /// without listing it here fails.
+    #[test]
+    fn every_capability_is_reported() {
+        use crate::proto::eryx::v1::Capability;
+        let defined: Vec<i32> = (1..)
+            .map_while(|n| Capability::try_from(n).ok())
+            .map(|c| c as i32)
+            .collect();
+        assert_eq!(super::capabilities(), defined);
+    }
+
     use super::*;
 
     const MOUNT_PATH: &str = "/eryx";
