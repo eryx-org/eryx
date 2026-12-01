@@ -6,17 +6,21 @@
 use std::io::Write as _;
 
 use brush_core::commands::CommandArg;
-use brush_core::{ExecutionContext, ExecutionResult, builtins, error::ErrorKind};
+use brush_core::error::{ConvertibleToExitCode as _, ErrorKind};
+use brush_core::{ExecutionContext, ExecutionResult, builtins};
 
 use crate::Ext;
 
-/// Brush's own `cd`, which does the work.
+thread_local! {
+    /// Brush's own `cd`, which does the work (the guest is single-threaded).
+    static BRUSH_CD: builtins::Registration<Ext> =
+        brush_builtins::default_builtins::<Ext>(brush_builtins::BuiltinSet::BashMode)
+            .remove("cd")
+            .expect("brush has a cd builtin");
+}
+
 fn brush_cd() -> builtins::Registration<Ext> {
-    // ponytail: builds brush's builtin table per call (a few dozen entries,
-    // cheap next to the change of directory); cache it if cd ever shows up.
-    brush_builtins::default_builtins::<Ext>(brush_builtins::BuiltinSet::BashMode)
-        .remove("cd")
-        .expect("brush has a cd builtin")
+    BRUSH_CD.with(Clone::clone)
 }
 
 pub(crate) struct CdCommand {
@@ -54,16 +58,18 @@ impl builtins::Builtin<Ext> for CdCommand {
         let args = std::iter::once(CommandArg::String(context.command_name.clone()))
             .chain(self.args)
             .collect();
-        match brush_cd().execute(context, args).await {
-            Err(e) => match (reason(&e), dir) {
-                (Some(reason), Some(dir)) => {
-                    writeln!(stderr, "cd: {dir}: {reason}")?;
-                    Ok(ExecutionResult::general_error())
-                }
-                _ => Err(e),
-            },
-            ok => ok,
+        let e = match brush_cd().execute(context, args).await {
+            Err(e) => e,
+            ok => return ok,
+        };
+        // Brush's cd has wrapped its error in its name already; say it once,
+        // with the directory when there is one, and exit as brush would.
+        let e = innermost(&e);
+        match (reason(e), dir) {
+            (Some(reason), Some(dir)) => writeln!(stderr, "cd: {dir}: {reason}")?,
+            _ => writeln!(stderr, "cd: {e}")?,
         }
+        Ok(e.as_exit_code().into())
     }
 }
 
@@ -87,10 +93,9 @@ fn target(args: &[CommandArg], env: impl Fn(&str) -> Option<String>) -> Option<S
     }
 }
 
-/// Why `e` failed, in bash's words, for the failures a change of directory
-/// has; `None` for anything else, which brush reports as it does.
-fn reason(mut e: &brush_core::Error) -> Option<&'static str> {
-    // Brush wraps a builtin's error in its name, once per builtin it passes.
+/// `e` without the builtin-name wrappers brush puts around a builtin's
+/// error, one per builtin it passes through.
+fn innermost(mut e: &brush_core::Error) -> &brush_core::Error {
     while let ErrorKind::BuiltinError(inner, _) = e.kind() {
         let inner: &dyn std::error::Error = &**inner;
         match inner.downcast_ref::<brush_core::Error>() {
@@ -98,15 +103,32 @@ fn reason(mut e: &brush_core::Error) -> Option<&'static str> {
             None => break,
         }
     }
+    e
+}
+
+/// Why changing directory failed, in bash's words where bash has them and
+/// otherwise the I/O error's own, without its `(os error N)`; `None` for an
+/// error that isn't about the directory.
+fn reason(e: &brush_core::Error) -> Option<String> {
     if let ErrorKind::NotADirectory(_) = e.kind() {
-        return Some("Not a directory");
+        return Some("Not a directory".to_owned());
     }
-    match e.as_io_error()?.kind() {
-        std::io::ErrorKind::NotFound => Some("No such file or directory"),
-        std::io::ErrorKind::NotADirectory => Some("Not a directory"),
-        std::io::ErrorKind::PermissionDenied => Some("Permission denied"),
-        _ => None,
-    }
+    let io = e.as_io_error()?;
+    Some(match io.kind() {
+        std::io::ErrorKind::NotFound => "No such file or directory".to_owned(),
+        std::io::ErrorKind::NotADirectory => "Not a directory".to_owned(),
+        std::io::ErrorKind::PermissionDenied => "Permission denied".to_owned(),
+        _ => {
+            let text = io.to_string();
+            match io.raw_os_error() {
+                Some(code) => text
+                    .strip_suffix(&format!(" (os error {code})"))
+                    .unwrap_or(&text)
+                    .to_owned(),
+                None => text,
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -133,19 +155,27 @@ mod tests {
     #[test]
     fn failures_get_bashs_words() {
         let io = |kind| brush_core::Error::from(std::io::Error::from(kind));
+        let said = |e: &brush_core::Error| reason(innermost(e));
         assert_eq!(
-            reason(&io(std::io::ErrorKind::NotFound)),
+            said(&io(std::io::ErrorKind::NotFound)).as_deref(),
             Some("No such file or directory")
         );
         assert_eq!(
-            reason(&io(std::io::ErrorKind::PermissionDenied)),
+            said(&io(std::io::ErrorKind::PermissionDenied)).as_deref(),
             Some("Permission denied")
         );
         let not_dir = || brush_core::Error::from(ErrorKind::NotADirectory("/f".into()));
-        assert_eq!(reason(&not_dir()), Some("Not a directory"));
+        assert_eq!(said(&not_dir()).as_deref(), Some("Not a directory"));
         let wrapped =
             brush_core::Error::from(ErrorKind::BuiltinError(Box::new(not_dir()), "cd".into()));
-        assert_eq!(reason(&wrapped), Some("Not a directory"));
-        assert_eq!(reason(&io(std::io::ErrorKind::Other)), None);
+        assert_eq!(said(&wrapped).as_deref(), Some("Not a directory"));
+        // Another errno keeps its own text, without the `(os error N)`.
+        let eloop = brush_core::Error::from(std::io::Error::from_raw_os_error(40));
+        let text = said(&eloop).unwrap();
+        assert!(!text.contains("os error"), "{text}");
+        assert!(!text.is_empty());
+        // Not about the directory: no reason, so it's reported as it is.
+        let other = brush_core::Error::from(ErrorKind::BadSubstitution("x".into()));
+        assert_eq!(said(&other), None);
     }
 }

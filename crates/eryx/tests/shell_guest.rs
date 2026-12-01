@@ -137,6 +137,23 @@ async fn cd_failures_name_the_directory() {
         String::from_utf8_lossy(&out.stderr),
         "cd: /nope: No such file or directory\ncd: /tmp/f: Not a directory\n"
     );
+
+    // `-` names $OLDPWD and a bare cd $HOME; an error that isn't about the
+    // directory is said once, under cd's name.
+    let out = sandbox
+        .execute("OLDPWD=/gone cd -; HOME=/nohome cd; cd -@ /tmp; echo \"rc=$?\"")
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with(
+            "cd: /gone: No such file or directory\ncd: /nohome: No such file or directory\ncd: "
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cd: cd:"), "{stderr}");
+    assert!(!stderr.contains("error: "), "{stderr}");
+    assert!(!out.stdout_utf8().unwrap().contains("rc=0"), "{out:?}");
 }
 
 #[tokio::test]
