@@ -136,6 +136,8 @@ tokio = { workspace = true, features = ["sync", "net", "io-util", "time", "rt"] 
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+# Where redirects on credentialed requests point (net/response.rs)
+url.workspace = true
 walkdir.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true

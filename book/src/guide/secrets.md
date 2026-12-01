@@ -224,6 +224,10 @@ Responses are masked where the sandbox's HTTP client sees the value whole:
   reads fail from there on, and nothing held back reaches it. (A response
   nobody asked for on an idle connection, such as a `408` before the server
   closes it, ends the stream cleanly instead.)
+- **Redirects elsewhere are dropped:** a response to a request that had a
+  value substituted loses a `Location` or `Content-Location` pointing at
+  another scheme, host or port, as with
+  [credentials](#credentials).
 - **Other protocols from the start:** a connection whose first write isn't an
   HTTP request, or whose server speaks first (Postgres after `SSLRequest`,
   SMTP, Redis), never has anything substituted, now or later, so its replies
@@ -358,7 +362,15 @@ A few rules and limits worth knowing:
   placeholder or not.
 - **Redirects:** clients follow them with a new request, which is matched
   again: a redirect to another host, or out of the credential's paths, gets
-  nothing.
+  nothing. A redirect elsewhere can carry a credential of its own, such as a
+  pre-signed download URL, so a response to a request a credential went with
+  (or a secret was substituted into) loses its `Location` and
+  `Content-Location` headers unless they point at the same scheme, host and
+  port. The code sees the redirect's status with no target, and its client
+  stops there. Same-host redirects keep working. A reference clients might
+  read differently (with a backslash or a control character, or a scheme not
+  followed by `//`) counts as another host. Signed URLs in a response's body,
+  or in other headers such as `Link`, aren't removed.
 
 - **Precedence:** a credential given to one execution
   (`ExecuteOptions::with_credential`) wins over the sandbox's
