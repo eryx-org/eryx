@@ -1165,30 +1165,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
 
                 let full_guest_path = format!("{}/{}", guest_path.trim_end_matches('/'), path);
 
-                if is_directory {
-                    self.ctx.check_open_host_files()?;
-                    // Opening a subdirectory — RestrictedDir::open_dir checks + translates
-                    let restricted_sub = dir.dir.open_dir(&path).map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::NotFound
-                            || e.kind() == std::io::ErrorKind::PermissionDenied
-                        {
-                            crate::VfsError::NotFound(full_guest_path.clone())
-                        } else {
-                            crate::VfsError::from(e)
-                        }
-                    })?;
-                    self.ctx.track_open_host_file(restricted_sub.handle())?;
-                    let new_real_dir = RealDir {
-                        dir: restricted_sub,
-                        dir_perms: dir.dir_perms,
-                        file_perms: dir.file_perms,
-                        max_file_size: dir.max_file_size,
-                    };
-                    Ok(done(HybridDescriptor::RealDir {
-                        dir: new_real_dir,
-                        guest_path: full_guest_path,
-                    }))
-                } else {
+                if !is_directory {
                     // Opening a file
                     let readable = flags.contains(types::DescriptorFlags::READ);
                     let writable = flags.contains(types::DescriptorFlags::WRITE);
@@ -1230,22 +1207,51 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                         }
                     })?;
 
-                    let file = Arc::new(file);
-                    let perms = dir.file_perms;
-                    let max_size = dir.max_file_size;
-                    self.ctx.track_open_host_file(&file)?;
-                    let new_real_file = RealFile {
-                        file,
-                        perms,
-                        readable,
-                        writable,
-                        max_size,
-                    };
-                    Ok(done(HybridDescriptor::RealFile {
-                        file: new_real_file,
-                        guest_path: full_guest_path,
-                    }))
+                    // As on POSIX, a directory opens without O_DIRECTORY
+                    // unless the open would change it (which the host
+                    // refuses, so only a read-only open gets here): open it
+                    // as one, as `open_dir` would, confined the same way.
+                    let is_dir = file.metadata().is_ok_and(|m| m.is_dir());
+                    if !is_dir {
+                        let file = Arc::new(file);
+                        let perms = dir.file_perms;
+                        let max_size = dir.max_file_size;
+                        self.ctx.track_open_host_file(&file)?;
+                        let new_real_file = RealFile {
+                            file,
+                            perms,
+                            readable,
+                            writable,
+                            max_size,
+                        };
+                        return Ok(done(HybridDescriptor::RealFile {
+                            file: new_real_file,
+                            guest_path: full_guest_path,
+                        }));
+                    }
                 }
+                self.ctx.check_open_host_files()?;
+                // Opening a subdirectory — RestrictedDir::open_dir checks + translates
+                let restricted_sub = dir.dir.open_dir(&path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.kind() == std::io::ErrorKind::PermissionDenied
+                    {
+                        crate::VfsError::NotFound(full_guest_path.clone())
+                    } else {
+                        crate::VfsError::from(e)
+                    }
+                })?;
+                self.ctx.track_open_host_file(restricted_sub.handle())?;
+                let new_real_dir = RealDir {
+                    dir: restricted_sub,
+                    dir_perms: dir.dir_perms,
+                    file_perms: dir.file_perms,
+                    max_file_size: dir.max_file_size,
+                };
+                Ok(done(HybridDescriptor::RealDir {
+                    dir: new_real_dir,
+                    guest_path: full_guest_path,
+                }))
             }
             HybridDescriptor::RealFile { guest_path, .. } => {
                 Err(crate::VfsError::NotDirectory(guest_path.clone()).into())
@@ -2724,6 +2730,75 @@ mod tests {
         assert!(too_large(state.set_size(borrow(&file), 1 << 40).await));
         state.set_size(borrow(&file), 2).await.unwrap();
         assert_eq!(std::fs::read(temp.path().join("f")).unwrap(), b"12");
+    }
+
+    /// As on POSIX, a host directory opened without `DIRECTORY` (Go's
+    /// `os.Open` before `Readdirnames`) is a directory when the open can't
+    /// change it: it lists and stats as one. An open that would change it
+    /// still fails, and the open stays confined to the mount.
+    #[tokio::test]
+    async fn a_host_directory_opens_without_the_directory_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mount");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a"), "a").unwrap();
+        std::fs::create_dir_all(temp.path().join("outside")).unwrap();
+        let mut ctx = real_ctx(&root, |d| d);
+        let mut table = ResourceTable::new();
+        let mut state = HybridVfsState::new(&mut ctx, &mut table);
+        let mnt = preopen(&mut state, 0);
+        let read = types::DescriptorFlags::READ;
+
+        let sub = open(&mut state, &mnt, "sub", types::OpenFlags::empty(), read)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.get_type_now(&sub).unwrap(),
+            types::DescriptorType::Directory
+        );
+        let entries = state.directory_entries(&sub).unwrap().await.unwrap();
+        let names: Vec<_> = entries.into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["a"]);
+        let file = open(&mut state, &sub, "a", types::OpenFlags::empty(), read)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.get_type_now(&file).unwrap(),
+            types::DescriptorType::RegularFile
+        );
+
+        let write = read | types::DescriptorFlags::WRITE;
+        assert!(
+            open(&mut state, &mnt, "sub", types::OpenFlags::empty(), write)
+                .await
+                .is_err()
+        );
+        assert!(
+            open(&mut state, &mnt, "sub", types::OpenFlags::TRUNCATE, read)
+                .await
+                .is_err()
+        );
+        assert!(
+            open(&mut state, &mnt, "sub", types::OpenFlags::CREATE, read)
+                .await
+                .is_err()
+        );
+        assert!(
+            open(
+                &mut state,
+                &mnt,
+                "../outside",
+                types::OpenFlags::empty(),
+                read
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            open(&mut state, &mnt, "/", types::OpenFlags::empty(), read)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
