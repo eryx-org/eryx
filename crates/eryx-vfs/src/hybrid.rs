@@ -154,6 +154,18 @@ impl RestrictedDir {
         })
     }
 
+    /// A handle on `dir`, a directory just opened at `guest_path` with
+    /// [`open_with`](Self::open_with), as [`open_dir`](Self::open_dir)
+    /// would give. Not allowed on a single-file mount.
+    pub fn subdir_from(
+        &self,
+        guest_path: &str,
+        dir: std::fs::File,
+    ) -> std::io::Result<RestrictedDir> {
+        self.check_unrestricted(guest_path)?;
+        Ok(RestrictedDir::new(dir))
+    }
+
     /// Create a subdirectory. Not allowed on a single-file mount.
     pub fn create_dir(&self, guest_path: &str) -> std::io::Result<()> {
         self.check_allowed(guest_path)?;

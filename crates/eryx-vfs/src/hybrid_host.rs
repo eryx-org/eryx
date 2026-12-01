@@ -1165,7 +1165,20 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
 
                 let full_guest_path = format!("{}/{}", guest_path.trim_end_matches('/'), path);
 
-                if !is_directory {
+                let not_found = |e: std::io::Error| {
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.kind() == std::io::ErrorKind::PermissionDenied
+                    {
+                        crate::VfsError::NotFound(full_guest_path.clone())
+                    } else {
+                        crate::VfsError::from(e)
+                    }
+                };
+                let restricted_sub = if is_directory {
+                    self.ctx.check_open_host_files()?;
+                    // RestrictedDir::open_dir checks + translates
+                    dir.dir.open_dir(&path).map_err(not_found)?
+                } else {
                     // Opening a file
                     let readable = flags.contains(types::DescriptorFlags::READ);
                     let writable = flags.contains(types::DescriptorFlags::WRITE);
@@ -1196,23 +1209,14 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
 
                     // RestrictedDir::open_with checks + translates
                     let file = dir.dir.open_with(&path, &open_opts).map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::NotFound
-                            || e.kind() == std::io::ErrorKind::PermissionDenied
-                        {
-                            crate::VfsError::NotFound(full_guest_path.clone())
-                        } else if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
                             crate::VfsError::AlreadyExists(full_guest_path.clone())
                         } else {
-                            crate::VfsError::from(e)
+                            not_found(e)
                         }
                     })?;
 
-                    // As on POSIX, a directory opens without O_DIRECTORY
-                    // unless the open would change it (which the host
-                    // refuses, so only a read-only open gets here): open it
-                    // as one, as `open_dir` would, confined the same way.
-                    let is_dir = file.metadata().is_ok_and(|m| m.is_dir());
-                    if !is_dir {
+                    if !file.metadata().is_ok_and(|m| m.is_dir()) {
                         let file = Arc::new(file);
                         let perms = dir.file_perms;
                         let max_size = dir.max_file_size;
@@ -1229,18 +1233,15 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                             guest_path: full_guest_path,
                         }));
                     }
-                }
-                self.ctx.check_open_host_files()?;
-                // Opening a subdirectory — RestrictedDir::open_dir checks + translates
-                let restricted_sub = dir.dir.open_dir(&path).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound
-                        || e.kind() == std::io::ErrorKind::PermissionDenied
-                    {
-                        crate::VfsError::NotFound(full_guest_path.clone())
-                    } else {
-                        crate::VfsError::from(e)
-                    }
-                })?;
+                    // As on POSIX, a directory opens without O_DIRECTORY
+                    // unless the open would change it, which the host
+                    // refuses, so only a read-only open gets here. The
+                    // handle just opened becomes the directory's, so what's
+                    // returned is what was checked.
+                    dir.dir
+                        .subdir_from(&path, file)
+                        .map_err(|_| crate::VfsError::NotFile(full_guest_path.clone()))?
+                };
                 self.ctx.track_open_host_file(restricted_sub.handle())?;
                 let new_real_dir = RealDir {
                     dir: restricted_sub,
@@ -2799,6 +2800,30 @@ mod tests {
                 .await
                 .is_err()
         );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../outside", root.join("escape")).unwrap();
+            assert!(
+                open(&mut state, &mnt, "escape", types::OpenFlags::empty(), read)
+                    .await
+                    .is_err()
+            );
+        }
+
+        // A single-file mount exposes no directory, even one now at its
+        // file's name.
+        let host = temp.path().join("f");
+        std::fs::write(&host, "f").unwrap();
+        let mut ctx = HybridVfsCtx::new(storage());
+        ctx.add_real_file_preopen_path("/mnt/f", &host, DirPerms::all(), FilePerms::all(), None)
+            .unwrap();
+        std::fs::remove_file(&host).unwrap();
+        std::fs::create_dir(&host).unwrap();
+        let mut table = ResourceTable::new();
+        let mut state = HybridVfsState::new(&mut ctx, &mut table);
+        let mnt = preopen(&mut state, 0);
+        let err = open(&mut state, &mnt, "f", types::OpenFlags::empty(), read).await;
+        assert!(is_err(err, |e| matches!(e, crate::VfsError::NotFile(_))));
     }
 
     #[tokio::test]
