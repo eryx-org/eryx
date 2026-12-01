@@ -1202,6 +1202,19 @@ mod tests {
         String::from_utf8_lossy(&response).into_owned()
     }
 
+    /// Assert that `response`'s `Content-Length` is its body's length, as a
+    /// client reading it by that length needs.
+    fn assert_length_matches(response: &str) {
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(length, body.len(), "{response}");
+    }
+
     fn received(received: &Received) -> String {
         String::from_utf8_lossy(&received.lock().unwrap()).into_owned()
     }
@@ -1231,6 +1244,7 @@ mod tests {
             "{response}"
         );
         assert!(!response.contains(REAL), "{response}");
+        assert_length_matches(&response);
     }
 
     /// A `CONNECT` to a server that isn't TLS gets a 502 naming the TLS
@@ -1554,6 +1568,8 @@ mod tests {
         assert!(response.contains(" 200 OK"), "{response}");
         assert!(!response.contains(TOKEN), "{response}");
         assert!(response.contains("Authorization: [REDACTED]"), "{response}");
+        // Masking shortened the echoed body, and its length says so.
+        assert_length_matches(&response);
     }
 
     /// A 20 KB token (the size of a real on-behalf-of access token) reaches

@@ -34,7 +34,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use super::credential::Credential;
-use super::response::{self, CARRY_GRACE, RequestKind, UNSOLICITED};
+use super::response::{self, CARRY_GRACE, CLOSED, RequestKind, UNSOLICITED};
 use super::{
     Body, IpNet, MAX_HEADER_LEN, NetConfig, TcpError, TlsError, embedded_ipv4, find_header_end,
     host_matches_pattern, is_absolute_form, is_http2, read_buf_len, request_authorities,
@@ -1134,9 +1134,10 @@ impl ResponseMasker {
     ///
     /// What's returned, and when, depends only on the responses' framing
     /// and on when bytes arrive, not on whether they look like a secret. The
-    /// read gives up after `io_timeout` in all, except that held-back bytes
-    /// the grace period applies to always wait all of it: `io_timeout` may
-    /// come from the guest, which must not be able to shorten it.
+    /// read gives up after `io_timeout` with nothing received, except that
+    /// held-back bytes the grace period applies to always wait all of it:
+    /// `io_timeout` may come from the guest, which must not be able to
+    /// shorten it.
     ///
     /// Cancel-safe: everything read is fed to the masker before the next
     /// `await`, so a read dropped part way (by the child proxy's `select!`)
@@ -1164,15 +1165,16 @@ impl ResponseMasker {
             buf.truncate(n);
             return Ok(buf);
         };
-        let deadline = tokio::time::Instant::now() + io_timeout;
+        let mut deadline = tokio::time::Instant::now() + io_timeout;
         while masker.out.is_empty() {
             if let Some(e) = error.take() {
                 return Err(e);
             }
             // Responses it can't frame end the connection for the guest; an
-            // unsolicited one (a 408 before an idle close) ends it cleanly.
+            // unsolicited one (a 408 before an idle close), or the end of a
+            // close-delimited body, ends it cleanly.
             match masker.failure() {
-                Some(UNSOLICITED) => return Ok(Vec::new()),
+                Some(UNSOLICITED | CLOSED) => return Ok(Vec::new()),
                 Some(why) => {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
                 }
@@ -1185,11 +1187,13 @@ impl ResponseMasker {
             match tokio::time::timeout(wait, stream.read(&mut buf)).await {
                 Ok(Ok(0)) => {
                     masker.finish();
-                    if masker.out.is_empty() {
+                    if masker.out.is_empty() && masker.failure().is_none() {
                         return Ok(Vec::new());
                     }
                 }
                 Ok(Ok(n)) => {
+                    // A held body may take many reads to arrive whole.
+                    deadline = tokio::time::Instant::now() + io_timeout;
                     let mut http = lock(http);
                     // Decided by the connection's first bytes: if its first
                     // write wasn't a request, or the server spoke before
