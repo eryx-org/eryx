@@ -79,6 +79,44 @@ async fn pipelines_spawn_child_components() {
     assert_eq!(out.stdout_utf8().unwrap(), "HI\nLO\nx=SUB\n");
 }
 
+/// The shell's commands are counted by registered name and outcome: a
+/// trapping command apart from one exiting non-zero, and a spawn of a name
+/// that isn't registered as `not_found`, without the name. (The shell finds
+/// a bare name missing itself, before any spawn: that's its exit 127.)
+#[tokio::test]
+async fn commands_are_counted_by_name_and_outcome() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let sandbox = shell()
+        .with_command("tc", test_cmd().allow_spawn())
+        .build()
+        .unwrap();
+
+    let out = sandbox
+        .execute("tc exit 3; tc trap; tc spawn no-such-command-here; echo done")
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "error: command-not-found\ndone\n"
+    );
+
+    let rendered = handle.render();
+    for series in [
+        // `tc exit 3`, and `tc spawn`, which exits 1 when its child isn't found
+        r#"eryx_commands_total{command="tc",outcome="nonzero_exit"} 2"#,
+        r#"eryx_commands_total{command="tc",outcome="trap"} 1"#,
+        r#"eryx_commands_total{command="not_found",outcome="not_found"} 1"#,
+    ] {
+        assert!(
+            rendered.contains(series),
+            "missing {series} in:\n{rendered}"
+        );
+    }
+    assert!(!rendered.contains("no-such-command-here"), "{rendered}");
+}
+
 /// One command under several names runs with each name as `argv[0]`, which
 /// is how a multicall binary (coreutils) picks the tool.
 #[tokio::test]

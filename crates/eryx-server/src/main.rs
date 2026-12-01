@@ -1046,6 +1046,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         commands,
         embedded: !args.no_shell_embedded_commands,
     };
+    // The operator's commands' counters exist from the start; the embedded
+    // ones' appear on first use, which keeps the series few.
+    eryx::register_command_metrics(
+        shell
+            .commands
+            .iter()
+            .flat_map(|(names, _)| names.iter().map(String::as_str)),
+    );
     // What requests' ExecuteRequest.commands may name.
     let shell_command_names: Vec<String> = shell
         .commands
