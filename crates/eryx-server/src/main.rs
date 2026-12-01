@@ -320,6 +320,25 @@ struct Args {
     )]
     shell_command_spawn: Vec<String>,
 
+    /// Mount a host directory read-only for --shell-command NAMEs,
+    /// `NAME[,NAME...]=HOST:GUEST[:ro]`: each sees HOST at GUEST, as do the
+    /// commands it runs (--shell-command-spawn), but not the shell or other
+    /// commands. Read-only is the only mode. HOST and GUEST are absolute,
+    /// without `.` or `..`, and neither is `/`; HOST must be a directory at
+    /// startup, and a command can't have two mounts at one GUEST. Symlinks
+    /// inside it are followed only if they're relative and stay inside it;
+    /// absolute ones are refused. Reads from it are the server's own, so the
+    /// --max-mount-* limits on client-served mounts don't apply (though
+    /// --max-open-host-files does). Repeat for more; in the environment,
+    /// separate entries with `;`.
+    #[arg(
+        long = "shell-command-mount",
+        env = "ERYX_SHELL_COMMAND_MOUNTS",
+        value_name = "NAME[,NAME...]=HOST:GUEST[:ro]",
+        value_delimiter = ';'
+    )]
+    shell_command_mounts: Vec<String>,
+
     /// Leave out the shell's embedded commands (coreutils: cat, head, ls,
     /// ..., and sh/bash for commands that spawn them), so it runs only the
     /// --shell-command commands (and python, with --shell-python).
@@ -384,17 +403,78 @@ fn parse_shell_command(value: &str) -> Result<ShellCommand, String> {
     })
 }
 
+/// One `--shell-command-mount`: the commands that see it, and the host
+/// directory and guest path, mounted read-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellCommandMount {
+    names: Vec<String>,
+    host: PathBuf,
+    guest: String,
+}
+
+/// Parse the `--shell-command-mount` values, skipping empty ones.
+fn parse_shell_command_mounts(values: &[String]) -> Result<Vec<ShellCommandMount>, String> {
+    values
+        .iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(parse_shell_command_mount)
+        .collect()
+}
+
+fn parse_shell_command_mount(value: &str) -> Result<ShellCommandMount, String> {
+    let invalid = |why: &str| format!("--shell-command-mount {value:?}: {why}");
+    let expected = "expected NAME[,NAME...]=HOST:GUEST[:ro]";
+    let (names, paths) = value.split_once('=').ok_or_else(|| invalid(expected))?;
+    let names: Vec<String> = names.split(',').map(|n| n.trim().to_owned()).collect();
+    let paths = paths.strip_suffix(":ro").unwrap_or(paths);
+    let (host, guest) = paths.split_once(':').ok_or_else(|| invalid(expected))?;
+    if names.iter().any(String::is_empty) {
+        return Err(invalid(expected));
+    }
+    // A `:` left in GUEST is another mode (`:rw`) or a typo: neither is
+    // read-only, the only mode there is.
+    if guest.contains(':') {
+        return Err(invalid("mounts are read-only; the only mode is `:ro`"));
+    }
+    // Strictly `/a/b`: Path would quietly drop a `.` or doubled `/`.
+    let plain = |path: &str| {
+        path.strip_prefix('/').is_some_and(|rest| {
+            rest.split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+        })
+    };
+    if !plain(host) || !plain(guest) {
+        return Err(invalid(
+            "HOST and GUEST must be absolute paths below `/`, without `.`, `..`, empty parts or a trailing `/`",
+        ));
+    }
+    Ok(ShellCommandMount {
+        names,
+        host: host.into(),
+        guest: guest.to_owned(),
+    })
+}
+
 /// Load each `--shell-command`, so a bad one fails startup rather than the
 /// first shell request. The names in `tunnels` (`--shell-command-tunnels`)
-/// get [`allow_tunnels`](eryx::Command::allow_tunnels), and those in `spawn`
-/// (`--shell-command-spawn`) [`allow_spawn`](eryx::Command::allow_spawn);
-/// each must be one of the commands' names.
+/// get [`allow_tunnels`](eryx::Command::allow_tunnels), those in `spawn`
+/// (`--shell-command-spawn`) [`allow_spawn`](eryx::Command::allow_spawn),
+/// and those of each of `mounts` (`--shell-command-mount`) its directory,
+/// read-only; each must be one of the commands' names, and each mount's
+/// host path a directory.
 fn load_shell_commands(
     commands: &[ShellCommand],
     tunnels: &[String],
     spawn: &[String],
+    mounts: &[ShellCommandMount],
 ) -> Result<Vec<(Vec<String>, eryx::Command)>, String> {
-    for (flag, names) in [("tunnels", tunnels), ("spawn", spawn)] {
+    let mount_names: Vec<String> = mounts.iter().flat_map(|m| m.names.clone()).collect();
+    for (flag, names) in [
+        ("tunnels", tunnels),
+        ("spawn", spawn),
+        ("mount", &mount_names[..]),
+    ] {
         if let Some(name) = names
             .iter()
             .find(|name| !commands.iter().any(|c| c.names.contains(name)))
@@ -403,6 +483,28 @@ fn load_shell_commands(
                 "--shell-command-{flag} {name}: not a --shell-command name"
             ));
         }
+    }
+    // A later mount at the same path would silently replace the earlier.
+    for (i, mount) in mounts.iter().enumerate() {
+        if let Some(name) = mount.names.iter().find(|name| {
+            mounts[..i]
+                .iter()
+                .any(|m| m.guest == mount.guest && m.names.contains(name))
+        }) {
+            return Err(format!(
+                "--shell-command-mount {name}: two mounts at {}",
+                mount.guest
+            ));
+        }
+    }
+    if let Some(mount) = mounts.iter().find(|m| !m.host.is_dir()) {
+        return Err(format!(
+            "--shell-command-mount {}={}:{}: {} is not a directory",
+            mount.names.join(","),
+            mount.host.display(),
+            mount.guest,
+            mount.host.display()
+        ));
     }
     let mut loaded = Vec::new();
     for ShellCommand {
@@ -440,24 +542,23 @@ fn load_shell_commands(
             (false, sha256) => eryx::Command::load_cached(path, sha256.as_deref()),
         };
         let command = command.map_err(|e| format!("{}: {e}", flag()))?;
-        // One registration per combination of grants among its names.
-        for grants in [(true, true), (true, false), (false, true), (false, false)] {
-            let granted: Vec<String> = names
-                .iter()
-                .filter(|name| (tunnels.contains(name), spawn.contains(name)) == grants)
-                .cloned()
-                .collect();
-            if granted.is_empty() {
-                continue;
-            }
+        // One registration per name, with that name's grants and mounts;
+        // the clones share the compiled component.
+        for name in names {
             let mut command = command.clone();
-            if grants.0 {
+            if tunnels.contains(name) {
                 command = command.allow_tunnels();
             }
-            if grants.1 {
+            if spawn.contains(name) {
                 command = command.allow_spawn();
             }
-            loaded.push((granted, command));
+            for mount in mounts.iter().filter(|m| m.names.contains(name)) {
+                command = command.with_mount(eryx::session::VolumeMount::read_only(
+                    &mount.host,
+                    &mount.guest,
+                ));
+            }
+            loaded.push((vec![name.clone()], command));
         }
     }
     Ok(loaded)
@@ -911,6 +1012,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &parse_shell_commands(&args.shell_commands)?,
         &args.shell_command_tunnels,
         &args.shell_command_spawn,
+        &parse_shell_command_mounts(&args.shell_command_mounts)?,
     )?;
     if args.shell_python {
         commands.push((
@@ -1187,9 +1289,10 @@ mod tests {
             commands: load_shell_commands(
                 &[ShellCommand {
                     names: vec!["cat".into()],
-                    path: coreutils,
+                    path: coreutils.clone(),
                     sha256: None,
                 }],
+                &[],
                 &[],
                 &[],
             )
@@ -1211,6 +1314,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.stdout_utf8().unwrap(), "hi\nsort=127\n");
+
+        // `--shell-command-mount` gives `cat` the directory, read-only and
+        // with relative links followed, but not `head` from the same
+        // multicall entry, nor the shell.
+        let deps = tempfile::tempdir().unwrap();
+        std::fs::create_dir(deps.path().join("store")).unwrap();
+        std::fs::write(deps.path().join("store/f"), "dep\n").unwrap();
+        std::os::unix::fs::symlink("store", deps.path().join("link")).unwrap();
+        let shell = ShellCommands {
+            commands: load_shell_commands(
+                &[ShellCommand {
+                    names: vec!["cat".into(), "head".into(), "touch".into()],
+                    path: coreutils.clone(),
+                    sha256: None,
+                }],
+                &[],
+                &[],
+                &parse_shell_command_mounts(&[format!(
+                    "cat,touch={}:/deps:ro",
+                    deps.path().display()
+                )])
+                .unwrap(),
+            )
+            .unwrap(),
+            embedded: false,
+        };
+        let pool = create_language_pool(
+            eryx::Language::Shell,
+            PoolConfig::default().with_max_size(1),
+            shell,
+            PythonRuntime::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let sandbox = pool.acquire().await.unwrap();
+        let out = sandbox
+            .execute(
+                "cat /deps/link/f; head /deps/store/f 2>/dev/null || echo head: none; \
+                 touch /deps/new 2>/dev/null || echo touch: read-only; \
+                 [ -e /deps/store/f ] || echo shell: none",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out.stdout_utf8().unwrap(),
+            "dep\nhead: none\ntouch: read-only\nshell: none\n"
+        );
+        assert!(!deps.path().join("new").exists());
 
         // With the default flags, the embedded coreutils are all there.
         let shell = ShellCommands {
@@ -1353,40 +1505,112 @@ mod tests {
         assert_eq!(out.stdout_utf8().unwrap(), "6\n");
     }
 
-    /// `--shell-command-tunnels` splits a multicall entry by name, and must
-    /// name a `--shell-command`.
+    /// A multicall entry is registered once per name, so each name gets its
+    /// own grants and mounts, and `--shell-command-tunnels`,
+    /// `--shell-command-spawn` and `--shell-command-mount` must name a
+    /// `--shell-command`.
     #[test]
-    fn shell_command_tunnels_name_registered_commands() {
+    fn shell_command_grants_name_registered_commands() {
         let coreutils = ShellCommand {
             names: vec!["cat".into(), "head".into()],
             path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eryx-runtime/coreutils.cwasm"),
             sha256: None,
         };
-        let loaded =
-            load_shell_commands(std::slice::from_ref(&coreutils), &["head".into()], &[]).unwrap();
-        let names: Vec<_> = loaded.iter().map(|(names, _)| names.clone()).collect();
-        assert_eq!(names, [vec!["head".to_string()], vec!["cat".to_string()]]);
-
-        let spawning = load_shell_commands(
-            std::slice::from_ref(&coreutils),
+        let dir = tempfile::tempdir().unwrap();
+        let mount = |name: &str, host: &std::path::Path| ShellCommandMount {
+            names: vec![name.into()],
+            host: host.to_owned(),
+            guest: "/deps".into(),
+        };
+        let load = |tunnels: &[String], spawn: &[String], mounts: &[ShellCommandMount]| {
+            load_shell_commands(std::slice::from_ref(&coreutils), tunnels, spawn, mounts)
+        };
+        let loaded = load(
             &["head".into()],
-            &["head".into(), "cat".into()],
+            &["cat".into()],
+            &[mount("head", dir.path())],
         )
         .unwrap();
-        let names: Vec<_> = spawning.iter().map(|(names, _)| names.clone()).collect();
-        assert_eq!(names, [vec!["head".to_string()], vec!["cat".to_string()]]);
-        let err = load_shell_commands(std::slice::from_ref(&coreutils), &[], &["curl".into()])
-            .unwrap_err();
-        assert_eq!(
-            err,
-            "--shell-command-spawn curl: not a --shell-command name"
-        );
+        let names: Vec<_> = loaded.iter().map(|(names, _)| names.clone()).collect();
+        assert_eq!(names, [vec!["cat".to_string()], vec!["head".to_string()]]);
 
-        let err = load_shell_commands(&[coreutils], &["curl".into()], &[]).unwrap_err();
+        for (tunnels, spawn, mounts, flag) in [
+            (&["curl".into()][..], &[][..], &[][..], "tunnels"),
+            (&[], &["curl".into()], &[], "spawn"),
+            (&[], &[], &[mount("curl", dir.path())], "mount"),
+        ] {
+            assert_eq!(
+                load(tunnels, spawn, mounts).unwrap_err(),
+                format!("--shell-command-{flag} curl: not a --shell-command name")
+            );
+        }
+
+        let other = ShellCommandMount {
+            names: vec!["head".into(), "cat".into()],
+            ..mount("cat", dir.path())
+        };
+        let err = load(&[], &[], &[mount("cat", dir.path()), other]).unwrap_err();
+        assert_eq!(err, "--shell-command-mount cat: two mounts at /deps");
+        let mut elsewhere = mount("cat", dir.path());
+        elsewhere.guest = "/deps2".into();
+        load(
+            &[],
+            &[],
+            &[
+                mount("cat", dir.path()),
+                elsewhere,
+                mount("head", dir.path()),
+            ],
+        )
+        .unwrap();
+
+        let missing = dir.path().join("missing");
+        let err = load(&[], &[], &[mount("cat", &missing)]).unwrap_err();
+        assert!(err.ends_with(" is not a directory"), "{err}");
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let err = load(&[], &[], &[mount("cat", &file)]).unwrap_err();
+        assert!(err.ends_with(" is not a directory"), "{err}");
+    }
+
+    /// `--shell-command-mount` takes `NAME[,NAME...]=HOST:GUEST[:ro]`, with
+    /// strictly absolute paths, read-only only; empty entries are skipped.
+    #[test]
+    fn shell_command_mounts_parse_strictly() {
+        let parse = |value: &str| {
+            let args =
+                Args::try_parse_from(["eryx-server", "--shell-command-mount", value]).unwrap();
+            parse_shell_command_mounts(&args.shell_command_mounts)
+        };
+        let want = ShellCommandMount {
+            names: vec!["build".into(), "tsc".into()],
+            host: "/srv/deps".into(),
+            guest: "/opt/deps".into(),
+        };
         assert_eq!(
-            err,
-            "--shell-command-tunnels curl: not a --shell-command name"
+            parse("build,tsc=/srv/deps:/opt/deps:ro").unwrap(),
+            std::slice::from_ref(&want)
         );
+        assert_eq!(parse(";build, tsc=/srv/deps:/opt/deps;").unwrap(), [want]);
+        assert!(parse("").unwrap().is_empty());
+        for bad in [
+            "build",
+            "=/srv:/opt",
+            "build,=/srv:/opt",
+            "build=/srv",
+            "build=/srv:/opt:rw",
+            "build=/srv:/opt:ro:ro",
+            "build=srv:/opt",
+            "build=/srv:opt",
+            "build=/srv:/",
+            "build=/:/opt",
+            "build=/srv/../etc:/opt",
+            "build=/srv:/opt/./x",
+            "build=/srv//x:/opt",
+            "build=/srv:/opt/",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1397,6 +1621,7 @@ mod tests {
                 path: "/nonexistent/rg.wasm".into(),
                 sha256: None,
             }],
+            &[],
             &[],
             &[],
         )
@@ -1435,6 +1660,7 @@ mod tests {
                     path: path.to_owned(),
                     sha256: Some(pin.clone()),
                 }],
+                &[],
                 &[],
                 &[],
             )
@@ -1481,6 +1707,7 @@ mod tests {
                 path,
                 sha256: None,
             }],
+            &[],
             &[],
             &[],
         )
