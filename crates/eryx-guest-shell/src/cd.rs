@@ -50,32 +50,44 @@ impl builtins::Builtin<Ext> for CdCommand {
         self,
         context: ExecutionContext<'_, Ext>,
     ) -> Result<ExecutionResult, Self::Error> {
-        let dir = target(&self.args, |name| {
-            context.shell.env_str(name).map(|v| v.to_string())
-        });
         let mut stderr = context.stderr();
+        let dir = match target(&self.args, |name| {
+            context.shell.env_str(name).map(|v| v.to_string())
+        }) {
+            Ok(dir) => dir,
+            // Brush's cd would say this too, but without cd's name.
+            Err(unset) => {
+                writeln!(stderr, "cd: {unset} not set")?;
+                return Ok(ExecutionResult::general_error());
+            }
+        };
         // A registration's args start with the name it's invoked under.
         let args = std::iter::once(CommandArg::String(context.command_name.clone()))
             .chain(self.args)
             .collect();
         let e = match brush_cd().execute(context, args).await {
-            Err(e) => e,
-            ok => return ok,
+            // A fatal error ends the shell as brush means it to.
+            Err(e) if !e.is_fatal() => e,
+            done => return done,
         };
         // Brush's cd has wrapped its error in its name already; say it once,
         // with the directory when there is one, and exit as brush would.
         let e = innermost(&e);
-        match (reason(e), dir) {
-            (Some(reason), Some(dir)) => writeln!(stderr, "cd: {dir}: {reason}")?,
-            _ => writeln!(stderr, "cd: {e}")?,
+        match reason(e) {
+            Some(reason) => writeln!(stderr, "cd: {dir}: {reason}")?,
+            None => writeln!(stderr, "cd: {e}")?,
         }
         Ok(e.as_exit_code().into())
     }
 }
 
 /// The directory `cd` was asked for, as bash names it when it fails: the
-/// operand as given, `$OLDPWD` for `-`, `$HOME` for none.
-fn target(args: &[CommandArg], env: impl Fn(&str) -> Option<String>) -> Option<String> {
+/// operand as given, `$OLDPWD` for `-`, `$HOME` for none; or the variable
+/// that would name it but isn't set.
+fn target(
+    args: &[CommandArg],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<String, &'static str> {
     let mut operands = false;
     let mut dir = None;
     for arg in args {
@@ -86,10 +98,10 @@ fn target(args: &[CommandArg], env: impl Fn(&str) -> Option<String>) -> Option<S
             dir = Some(arg);
         }
     }
-    match dir.as_deref() {
-        None => env("HOME"),
-        Some("-") => env("OLDPWD"),
-        Some(_) => dir,
+    match dir {
+        None => env("HOME").ok_or("HOME"),
+        Some(dir) if dir == "-" => env("OLDPWD").ok_or("OLDPWD"),
+        Some(dir) => Ok(dir),
     }
 }
 
@@ -144,12 +156,13 @@ mod tests {
     #[test]
     fn the_target_is_named_as_bash_names_it() {
         let env = |name: &str| Some(format!("${name}"));
-        assert_eq!(target(&args(&["x"]), env).as_deref(), Some("x"));
-        assert_eq!(target(&args(&["-P", "x/y"]), env).as_deref(), Some("x/y"));
-        assert_eq!(target(&args(&["--", "-x"]), env).as_deref(), Some("-x"));
-        assert_eq!(target(&args(&["-"]), env).as_deref(), Some("$OLDPWD"));
-        assert_eq!(target(&args(&[]), env).as_deref(), Some("$HOME"));
-        assert_eq!(target(&args(&["-L"]), |_| None), None);
+        assert_eq!(target(&args(&["x"]), env).as_deref(), Ok("x"));
+        assert_eq!(target(&args(&["-P", "x/y"]), env).as_deref(), Ok("x/y"));
+        assert_eq!(target(&args(&["--", "-x"]), env).as_deref(), Ok("-x"));
+        assert_eq!(target(&args(&["-"]), env).as_deref(), Ok("$OLDPWD"));
+        assert_eq!(target(&args(&[]), env).as_deref(), Ok("$HOME"));
+        assert_eq!(target(&args(&["-L"]), |_| None), Err("HOME"));
+        assert_eq!(target(&args(&["-"]), |_| None), Err("OLDPWD"));
     }
 
     #[test]

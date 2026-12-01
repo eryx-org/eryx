@@ -154,6 +154,17 @@ async fn cd_failures_name_the_directory() {
     assert!(!stderr.contains("cd: cd:"), "{stderr}");
     assert!(!stderr.contains("error: "), "{stderr}");
     assert!(!out.stdout_utf8().unwrap().contains("rc=0"), "{out:?}");
+
+    // An unset $OLDPWD or $HOME is said under cd's name too.
+    let out = sandbox
+        .execute("unset OLDPWD HOME; cd -; echo \"rc=$?\"; cd; echo \"rc=$?\"")
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), "rc=1\nrc=1\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "cd: OLDPWD not set\ncd: HOME not set\n"
+    );
 }
 
 #[tokio::test]
