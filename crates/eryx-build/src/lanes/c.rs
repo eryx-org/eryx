@@ -172,11 +172,27 @@ fn substitute(s: &str, deps: &[Dep], repo_root: &Path) -> Result<String> {
     Ok(out)
 }
 
-/// [`substitute`] each of `flags` against the main build's deps.
+/// [`substitute`] each of `flags` against the main build's deps. A
+/// placeholder left over names no dep (or isn't `:src`/`:build`), and is an
+/// error, rather than reaching the compiler as a path that doesn't exist.
 fn substitute_all(flags: &[String], manifest: &Manifest, repo_root: &Path) -> Result<Vec<String>> {
     flags
         .iter()
-        .map(|f| substitute(f, &manifest.deps, repo_root))
+        .map(|f| {
+            let flag = substitute(f, &manifest.deps, repo_root)?;
+            if let Some(start) = flag.find("{dep:") {
+                let placeholder = flag[start..]
+                    .split_inclusive('}')
+                    .next()
+                    .unwrap_or_default();
+                bail!(
+                    "'{}': flag `{f}` has `{placeholder}`, which isn't `{{dep:NAME:src}}` or \
+                     `{{dep:NAME:build}}` for one of its [[deps]]",
+                    manifest.name
+                );
+            }
+            Ok(flag)
+        })
         .collect()
 }
 
@@ -772,6 +788,35 @@ mod tests {
                 "/o/c.wasm",
             ]
         );
+    }
+
+    /// A placeholder for a dep the manifest doesn't have is an error that
+    /// names it.
+    #[test]
+    fn unknown_dep_placeholder_is_an_error() {
+        let manifest: Manifest = toml::from_str(
+            r#"
+            name = "t"
+            license = "MIT"
+            lang = "c"
+            [source]
+            repo = "https://example.com/t"
+            ref = "0"
+            dir = "."
+            [build]
+            sources = ["t.c"]
+            cflags = ["-I{dep:zz:src}/include"]
+            [output]
+            dir = "."
+            [[deps]]
+            name = "z"
+            license = "Zlib"
+            dir = "scratch/z"
+            "#,
+        )
+        .unwrap();
+        let err = single_args(&manifest, Path::new("/o/c.wasm"), Path::new("/r"), &[]).unwrap_err();
+        assert!(err.to_string().contains("`{dep:zz:src}`"), "{err}");
     }
 
     /// A C program's exit status survives, from `main`'s return, `exit` and

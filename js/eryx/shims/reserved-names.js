@@ -348,6 +348,7 @@ export const RESERVED_CALLBACK_NAMES = Object.freeze({
     "unset",
     "until",
     "wait",
+    "which",
     "while",
     "xargs",
     "{",

@@ -32,6 +32,14 @@
 //! length is known, with `Content-Length` set to it. A longer one is
 //! streamed close-delimited instead: without `Content-Length`, with
 //! `Connection: close`, and the connection ends for the guest after it.
+//!
+//! A response to a request that carried a credential (a header injection or
+//! a substituted secret) loses its `Location` and `Content-Location` headers
+//! when they point anywhere but the connection's own scheme, host and port:
+//! a redirect elsewhere can hand the guest a credential of its own, such as
+//! a pre-signed URL, and the credential never follows it there anyway.
+//! Clients then see the redirect's status with no target, and stop. A
+//! `Refresh` header sending the client elsewhere goes too.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -69,6 +77,24 @@ pub(super) enum RequestKind {
     Upgrade,
     /// Anything else.
     Other,
+}
+
+/// A request sent on a connection, awaiting its response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SentRequest {
+    pub(super) kind: RequestKind,
+    /// Whether a credential went with it (a header injection or a
+    /// substituted secret), so its response may point nowhere else.
+    pub(super) credentialed: bool,
+}
+
+impl From<RequestKind> for SentRequest {
+    fn from(kind: RequestKind) -> Self {
+        Self {
+            kind,
+            credentialed: false,
+        }
+    }
 }
 
 impl RequestKind {
@@ -143,6 +169,10 @@ pub(super) struct ResponseMasker {
     /// Whether the connection carries a credential, so an encoded response
     /// or a protocol switch fails it (see [`Self::carrying_credential`]).
     credential: bool,
+    /// The connection's `scheme://host:port/`, the only place a response to
+    /// a credentialed request may point (see [`Self::for_origin`]). `None`
+    /// drops every such `Location`.
+    origin: Option<url::Url>,
 }
 
 impl ResponseMasker {
@@ -162,7 +192,22 @@ impl ResponseMasker {
             held: None,
             close_after: false,
             credential: false,
+            origin: None,
         })
+    }
+
+    /// The connection is to `host` and `port`, over TLS or not: responses
+    /// to its credentialed requests keep a `Location` or `Content-Location`
+    /// only when it points there.
+    pub(super) fn for_origin(mut self, over_tls: bool, host: &str, port: u16) -> Self {
+        let scheme = if over_tls { "https" } else { "http" };
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        self.origin = url::Url::parse(&format!("{scheme}://{host}:{port}/")).ok();
+        self
     }
 
     /// For connections carrying a child proxy credential, which the guest
@@ -243,7 +288,7 @@ impl ResponseMasker {
 
     /// Frame and mask `data`, just read; `requests` are the kinds of the
     /// requests on the connection still awaiting a response, oldest first.
-    pub(super) fn feed(&mut self, mut data: &[u8], requests: &mut VecDeque<RequestKind>) {
+    pub(super) fn feed(&mut self, mut data: &[u8], requests: &mut VecDeque<SentRequest>) {
         while !data.is_empty() {
             match self.frame {
                 Frame::Failed(_) => return,
@@ -291,7 +336,7 @@ impl ResponseMasker {
 
     /// Whether the buffered head plus `data` may still start a response:
     /// a request is awaiting one, and the bytes so far start `HTTP/`.
-    fn may_be_response(&self, data: &[u8], requests: &VecDeque<RequestKind>) -> bool {
+    fn may_be_response(&self, data: &[u8], requests: &VecDeque<SentRequest>) -> bool {
         const START: &[u8] = b"HTTP/";
         let seen: Vec<u8> = self
             .pending
@@ -305,7 +350,7 @@ impl ResponseMasker {
 
     /// Consume framing bytes from the start of `data` (buffering an
     /// incomplete piece in `pending`), returning how many were taken.
-    fn framing(&mut self, data: &[u8], requests: &mut VecDeque<RequestKind>) -> usize {
+    fn framing(&mut self, data: &[u8], requests: &mut VecDeque<SentRequest>) -> usize {
         let start = self.pending.len();
         let end = match self.frame {
             Frame::Head => find_head_end(&self.pending, data),
@@ -366,13 +411,17 @@ impl ResponseMasker {
 
     /// A complete status line and header block: mask it whole and decide
     /// how its body is framed.
-    fn head(&mut self, head: &[u8], requests: &mut VecDeque<RequestKind>) {
+    fn head(&mut self, head: &[u8], requests: &mut VecDeque<SentRequest>) {
         let Some(status) = status_code(head) else {
             return self.fail("malformed status line in a response");
         };
         // An interim response is followed by the final one to the same
         // request. `may_be_response` saw a request awaiting this one.
-        let Some(&request) = requests.front() else {
+        let Some(&SentRequest {
+            kind: request,
+            credentialed,
+        }) = requests.front()
+        else {
             return self.fail(UNSOLICITED);
         };
         let Some(body) = response_body(head) else {
@@ -391,7 +440,11 @@ impl ResponseMasker {
         {
             return self.fail("a protocol switch on a connection carrying a credential");
         }
-        let masked = self.mask(head);
+        let masked = if credentialed {
+            self.mask(&self.without_offsite_locations(head))
+        } else {
+            self.mask(head)
+        };
         let at = self.out.len();
         self.out.extend(masked);
         if (100..200).contains(&status) && status != 101 {
@@ -484,6 +537,36 @@ impl ResponseMasker {
         }
     }
 
+    /// `head` without the `Location` and `Content-Location` lines that
+    /// point anywhere but [`Self::origin`].
+    fn without_offsite_locations(&self, head: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(head.len());
+        for (i, line) in head.split_inclusive(|&b| b == b'\n').enumerate() {
+            let offsite = i > 0
+                && std::str::from_utf8(line)
+                    .ok()
+                    .and_then(|line| line.split_once(':'))
+                    .is_some_and(|(name, value)| {
+                        let target = if name.eq_ignore_ascii_case("refresh") {
+                            refresh_url(value)
+                        } else if name.eq_ignore_ascii_case("location")
+                            || name.eq_ignore_ascii_case("content-location")
+                        {
+                            Some(value)
+                        } else {
+                            None
+                        };
+                        target.is_some_and(|target| {
+                            !self.origin.as_ref().is_some_and(|o| stays_on(o, target))
+                        })
+                    });
+            if !offsite {
+                out.extend_from_slice(line);
+            }
+        }
+        out
+    }
+
     fn mask(&self, data: &[u8]) -> Vec<u8> {
         let mut data = data.to_vec();
         for (real, placeholder) in &self.masks {
@@ -491,6 +574,44 @@ impl ResponseMasker {
         }
         data
     }
+}
+
+/// Whether the header value `location` points at `origin`'s scheme, host
+/// and port. Clients read odd references differently, so anything one of
+/// them might take for another host counts as elsewhere: control characters
+/// (WHATWG parsers drop tabs and newlines, so `/\t/host` reads as `//host`),
+/// backslashes (read as `/`), and a scheme not followed by `//` (curl reads
+/// `https:/host` as a host, WHATWG as a path).
+fn stays_on(origin: &url::Url, location: &str) -> bool {
+    let location = location.trim_matches([' ', '\t', '\r', '\n']);
+    if location.bytes().any(|b| b.is_ascii_control() || b == b'\\') {
+        return false;
+    }
+    let first = location.find(['/', '?', '#']).unwrap_or(location.len());
+    if let Some(colon) = location[..first].find(':')
+        && !location[colon..].starts_with("://")
+    {
+        return false;
+    }
+    origin.join(location).is_ok_and(|to| {
+        fn same(url: &url::Url) -> (&str, Option<u16>) {
+            (url.scheme(), url.port_or_known_default())
+        }
+        // The same host over TLS: a plain-HTTP origin's upgrade.
+        let upgrade = same(origin) == ("http", Some(80)) && same(&to) == ("https", Some(443));
+        to.host() == origin.host() && (same(&to) == same(origin) || upgrade)
+    })
+}
+
+/// The URL a `Refresh` header's value (`5; url=...`) sends the client to.
+fn refresh_url(value: &str) -> Option<&str> {
+    let (_, rest) = value.split_once([';', ','])?;
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let url = rest
+        .get(..4)
+        .filter(|k| k.eq_ignore_ascii_case("url="))
+        .map_or(rest, |_| &rest[4..]);
+    Some(url.trim_matches([' ', '\t', '"', '\'']))
 }
 
 /// `head` with `Content-Length: length`, or with `None`, with no
@@ -710,6 +831,11 @@ mod tests {
 
     const SECRET: &[u8] = b"SECRETVALUE";
 
+    /// Uncredentialed requests of `kinds`, awaiting responses.
+    fn queue(kinds: impl IntoIterator<Item = RequestKind>) -> VecDeque<SentRequest> {
+        kinds.into_iter().map(Into::into).collect()
+    }
+
     fn masker() -> ResponseMasker {
         ResponseMasker::new(vec![(SECRET.to_vec(), b"PH".to_vec())]).unwrap()
     }
@@ -717,7 +843,7 @@ mod tests {
     /// Feed `pieces` in order and return everything the guest got.
     fn run(
         m: &mut ResponseMasker,
-        requests: &mut VecDeque<RequestKind>,
+        requests: &mut VecDeque<SentRequest>,
         pieces: &[&[u8]],
     ) -> Vec<u8> {
         let mut got = Vec::new();
@@ -764,7 +890,7 @@ mod tests {
         .concat();
         for i in 0..=length.len() {
             let mut m = masker();
-            let mut requests = VecDeque::from([RequestKind::Other]);
+            let mut requests = queue([RequestKind::Other]);
             let got = run(&mut m, &mut requests, &[&length[..i], &length[i..]]);
             assert_eq!(
                 got, b"HTTP/1.1 200 OK\r\nX-Echo: a PH b\r\nContent-Length: 8\r\n\r\nx PH yz.",
@@ -774,7 +900,7 @@ mod tests {
         }
         for i in 0..=chunked.len() {
             let mut m = masker();
-            let mut requests = VecDeque::from([RequestKind::Other]);
+            let mut requests = queue([RequestKind::Other]);
             let got = run(&mut m, &mut requests, &[&chunked[..i], &chunked[i..]]);
             let (got_head, rest) = got.split_at(chunked_head.len());
             assert_eq!(got_head, chunked_head, "split at {i}");
@@ -804,7 +930,7 @@ mod tests {
             (vec![RequestKind::Other], b"HTTP/1.1 100 Continue\r\n\r\n"),
         ] {
             let mut m = masker();
-            let mut requests = VecDeque::from(requests);
+            let mut requests = queue(requests);
             let got = run(&mut m, &mut requests, &[first, next]);
             assert_eq!(
                 got,
@@ -830,7 +956,7 @@ mod tests {
             (RequestKind::Connect, b"HTTP/1.1 200 OK\r\n\r\nhello"),
         ] {
             let mut m = masker();
-            let mut requests = VecDeque::from([request]);
+            let mut requests = queue([request]);
             m.feed(wire, &mut requests);
             assert!(
                 m.may_release_on_quiet(),
@@ -846,7 +972,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n14\r\nSECRETVA",
         ] {
             let mut m = masker();
-            let mut requests = VecDeque::from([RequestKind::Other]);
+            let mut requests = queue([RequestKind::Other]);
             m.feed(wire, &mut requests);
             assert!(
                 !m.may_release_on_quiet(),
@@ -855,7 +981,7 @@ mod tests {
             );
         }
         let mut m = masker();
-        let mut requests = VecDeque::from([RequestKind::Other]);
+        let mut requests = queue([RequestKind::Other]);
         m.feed(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n14\r\nSECRETVALUE and more\r\n",
             &mut requests,
@@ -863,7 +989,7 @@ mod tests {
         assert!(m.may_release_on_quiet());
         // A close-delimited body's tail goes out when the connection ends.
         let mut m = masker();
-        let mut requests = VecDeque::from([RequestKind::Other]);
+        let mut requests = queue([RequestKind::Other]);
         m.feed(b"HTTP/1.0 200 OK\r\n\r\nx SECRETVA", &mut requests);
         m.feed(b"LUE y", &mut requests);
         m.finish();
@@ -887,7 +1013,7 @@ mod tests {
             (vec![RequestKind::Other], b"HTTP/1.1 2000 OK\r\n\r\n"),
         ] {
             let mut m = masker();
-            let mut requests = VecDeque::from(requests);
+            let mut requests = queue(requests);
             m.feed(wire, &mut requests);
             m.feed(b"LUE and more", &mut requests);
             m.finish();
@@ -912,7 +1038,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\nb\r\nSECRETVALUE\r\n0\r\n\r\n",
         ] {
             let mut m = masker().carrying_credential(true);
-            let mut requests = VecDeque::from([RequestKind::Other]);
+            let mut requests = queue([RequestKind::Other]);
             m.feed(wire, &mut requests);
             m.finish();
             assert!(m.failure().is_some(), "{:?}", String::from_utf8_lossy(wire));
@@ -923,14 +1049,14 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nSECRETVALUE\r\n0\r\n\r\n",
         ] {
             let mut m = masker().carrying_credential(true);
-            let mut requests = VecDeque::from([RequestKind::Other]);
+            let mut requests = queue([RequestKind::Other]);
             let got = run(&mut m, &mut requests, &[wire]);
             assert!(m.failure().is_none(), "{:?}", String::from_utf8_lossy(wire));
             assert!(got.windows(2).any(|w| w == b"PH"));
         }
         // Without the refusal, an encoded response is framed as before.
         let mut m = masker();
-        let mut requests = VecDeque::from([RequestKind::Other]);
+        let mut requests = queue([RequestKind::Other]);
         run(
             &mut m,
             &mut requests,
@@ -952,7 +1078,7 @@ mod tests {
             (RequestKind::Connect, tunnel),
         ] {
             let mut m = masker().carrying_credential(true);
-            let mut requests = VecDeque::from([request]);
+            let mut requests = queue([request]);
             m.feed(wire, &mut requests);
             m.finish();
             assert!(m.failure().is_some(), "{request:?}");
@@ -960,7 +1086,7 @@ mod tests {
         }
         // Without a credential, the switch is taken.
         let mut m = masker();
-        let mut requests = VecDeque::from([RequestKind::Upgrade]);
+        let mut requests = queue([RequestKind::Upgrade]);
         m.feed(wire, &mut requests);
         assert!(m.failure().is_none());
         assert!(m.may_release_on_quiet());
@@ -984,7 +1110,7 @@ mod tests {
                             HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain";
         for i in 0..=wire.len() {
             let mut m = masker();
-            let mut requests = VecDeque::from([RequestKind::Other, RequestKind::Other]);
+            let mut requests = queue([RequestKind::Other, RequestKind::Other]);
             let got = run(&mut m, &mut requests, &[&wire[..i], &wire[i..]]);
             assert_eq!(
                 got,
@@ -996,7 +1122,7 @@ mod tests {
         }
         // A body cut short goes out with the head the server sent.
         let mut m = masker();
-        let mut requests = VecDeque::from([RequestKind::Other]);
+        let mut requests = queue([RequestKind::Other]);
         m.feed(
             b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nSECRETVALUE",
             &mut requests,
@@ -1013,7 +1139,7 @@ mod tests {
     fn long_bodies_are_sent_close_delimited() {
         let len = MAX_HELD_BODY + 1;
         let mut m = masker();
-        let mut requests = VecDeque::from([RequestKind::Other, RequestKind::Other]);
+        let mut requests = queue([RequestKind::Other, RequestKind::Other]);
         let head =
             format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: keep-alive\r\n\r\n");
         let body = [b"SECRETVALUE".as_slice(), &vec![b'x'; len - SECRET.len()]].concat();
@@ -1029,7 +1155,7 @@ mod tests {
 
         // Cut short, it fails the connection rather than end cleanly.
         let mut m = masker();
-        let mut requests = VecDeque::from([RequestKind::Other]);
+        let mut requests = queue([RequestKind::Other]);
         m.feed(head.as_bytes(), &mut requests);
         m.feed(&body[..len / 2], &mut requests);
         m.finish();
@@ -1040,7 +1166,7 @@ mod tests {
     #[test]
     fn bare_lf_heads_are_framed() {
         let mut m = masker();
-        let mut requests = VecDeque::from([RequestKind::Other, RequestKind::Other]);
+        let mut requests = queue([RequestKind::Other, RequestKind::Other]);
         let got = run(
             &mut m,
             &mut requests,
@@ -1051,5 +1177,117 @@ mod tests {
             b"HTTP/1.1 200 OK\nX: PH\nContent-Length: 1\n\n!HTTP/1.1 204 No Content\n\r\n"
         );
         assert!(requests.is_empty() && m.failure().is_none());
+    }
+
+    /// A response to a credentialed request keeps a `Location` or
+    /// `Content-Location` only when it points at the connection's own
+    /// scheme, host and port; anything a client might read as elsewhere
+    /// goes. Responses to other requests on the connection keep theirs.
+    #[test]
+    fn offsite_locations_are_dropped_after_credentialed_requests() {
+        let credentialed = SentRequest {
+            kind: RequestKind::Other,
+            credentialed: true,
+        };
+        let head = |location: &str| {
+            format!("HTTP/1.1 302 Found\r\nLocAtion: {location}\r\nContent-Length: 0\r\n\r\n")
+        };
+        let kept = [
+            "/repos/o/r/logs",
+            "logs?x=1",
+            "?page=2",
+            "#top",
+            "https://api.test/next",
+            "HTTPS://API.TEST:443/next",
+            "//api.test/next",
+            "/a:b",
+            "",
+        ];
+        let dropped = [
+            "https://blobs.test/log?sig=SIGNED",
+            "//blobs.test/log",
+            "https://api.test:8443/next",
+            "http://api.test/next",
+            "https://api.test:443:80/next",
+            "https://api.test@blobs.test/",
+            "https:/blobs.test/log",
+            "https:blobs.test",
+            "/\t/blobs.test/log",
+            "/\\blobs.test/log",
+            "\\\\blobs.test",
+            "javascript:alert(1)",
+            "https://[::1/",
+        ];
+        for (location, keep) in kept
+            .iter()
+            .map(|l| (l, true))
+            .chain(dropped.iter().map(|l| (l, false)))
+        {
+            let wire = head(location);
+            let mut m = masker().for_origin(true, "api.test", 443);
+            let mut requests = VecDeque::from([credentialed]);
+            let got = run(&mut m, &mut requests, &[wire.as_bytes()]);
+            let want = if keep {
+                wire.clone()
+            } else {
+                "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n".to_string()
+            };
+            assert_eq!(String::from_utf8(got).unwrap(), want, "{location:?}");
+            assert!(requests.is_empty() && m.failure().is_none(), "{location:?}");
+        }
+
+        // Content-Location too, masked as well, with bare LFs, split
+        // anywhere; the next, uncredentialed, response keeps its Location.
+        let wire = b"HTTP/1.1 200 OK\ncontent-location: https://blobs.test/SECRETVALUE\nX: SECRETVALUE\nContent-Length: 0\n\nHTTP/1.1 301 Moved\r\nLocation: https://blobs.test/\r\nContent-Length: 0\r\n\r\n";
+        for i in 0..=wire.len() {
+            let mut m = masker().for_origin(true, "api.test", 443);
+            let mut requests = VecDeque::from([credentialed, RequestKind::Other.into()]);
+            let got = run(&mut m, &mut requests, &[&wire[..i], &wire[i..]]);
+            assert_eq!(
+                String::from_utf8(got).unwrap(),
+                "HTTP/1.1 200 OK\nX: PH\nContent-Length: 0\n\nHTTP/1.1 301 Moved\r\nLocation: https://blobs.test/\r\nContent-Length: 0\r\n\r\n",
+                "split at {i}"
+            );
+        }
+
+        // Plain HTTP (and its upgrade to TLS), an IPv6 literal, and an
+        // explicit default port.
+        for (over_tls, host, port, location) in [
+            (false, "api.test", 80, "http://api.test:80/x"),
+            (false, "api.test", 80, "https://api.test/x"),
+            (true, "::1", 8443, "https://[::1]:8443/x"),
+        ] {
+            let wire = head(location);
+            let mut m = masker().for_origin(over_tls, host, port);
+            let mut requests = VecDeque::from([credentialed]);
+            let got = run(&mut m, &mut requests, &[wire.as_bytes()]);
+            assert_eq!(String::from_utf8(got).unwrap(), wire, "{location}");
+        }
+
+        // A Refresh elsewhere goes; one with no URL, or to the same host,
+        // stays. Other headers stay whatever they hold.
+        for (refresh, keep) in [
+            ("0; url=https://blobs.test/log?sig=SIGNED", false),
+            ("0;URL='https://blobs.test/x'", false),
+            ("5, //blobs.test/x", false),
+            ("0; url=/next", true),
+            ("30", true),
+        ] {
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nRefresh: {refresh}\r\nLink: <https://blobs.test/>\r\nContent-Length: 0\r\n\r\n"
+            );
+            let mut m = masker().for_origin(true, "api.test", 443);
+            let mut requests = VecDeque::from([credentialed]);
+            let got = String::from_utf8(run(&mut m, &mut requests, &[wire.as_bytes()])).unwrap();
+            assert_eq!(got.contains("Refresh:"), keep, "{refresh:?}: {got}");
+            assert!(got.contains("Link: <https://blobs.test/>"), "{got}");
+        }
+
+        // A masker that doesn't know its origin drops them all.
+        let wire = head("/same");
+        let mut m = masker();
+        let mut requests = VecDeque::from([credentialed]);
+        let got = run(&mut m, &mut requests, &[wire.as_bytes()]);
+        assert!(!String::from_utf8(got).unwrap().contains("/same"));
     }
 }

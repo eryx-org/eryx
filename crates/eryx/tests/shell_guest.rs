@@ -1544,6 +1544,39 @@ chmod +x; echo "operand=$?"
     );
 }
 
+/// `which` finds host commands, which aren't files, in the command table,
+/// and scripts as files in `$PATH`; not builtins, functions or directories.
+#[tokio::test]
+async fn which_finds_commands_and_scripts() {
+    let (stdout, stderr) = run_shell(
+        r#"
+mkdir -p /tmp/bin/dir; printf 'echo hi\n' > /tmp/bin/tool; printf 'echo\n' > /tmp/bin/cat
+f() { :; }
+export PATH="/tmp/bin:$PATH"
+which ls; echo "ls=$?"
+which tool; echo "tool=$?"
+which cat; which -a cat
+which /tmp/bin/tool ./nope
+which "$(which ls)" /eryx/bin/nope; echo "abs=$?"
+which nope; echo "nope=$?"
+which ls nope; echo "some=$?"
+which echo f dir /tmp/bin; echo "skipped=$?"
+which; echo "none=$?"
+which -x ls; echo "bad=$?"
+"#,
+    )
+    .await;
+    assert_eq!(
+        stdout,
+        "/eryx/bin/ls\nls=0\n/tmp/bin/tool\ntool=0\n/eryx/bin/cat\n/eryx/bin/cat\n/tmp/bin/cat\n\
+         /tmp/bin/tool\n/eryx/bin/ls\nabs=1\nnope=1\n/eryx/bin/ls\nsome=1\nskipped=1\nnone=1\nbad=2\n"
+    );
+    assert_eq!(
+        stderr,
+        "which: invalid option -- 'x'\nUsage: which [-a] NAME...\n"
+    );
+}
+
 /// `env` is a builtin (uutils' can't run commands on WASI): it prints the
 /// exported environment, or runs a command, found as any other is, with
 /// variables added (`NAME=VALUE`), removed (`-u`) or only those (`-i`).

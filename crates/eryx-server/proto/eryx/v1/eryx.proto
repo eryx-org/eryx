@@ -22,6 +22,41 @@ service Eryx {
   // them, and the client answers each with an FsResponse. With writable
   // mounts, it sends FsChange messages just before the ExecuteResult.
   rpc Execute(stream ClientMessage) returns (stream ServerMessage);
+
+  // What this server is and supports. A server older than this RPC answers
+  // UNIMPLEMENTED, and supports none of the capabilities listed in
+  // Capability.
+  rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+}
+
+message GetInfoRequest {}
+
+message GetInfoResponse {
+  // The server's version, such as "0.16.5", for logs: decide on
+  // capabilities, not on this.
+  string version = 1;
+  // The protocol features this server honours. Every ExecuteResult lists
+  // them too, for the server that ran that execution.
+  repeated Capability capabilities = 2;
+}
+
+// A protocol feature an older server ignores without an error, so a client
+// that depends on one has to check for it (GetInfo, or
+// ExecuteResult.capabilities) rather than assume it.
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  // Mount.report_access: FsAccess messages and ExecuteResult.fs_accesses.
+  CAPABILITY_MOUNT_ACCESS_REPORTS = 1;
+  // Mount.max_write_bytes.
+  CAPABILITY_MOUNT_WRITE_BUDGET = 2;
+  // FsEntry.listing: subdirectories' listings nested in a list answer.
+  CAPABILITY_NESTED_LISTINGS = 3;
+  // NetworkConfig.header_injections.
+  CAPABILITY_HEADER_INJECTIONS = 4;
+  // A response to a request a header injection or a substituted secret went
+  // with loses its Location and Content-Location when they point at another
+  // scheme, host or port (see HeaderInjection).
+  CAPABILITY_REDIRECT_REDACTION = 5;
 }
 
 // Messages sent from the client (Go worker) to the server (Eryx).
@@ -709,7 +744,11 @@ message NetworkConfig {
 //   Responses on such a connection must come uncompressed (the request asks
 //   for Accept-Encoding: identity), and requests lose Range and If-Range.
 // - Redirects: the guest's client follows them itself, so each new request
-//   is matched again; a redirect to another host gets nothing.
+//   is matched again; a redirect to another host gets nothing. A response
+//   to a request an injection (or a substituted secret) went with loses its
+//   Location, Content-Location and Refresh unless they point at the same
+//   scheme, host and port (or upgrade plain HTTP to HTTPS on that host), so
+//   a pre-signed URL elsewhere never reaches the guest.
 // - Requests network http_rules refuse are refused whole, injection or not.
 // - Secrets are substituted first; an injected header replaces any copy of
 //   it, placeholder or not.
@@ -1082,6 +1121,12 @@ message ExecuteResult {
   // the FsAccess messages are incomplete, so treat everything served to
   // the run as used.
   bool fs_accesses_truncated = 20;
+
+  // The protocol features the server that ran this execution honours, as
+  // GetInfo lists them. A client can check here that one it relied on was
+  // applied, since the server answering GetInfo may not be the one that ran
+  // the code. Empty from a server older than capability reporting.
+  repeated Capability capabilities = 21;
 }
 
 // Why an execution failed, when success is false.

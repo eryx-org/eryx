@@ -857,6 +857,50 @@ async fn a_full_memory_pool_says_so() {
     assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{out:?}");
 }
 
+/// A command that traps says so on the shell's stderr, briefly: the trap,
+/// without its wasm backtrace, before the shell's own `spawn-failed`.
+#[tokio::test]
+async fn a_trapping_command_says_so() {
+    let wasm = wat::parse_str(
+        r#"(module
+            (import "wasi_snapshot_preview1" "proc_exit" (func (param i32)))
+            (memory (export "memory") 1)
+            (func (export "_start") unreachable))"#,
+    )
+    .unwrap();
+    let sandbox = shell()
+        .with_command("boom", Command::from_bytes(&wasm).unwrap())
+        .build()
+        .unwrap();
+    let out = sandbox.execute("boom; echo \"rc=$?\"").await.unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), "rc=134\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "eryx: boom: trapped: wasm trap: wasm `unreachable` instruction executed\n\
+         boom: spawn-failed\n"
+    );
+
+    // A WASI 0.2 component, run by the shell and by another command.
+    let sandbox = shell()
+        .with_command("tc", test_cmd())
+        .with_command("ts", spawning_cmd())
+        .build()
+        .unwrap();
+    let out = sandbox
+        .execute("tc abort; ts spawn tc abort; true")
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .matches("eryx: tc: trapped: wasm trap: wasm `unreachable` instruction executed\n")
+            .count(),
+        2,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("backtrace"), "{stderr}");
+}
+
 /// Running children share one pool of memory: two that each fit it alone
 /// can't both hold their memory at once.
 #[tokio::test]

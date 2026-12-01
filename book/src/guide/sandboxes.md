@@ -146,6 +146,14 @@ builtins run in the guest, between waits on child commands and pipes, so a
 command that only loops on builtins without waiting (`sh -c 'while :; do :;
 done'`) isn't stopped by `timeout`; the execution's timeout still ends it.
 
+`which NAME...` is a builtin too, because the sandbox's commands aren't
+files: it prints `/eryx/bin/NAME` for a command, and otherwise the first file
+named `NAME` in a `$PATH` directory (any file, as WASI has no execute bit). A
+`NAME` with a `/` is printed if it's a file. `-a` prints every match. Like
+GNU `which`, it doesn't report builtins, functions or aliases (`type` does).
+It exits 1 if any `NAME` wasn't found (or none was given), and 2 on a bad
+option. A command registered as `which` is shadowed by it.
+
 Background jobs work as in bash: `cmd &` runs `cmd` alongside the script, and
 `$!` is its ID. `wait` waits for every job, `wait ID|%N...` for those jobs
 (returning the last one's status), and `wait -n` for the first to finish (127
