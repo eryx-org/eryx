@@ -6020,7 +6020,7 @@ mod tests {
         }
         assert_eq!(
             got,
-            b"HTTP/1.1 200 OK\nX-Echo: PH\nContent-Length: 6\n\nPH!!"
+            b"HTTP/1.1 200 OK\nX-Echo: PH\nContent-Length: 4\n\nPH!!"
         );
 
         for response in [
@@ -6542,14 +6542,7 @@ mod tests {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhello")
             .await
             .unwrap();
-        let (head, _) = timed(
-            &mut guest,
-            &mut state,
-            &mut requests,
-            Duration::from_secs(30),
-        )
-        .await;
-        assert!(head.unwrap().ends_with(b"\r\n\r\n"));
+        // A `Content-Length` response is held whole, head and all.
         let (err, waited) = timed(
             &mut guest,
             &mut state,

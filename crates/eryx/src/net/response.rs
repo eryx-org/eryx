@@ -26,6 +26,12 @@
 //!
 //! A chunked body is re-chunked: the de-chunked bytes the guest gets are the
 //! server's, masked, but chunk sizes are the masker's own.
+//!
+//! Masking can change a body's length, so a `Content-Length` body is held
+//! whole (up to [`MAX_HELD_BODY`]) and its head goes out once the masked
+//! length is known, with `Content-Length` set to it. A longer one is
+//! streamed close-delimited instead: without `Content-Length`, with
+//! `Connection: close`, and the connection ends for the guest after it.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -39,6 +45,14 @@ pub(super) const CARRY_GRACE: Duration = Duration::from_millis(100);
 /// awaiting a response (e.g. a `408` on an idle keep-alive connection, just
 /// before closing it): the guest's read ends the stream cleanly instead.
 pub(super) const UNSOLICITED: &str = "the server sent a response to no request";
+
+/// Why a connection ended after a body sent close-delimited (see
+/// [`MAX_HELD_BODY`]): the guest's read ends the stream cleanly.
+pub(super) const CLOSED: &str = "a close-delimited response ended";
+
+/// Largest `Content-Length` body held whole, so its masked length can go in
+/// its head. A longer one is sent close-delimited instead.
+const MAX_HELD_BODY: usize = 1024 * 1024;
 
 /// Largest header block, chunk-size line or trailer section buffered while
 /// waiting for its end. A response past it fails the connection.
@@ -120,6 +134,12 @@ pub(super) struct ResponseMasker {
     carry: Vec<u8>,
     /// Bytes ready for the guest.
     pub(super) out: Vec<u8>,
+    /// A `Content-Length` response held until its body is whole: its masked
+    /// head, its `Content-Length`, and its masked body so far.
+    held: Option<(Vec<u8>, usize, Vec<u8>)>,
+    /// Whether the connection ends for the guest after the current body,
+    /// which is being sent close-delimited.
+    close_after: bool,
     /// Whether the connection carries a credential, so an encoded response
     /// or a protocol switch fails it (see [`Self::carrying_credential`]).
     credential: bool,
@@ -139,6 +159,8 @@ impl ResponseMasker {
             pending: Vec::new(),
             carry: Vec::new(),
             out: Vec::new(),
+            held: None,
+            close_after: false,
             credential: false,
         })
     }
@@ -204,6 +226,11 @@ impl ResponseMasker {
             return;
         }
         self.flush_carry();
+        // A body cut short: the guest gets the head as the server sent it.
+        if let Some((head, _, body)) = self.held.take() {
+            self.out.extend(head);
+            self.out.extend(body);
+        }
         let pending = std::mem::take(&mut self.pending);
         let masked = self.mask(&pending);
         self.out.extend(masked);
@@ -361,6 +388,7 @@ impl ResponseMasker {
             return self.fail("a protocol switch on a connection carrying a credential");
         }
         let masked = self.mask(head);
+        let at = self.out.len();
         self.out.extend(masked);
         if (100..200).contains(&status) && status != 101 {
             return;
@@ -375,7 +403,17 @@ impl ResponseMasker {
         }
         self.frame = match body {
             Body::Length(0) => Frame::Head,
-            Body::Length(n) => Frame::Length(n),
+            Body::Length(n) => {
+                // The head waits for the masked body's length.
+                let head = self.out.split_off(at);
+                if n <= MAX_HELD_BODY {
+                    self.held = Some((head, n, Vec::new()));
+                } else {
+                    self.out.extend(with_length(&head, None));
+                    self.close_after = true;
+                }
+                Frame::Length(n)
+            }
             Body::Chunked => Frame::Chunked(Chunk::Size),
             Body::UntilClose => Frame::UntilClose,
         };
@@ -385,6 +423,17 @@ impl ResponseMasker {
     fn end_message(&mut self) {
         self.flush_carry();
         self.frame = Frame::Head;
+        if let Some((head, length, body)) = self.held.take() {
+            if body.len() == length {
+                self.out.extend(head);
+            } else {
+                self.out.extend(with_length(&head, Some(body.len())));
+            }
+            self.out.extend(body);
+        }
+        if std::mem::take(&mut self.close_after) {
+            self.frame = Frame::Failed(CLOSED);
+        }
     }
 
     /// Responses the masker can't frame: drop everything not yet released
@@ -392,6 +441,8 @@ impl ResponseMasker {
     fn fail(&mut self, why: &'static str) {
         self.pending.clear();
         self.carry.clear();
+        self.held = None;
+        self.close_after = false;
         self.frame = Frame::Failed(why);
     }
 
@@ -417,7 +468,9 @@ impl ResponseMasker {
         if data.is_empty() {
             return;
         }
-        if matches!(self.frame, Frame::Chunked(_)) {
+        if let Some((_, _, body)) = &mut self.held {
+            body.extend_from_slice(data);
+        } else if matches!(self.frame, Frame::Chunked(_)) {
             self.out
                 .extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
             self.out.extend_from_slice(data);
@@ -434,6 +487,41 @@ impl ResponseMasker {
         }
         data
     }
+}
+
+/// `head` with `Content-Length: length`, or with `None`, with no
+/// `Content-Length` and with `Connection: close` in place of its own
+/// `Connection` and `Keep-Alive`, so its body ends with the connection.
+fn with_length(head: &[u8], length: Option<usize>) -> Vec<u8> {
+    let lines: Vec<&[u8]> = head.split_inclusive(|&b| b == b'\n').collect();
+    let Some((end, lines)) = lines.split_last() else {
+        return head.to_vec();
+    };
+    let mut out = Vec::with_capacity(head.len() + 32);
+    for (i, line) in lines.iter().enumerate() {
+        let name = line.split(|&b| b == b':').next().unwrap_or_default();
+        let dropped = i > 0
+            && (name.eq_ignore_ascii_case(b"content-length")
+                || (length.is_none()
+                    && (name.eq_ignore_ascii_case(b"connection")
+                        || name.eq_ignore_ascii_case(b"keep-alive"))));
+        if !dropped {
+            out.extend_from_slice(line);
+        }
+    }
+    // Line endings like the status line's: CRLF, or a bare LF.
+    let eol = if lines.first().is_some_and(|l| l.ends_with(b"\r\n")) {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let line = match length {
+        Some(n) => format!("Content-Length: {n}{eol}"),
+        None => format!("Connection: close{eol}"),
+    };
+    out.extend_from_slice(line.as_bytes());
+    out.extend_from_slice(end);
+    out
 }
 
 /// How many bytes of `data` complete `needle` after `buffered` (which
@@ -675,7 +763,7 @@ mod tests {
             let mut requests = VecDeque::from([RequestKind::Other]);
             let got = run(&mut m, &mut requests, &[&length[..i], &length[i..]]);
             assert_eq!(
-                got, b"HTTP/1.1 200 OK\r\nX-Echo: a PH b\r\nContent-Length: 17\r\n\r\nx PH yz.",
+                got, b"HTTP/1.1 200 OK\r\nX-Echo: a PH b\r\nContent-Length: 8\r\n\r\nx PH yz.",
                 "split at {i}"
             );
             assert!(requests.is_empty());
@@ -716,7 +804,7 @@ mod tests {
             let got = run(&mut m, &mut requests, &[first, next]);
             assert_eq!(
                 got,
-                [first, b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nPH"].concat(),
+                [first, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nPH"].concat(),
                 "{:?}",
                 String::from_utf8_lossy(first)
             );
@@ -880,6 +968,60 @@ mod tests {
             RequestKind::of(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
             RequestKind::Other
         );
+    }
+
+    /// A `Content-Length` body whose masking changes its length gets a
+    /// head with the new length (before, the server's was kept, and clients
+    /// reading by it got a body short or overlong), and one with nothing
+    /// masked comes out exactly as the server sent it, keep-alive intact.
+    #[test]
+    fn content_length_follows_masking() {
+        let wire: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nX: y\r\n\r\n<SECRETVALUE>\
+                            HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain";
+        for i in 0..=wire.len() {
+            let mut m = masker();
+            let mut requests = VecDeque::from([RequestKind::Other, RequestKind::Other]);
+            let got = run(&mut m, &mut requests, &[&wire[..i], &wire[i..]]);
+            assert_eq!(
+                got,
+                &b"HTTP/1.1 200 OK\r\nX: y\r\nContent-Length: 4\r\n\r\n<PH>\
+                   HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain"[..],
+                "split at {i}"
+            );
+            assert!(requests.is_empty() && m.failure().is_none());
+        }
+        // A body cut short goes out with the head the server sent.
+        let mut m = masker();
+        let mut requests = VecDeque::from([RequestKind::Other]);
+        m.feed(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nSECRETVALUE",
+            &mut requests,
+        );
+        assert!(m.out.is_empty());
+        m.finish();
+        assert_eq!(m.out, b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nPH");
+    }
+
+    /// A `Content-Length` body too long to hold is streamed close-delimited:
+    /// no `Content-Length`, `Connection: close`, and the connection ends for
+    /// the guest after it, whatever the server sends next.
+    #[test]
+    fn long_bodies_are_sent_close_delimited() {
+        let len = MAX_HELD_BODY + 1;
+        let mut m = masker();
+        let mut requests = VecDeque::from([RequestKind::Other, RequestKind::Other]);
+        let head =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: keep-alive\r\n\r\n");
+        let body = [b"SECRETVALUE".as_slice(), &vec![b'x'; len - SECRET.len()]].concat();
+        let got = run(
+            &mut m,
+            &mut requests,
+            &[head.as_bytes(), &body, b"HTTP/1.1 204 No Content\r\n\r\n"],
+        );
+        let want_head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nPH";
+        assert_eq!(&got[..want_head.len()], want_head);
+        assert_eq!(got.len(), want_head.len() + len - SECRET.len());
+        assert_eq!(m.failure(), Some(CLOSED));
     }
 
     /// Bare-LF line endings in a response head are accepted, as clients do.

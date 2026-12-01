@@ -34,7 +34,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use super::credential::Credential;
-use super::response::{self, CARRY_GRACE, RequestKind, UNSOLICITED};
+use super::response::{self, CARRY_GRACE, CLOSED, RequestKind, UNSOLICITED};
 use super::{
     Body, IpNet, MAX_HEADER_LEN, NetConfig, TcpError, TlsError, embedded_ipv4, find_header_end,
     host_matches_pattern, is_absolute_form, is_http2, read_buf_len, request_authorities,
@@ -1170,9 +1170,10 @@ impl ResponseMasker {
                 return Err(e);
             }
             // Responses it can't frame end the connection for the guest; an
-            // unsolicited one (a 408 before an idle close) ends it cleanly.
+            // unsolicited one (a 408 before an idle close), or the end of a
+            // close-delimited body, ends it cleanly.
             match masker.failure() {
-                Some(UNSOLICITED) => return Ok(Vec::new()),
+                Some(UNSOLICITED | CLOSED) => return Ok(Vec::new()),
                 Some(why) => {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
                 }
