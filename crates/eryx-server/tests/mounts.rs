@@ -1315,3 +1315,42 @@ async fn command_host_mounts_take_nothing_from_client_mount_limits() {
     assert_eq!(stdout(&result), "81920\nhello mounts\n");
     assert_eq!(ops, needed);
 }
+
+/// A writable mount of an empty tree, a fresh workspace, is there from the
+/// start: the shell can `cd` into it, make directories and `cd` into them,
+/// and only a directory that isn't there fails, with ENOENT.
+#[cfg(feature = "shell")]
+#[tokio::test]
+async fn an_empty_writable_mount_is_usable_at_once() {
+    let channel = start_server().await;
+    let request = ExecuteRequest {
+        code: "cd /mnt/repo && pwd && mkdir -p a/b && cd a/b && pwd && echo hi > f && cat f; \
+               cd /mnt/repo/missing; echo \"rc=$?\""
+            .to_string(),
+        language: Language::Shell.into(),
+        mounts: vec![Mount {
+            path: "/mnt/repo".into(),
+            writable: true,
+            ..Mount::default()
+        }],
+        ..Default::default()
+    };
+    let (result, _, changes, _) = exchange_with(channel, request, &|op, path| {
+        answer_from(&[], op, path, &|_| false)
+    })
+    .await;
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.success, "{}: {stderr}", result.error);
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout),
+        "/mnt/repo\n/mnt/repo/a/b\nhi\nrc=1\n",
+        "{stderr}"
+    );
+    // ENOENT, which the shell words as an I/O error.
+    assert!(
+        stderr.contains("cd: i/o error: No such file or directory"),
+        "{stderr}"
+    );
+    let paths: Vec<_> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, ["a", "a/b", "a/b/f"]);
+}

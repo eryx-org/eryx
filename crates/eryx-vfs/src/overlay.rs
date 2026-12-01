@@ -527,6 +527,18 @@ impl VfsStorage for OverlayStorage {
         self.copy_up(path).await?;
         self.upper.set_times(path, accessed, modified).await
     }
+
+    /// Only the root, which [`Self::new`] made, so a preopen of the overlay
+    /// finds it there; below it a directory needs the lower layer, which
+    /// only the async [`mkdir`](VfsStorage::mkdir) can ask.
+    fn mkdir_sync(&self, path: &str) -> VfsResult<()> {
+        if path.trim_end_matches('/') == self.root.trim_end_matches('/') {
+            return Ok(());
+        }
+        Err(VfsError::Storage(format!(
+            "mkdir_sync is only for the overlay's root, not {path}"
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -548,6 +560,18 @@ mod tests {
         lower.write("/mnt/m/a.txt", b"alpha").await.unwrap();
         lower.write("/mnt/m/dir/b.txt", b"beta").await.unwrap();
         new(lower, 1024 * 1024)
+    }
+
+    /// The root is there from the start, so a preopen's `mkdir_sync` of it
+    /// succeeds and changes nothing; a path below it isn't made that way.
+    #[tokio::test]
+    async fn the_root_needs_no_mkdir() {
+        let o = new(InMemoryStorage::new(), 1024);
+        o.mkdir_sync("/mnt/m").unwrap();
+        o.mkdir_sync("/mnt/m/").unwrap();
+        assert!(o.stat("/mnt/m").await.unwrap().is_dir);
+        assert!(o.mkdir_sync("/mnt/m/sub").is_err());
+        assert!(o.changes().await.unwrap().is_empty());
     }
 
     async fn names(o: &OverlayStorage, path: &str) -> Vec<String> {
