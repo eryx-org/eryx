@@ -2719,9 +2719,12 @@ impl ChildRun {
         let mut trapped = None;
         let code = async {
             match self.pre.run(&mut store).await {
-                Err(e) => Err(format!("instantiate: {e}")),
+                Err(e) => {
+                    trapped = trap_notice(&self.argv[0], &e);
+                    Err(format!("instantiate: {e}"))
+                }
                 Ok(Err(e)) => {
-                    trapped = Some(trap_notice(&self.argv[0], &e));
+                    trapped = trap_notice(&self.argv[0], &e);
                     Err(format!("{}: {e}", self.argv[0]))
                 }
                 Ok(Ok(code)) => Ok(code),
@@ -2802,13 +2805,17 @@ impl ChildRun {
 }
 
 /// What the shell's stderr is told when a child command stops other than by
-/// exiting: the trap, or only that the host failed it, since a host error
-/// can name host details. The full error, with its wasm backtrace, goes to
-/// the log alone (`child command failed`).
-fn trap_notice(cmd: &str, e: &wasmtime::Error) -> String {
+/// exiting, while starting or running: the trap, that it ran out of fuel,
+/// or only that it failed, since other errors can name host details. None
+/// for an interrupt: the execution's own error (a timeout, say) reports it.
+/// The full error, with its wasm backtrace, goes to the log alone (`child
+/// command failed`).
+fn trap_notice(cmd: &str, e: &wasmtime::Error) -> Option<String> {
     match e.downcast_ref::<wasmtime::Trap>() {
-        Some(trap) => format!("eryx: {cmd}: trapped: {trap}\n"),
-        None => format!("eryx: {cmd}: failed in the host\n"),
+        Some(wasmtime::Trap::Interrupt) => None,
+        Some(wasmtime::Trap::OutOfFuel) => Some(format!("eryx: {cmd}: ran out of fuel\n")),
+        Some(trap) => Some(format!("eryx: {cmd}: trapped: {trap}\n")),
+        None => Some(format!("eryx: {cmd}: failed (the host's log has why)\n")),
     }
 }
 
