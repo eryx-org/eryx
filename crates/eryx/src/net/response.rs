@@ -38,7 +38,8 @@
 //! when they point anywhere but the connection's own scheme, host and port:
 //! a redirect elsewhere can hand the guest a credential of its own, such as
 //! a pre-signed URL, and the credential never follows it there anyway.
-//! Clients then see the redirect's status with no target, and stop.
+//! Clients then see the redirect's status with no target, and stop. A
+//! `Refresh` header sending the client elsewhere goes too.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -546,9 +547,18 @@ impl ResponseMasker {
                     .ok()
                     .and_then(|line| line.split_once(':'))
                     .is_some_and(|(name, value)| {
-                        (name.eq_ignore_ascii_case("location")
-                            || name.eq_ignore_ascii_case("content-location"))
-                            && !self.origin.as_ref().is_some_and(|o| stays_on(o, value))
+                        let target = if name.eq_ignore_ascii_case("refresh") {
+                            refresh_url(value)
+                        } else if name.eq_ignore_ascii_case("location")
+                            || name.eq_ignore_ascii_case("content-location")
+                        {
+                            Some(value)
+                        } else {
+                            None
+                        };
+                        target.is_some_and(|target| {
+                            !self.origin.as_ref().is_some_and(|o| stays_on(o, target))
+                        })
                     });
             if !offsite {
                 out.extend_from_slice(line);
@@ -584,10 +594,24 @@ fn stays_on(origin: &url::Url, location: &str) -> bool {
         return false;
     }
     origin.join(location).is_ok_and(|to| {
-        to.scheme() == origin.scheme()
-            && to.host() == origin.host()
-            && to.port_or_known_default() == origin.port_or_known_default()
+        fn same(url: &url::Url) -> (&str, Option<u16>) {
+            (url.scheme(), url.port_or_known_default())
+        }
+        // The same host over TLS: a plain-HTTP origin's upgrade.
+        let upgrade = same(origin) == ("http", Some(80)) && same(&to) == ("https", Some(443));
+        to.host() == origin.host() && (same(&to) == same(origin) || upgrade)
     })
+}
+
+/// The URL a `Refresh` header's value (`5; url=...`) sends the client to.
+fn refresh_url(value: &str) -> Option<&str> {
+    let (_, rest) = value.split_once([';', ','])?;
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let url = rest
+        .get(..4)
+        .filter(|k| k.eq_ignore_ascii_case("url="))
+        .map_or(rest, |_| &rest[4..]);
+    Some(url.trim_matches([' ', '\t', '"', '\'']))
 }
 
 /// `head` with `Content-Length: length`, or with `None`, with no
@@ -1184,6 +1208,7 @@ mod tests {
             "//blobs.test/log",
             "https://api.test:8443/next",
             "http://api.test/next",
+            "https://api.test:443:80/next",
             "https://api.test@blobs.test/",
             "https:/blobs.test/log",
             "https:blobs.test",
@@ -1225,9 +1250,11 @@ mod tests {
             );
         }
 
-        // Plain HTTP, an IPv6 literal, and an explicit default port.
+        // Plain HTTP (and its upgrade to TLS), an IPv6 literal, and an
+        // explicit default port.
         for (over_tls, host, port, location) in [
             (false, "api.test", 80, "http://api.test:80/x"),
+            (false, "api.test", 80, "https://api.test/x"),
             (true, "::1", 8443, "https://[::1]:8443/x"),
         ] {
             let wire = head(location);
@@ -1235,6 +1262,25 @@ mod tests {
             let mut requests = VecDeque::from([credentialed]);
             let got = run(&mut m, &mut requests, &[wire.as_bytes()]);
             assert_eq!(String::from_utf8(got).unwrap(), wire, "{location}");
+        }
+
+        // A Refresh elsewhere goes; one with no URL, or to the same host,
+        // stays. Other headers stay whatever they hold.
+        for (refresh, keep) in [
+            ("0; url=https://blobs.test/log?sig=SIGNED", false),
+            ("0;URL='https://blobs.test/x'", false),
+            ("5, //blobs.test/x", false),
+            ("0; url=/next", true),
+            ("30", true),
+        ] {
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nRefresh: {refresh}\r\nLink: <https://blobs.test/>\r\nContent-Length: 0\r\n\r\n"
+            );
+            let mut m = masker().for_origin(true, "api.test", 443);
+            let mut requests = VecDeque::from([credentialed]);
+            let got = String::from_utf8(run(&mut m, &mut requests, &[wire.as_bytes()])).unwrap();
+            assert_eq!(got.contains("Refresh:"), keep, "{refresh:?}: {got}");
+            assert!(got.contains("Link: <https://blobs.test/>"), "{got}");
         }
 
         // A masker that doesn't know its origin drops them all.

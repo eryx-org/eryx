@@ -369,8 +369,10 @@ A few rules and limits worth knowing:
   port. The code sees the redirect's status with no target, and its client
   stops there. Same-host redirects keep working. A reference clients might
   read differently (with a backslash or a control character, or a scheme not
-  followed by `//`) counts as another host. Signed URLs in a response's body,
-  or in other headers such as `Link`, aren't removed.
+  followed by `//`) counts as another host. A `Refresh` header pointing
+  elsewhere goes too, and a plain-HTTP request's redirect to the same host
+  over HTTPS stays. Signed URLs in a response's body, or in other headers such
+  as `Link`, aren't removed.
 
 - **Precedence:** a credential given to one execution
   (`ExecuteOptions::with_credential`) wins over the sandbox's

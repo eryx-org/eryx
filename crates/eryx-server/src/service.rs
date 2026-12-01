@@ -2151,6 +2151,18 @@ fn trace_event(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    /// Every capability the proto defines is reported, so adding one there
+    /// without listing it here fails.
+    #[test]
+    fn every_capability_is_reported() {
+        use crate::proto::eryx::v1::Capability;
+        let defined: Vec<i32> = (1..)
+            .map_while(|n| Capability::try_from(n).ok())
+            .map(|c| c as i32)
+            .collect();
+        assert_eq!(super::capabilities(), defined);
+    }
+
     use super::*;
 
     const MOUNT_PATH: &str = "/eryx";

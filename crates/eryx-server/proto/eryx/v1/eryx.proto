@@ -746,8 +746,9 @@ message NetworkConfig {
 // - Redirects: the guest's client follows them itself, so each new request
 //   is matched again; a redirect to another host gets nothing. A response
 //   to a request an injection (or a substituted secret) went with loses its
-//   Location and Content-Location unless they point at the same scheme,
-//   host and port, so a pre-signed URL elsewhere never reaches the guest.
+//   Location, Content-Location and Refresh unless they point at the same
+//   scheme, host and port (or upgrade plain HTTP to HTTPS on that host), so
+//   a pre-signed URL elsewhere never reaches the guest.
 // - Requests network http_rules refuse are refused whole, injection or not.
 // - Secrets are substituted first; an injected header replaces any copy of
 //   it, placeholder or not.
