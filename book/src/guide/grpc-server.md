@@ -115,7 +115,7 @@ A request with `language = LANGUAGE_SHELL` runs a shell script against the serve
 `--shell-command-mount NAME[,NAME...]=HOST:GUEST[:ro]` (`ERYX_SHELL_COMMAND_MOUNTS`, entries separated by `;`) gives some commands a host directory that nothing else in the execution sees, such as a dependency tree baked into the server's image for a build command.
 - **Who sees it:** the named commands, and any command they spawn (`--shell-command-spawn`). Name a command too if the shell runs it directly as well as through another. The shell itself and other commands don't see it.
 - **Read-only:** always. `:ro` is optional, and any other mode fails startup.
-- **At startup:** each name must be a `--shell-command`, `HOST` and `GUEST` must be absolute paths without `.`, `..`, empty parts or a trailing `/` (and `GUEST` not `/`), and `HOST` must be a directory. Anything else fails startup, naming the entry.
+- **At startup:** each name must be a `--shell-command`, `HOST` and `GUEST` must be absolute paths without `.`, `..`, empty parts or a trailing `/`, neither can be `/`, a command can't have two mounts at one `GUEST`, and `HOST` must be a directory. Anything else fails startup, naming the entry.
 - **Symlinks:** a relative link inside the directory is followed if it stays inside. An absolute link, even to a file inside, and one that climbs out, are refused. A tree with absolute links, as some package managers make, needs them rewritten to relative ones first.
 - **Limits:** the server reads the directory itself, so the `--max-mount-*` limits on a request's client-served `mounts` don't apply to it. `--max-open-host-files` does: it counts the files open at once, not in total.
 

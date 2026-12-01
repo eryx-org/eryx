@@ -324,7 +324,8 @@ struct Args {
     /// `NAME[,NAME...]=HOST:GUEST[:ro]`: each sees HOST at GUEST, as do the
     /// commands it runs (--shell-command-spawn), but not the shell or other
     /// commands. Read-only is the only mode. HOST and GUEST are absolute,
-    /// without `.` or `..`, and HOST must be a directory at startup. Symlinks
+    /// without `.` or `..`, and neither is `/`; HOST must be a directory at
+    /// startup, and a command can't have two mounts at one GUEST. Symlinks
     /// inside it are followed only if they're relative and stay inside it;
     /// absolute ones are refused. Reads from it are the server's own, so the
     /// --max-mount-* limits on client-served mounts don't apply (though
@@ -480,6 +481,19 @@ fn load_shell_commands(
         {
             return Err(format!(
                 "--shell-command-{flag} {name}: not a --shell-command name"
+            ));
+        }
+    }
+    // A later mount at the same path would silently replace the earlier.
+    for (i, mount) in mounts.iter().enumerate() {
+        if let Some(name) = mount.names.iter().find(|name| {
+            mounts[..i]
+                .iter()
+                .any(|m| m.guest == mount.guest && m.names.contains(name))
+        }) {
+            return Err(format!(
+                "--shell-command-mount {name}: two mounts at {}",
+                mount.guest
             ));
         }
     }
@@ -1530,6 +1544,25 @@ mod tests {
                 format!("--shell-command-{flag} curl: not a --shell-command name")
             );
         }
+
+        let other = ShellCommandMount {
+            names: vec!["head".into(), "cat".into()],
+            ..mount("cat", dir.path())
+        };
+        let err = load(&[], &[], &[mount("cat", dir.path()), other]).unwrap_err();
+        assert_eq!(err, "--shell-command-mount cat: two mounts at /deps");
+        let mut elsewhere = mount("cat", dir.path());
+        elsewhere.guest = "/deps2".into();
+        load(
+            &[],
+            &[],
+            &[
+                mount("cat", dir.path()),
+                elsewhere,
+                mount("head", dir.path()),
+            ],
+        )
+        .unwrap();
 
         let missing = dir.path().join("missing");
         let err = load(&[], &[], &[mount("cat", &missing)]).unwrap_err();

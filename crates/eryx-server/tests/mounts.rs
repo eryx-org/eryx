@@ -1229,3 +1229,89 @@ async fn ls_shows_the_mounts_writability() {
     let (_, long) = run(channel, Language::Shell, "ls -l /mnt/repo").await;
     assert_eq!(long, plain);
 }
+
+/// A server whose shell runs `cat` from this build's coreutils, with
+/// `host` mounted read-only at `/deps` for it alone, as
+/// `--shell-command-mount cat=HOST:/deps` registers it.
+#[cfg(feature = "shell")]
+async fn start_server_with_command_mount(
+    limits: eryx_server::service::ServerLimits,
+    host: &std::path::Path,
+) -> Channel {
+    let coreutils =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../eryx-runtime/coreutils.cwasm");
+    // SAFETY: this build's own precompiled coreutils, which the server's
+    // embedded shell commands come from too.
+    let cat = unsafe { eryx::Command::from_precompiled_file(&coreutils) }
+        .unwrap()
+        .with_mount(eryx::session::VolumeMount::read_only(host, "/deps"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pool = SandboxPool::new(Sandbox::embedded(), PoolConfig::default().with_max_size(1))
+        .await
+        .unwrap();
+    let create: eryx_server::service::PoolFactory = Arc::new(move || {
+        let builder = Sandbox::embedded().shell().with_command("cat", cat.clone());
+        Box::pin(async move {
+            let config = PoolConfig::default().with_max_size(1);
+            Ok(Arc::new(SandboxPool::new(builder, config).await?))
+        })
+    });
+    let service = EryxService::new(Arc::new(pool))
+        .with_limits(limits)
+        .with_lazy_pool(eryx::Language::Shell, create)
+        .into_server();
+    tokio::spawn(async move {
+        Server::builder()
+            .add_service(service)
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    Channel::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// A command's host-directory mount (`--shell-command-mount`) is read by the
+/// server itself: reading it asks the client nothing and takes nothing from
+/// the limits on client-served mounts, so a request's own mount keeps its
+/// whole budget, down to exactly what reading it needs.
+#[cfg(feature = "shell")]
+#[tokio::test]
+async fn command_host_mounts_take_nothing_from_client_mount_limits() {
+    let deps = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+        std::fs::write(deps.path().join(format!("f{i}")), "x".repeat(4096)).unwrap();
+    }
+    let client_only = "cat /mnt/repo/README.md";
+    let both = "for i in $(seq 0 19); do cat /deps/f$i; done | wc -c; cat /mnt/repo/README.md";
+
+    let channel =
+        start_server_with_command_mount(eryx_server::service::ServerLimits::default(), deps.path())
+            .await;
+    let (result, needed) = run(channel.clone(), Language::Shell, client_only).await;
+    assert_eq!(stdout(&result), "hello mounts\n");
+    let (result, ops) = run(channel, Language::Shell, both).await;
+    assert_eq!(stdout(&result), "81920\nhello mounts\n");
+    assert_eq!(ops, needed, "reading /deps asked the client");
+
+    let limits = eryx_server::service::ServerLimits {
+        mounts: eryx_server::mounts::MountLimits {
+            max_ops: u32::try_from(needed).unwrap(),
+            // Under the 80 KiB the host reads move, so neither fits if
+            // they count.
+            max_transfer_bytes: 64 * 1024,
+            max_cache_bytes: 64 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let channel = start_server_with_command_mount(limits, deps.path()).await;
+    let (result, ops) = run(channel, Language::Shell, both).await;
+    assert_eq!(stdout(&result), "81920\nhello mounts\n");
+    assert_eq!(ops, needed);
+}
