@@ -195,7 +195,7 @@ impl ResponseMasker {
 
     /// Why the responses couldn't be framed, once they couldn't: the guest
     /// gets this error on every read after the bytes before it (or, for
-    /// [`UNSOLICITED`], the end of the stream).
+    /// [`UNSOLICITED`] and [`CLOSED`], the end of the stream).
     pub(super) fn failure(&self) -> Option<&'static str> {
         match self.frame {
             Frame::Failed(why) => Some(why),
@@ -224,6 +224,10 @@ impl ResponseMasker {
     pub(super) fn finish(&mut self) {
         if self.failure().is_some() {
             return;
+        }
+        // Sent without its length, a body cut short would look whole.
+        if self.close_after {
+            return self.fail("the server closed before the end of a response's body");
         }
         self.flush_carry();
         // A body cut short: the guest gets the head as the server sent it.
@@ -1022,6 +1026,14 @@ mod tests {
         assert_eq!(&got[..want_head.len()], want_head);
         assert_eq!(got.len(), want_head.len() + len - SECRET.len());
         assert_eq!(m.failure(), Some(CLOSED));
+
+        // Cut short, it fails the connection rather than end cleanly.
+        let mut m = masker();
+        let mut requests = VecDeque::from([RequestKind::Other]);
+        m.feed(head.as_bytes(), &mut requests);
+        m.feed(&body[..len / 2], &mut requests);
+        m.finish();
+        assert!(m.failure().is_some_and(|why| why != CLOSED));
     }
 
     /// Bare-LF line endings in a response head are accepted, as clients do.

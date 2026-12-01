@@ -1134,9 +1134,10 @@ impl ResponseMasker {
     ///
     /// What's returned, and when, depends only on the responses' framing
     /// and on when bytes arrive, not on whether they look like a secret. The
-    /// read gives up after `io_timeout` in all, except that held-back bytes
-    /// the grace period applies to always wait all of it: `io_timeout` may
-    /// come from the guest, which must not be able to shorten it.
+    /// read gives up after `io_timeout` with nothing received, except that
+    /// held-back bytes the grace period applies to always wait all of it:
+    /// `io_timeout` may come from the guest, which must not be able to
+    /// shorten it.
     ///
     /// Cancel-safe: everything read is fed to the masker before the next
     /// `await`, so a read dropped part way (by the child proxy's `select!`)
@@ -1164,7 +1165,7 @@ impl ResponseMasker {
             buf.truncate(n);
             return Ok(buf);
         };
-        let deadline = tokio::time::Instant::now() + io_timeout;
+        let mut deadline = tokio::time::Instant::now() + io_timeout;
         while masker.out.is_empty() {
             if let Some(e) = error.take() {
                 return Err(e);
@@ -1186,11 +1187,13 @@ impl ResponseMasker {
             match tokio::time::timeout(wait, stream.read(&mut buf)).await {
                 Ok(Ok(0)) => {
                     masker.finish();
-                    if masker.out.is_empty() {
+                    if masker.out.is_empty() && masker.failure().is_none() {
                         return Ok(Vec::new());
                     }
                 }
                 Ok(Ok(n)) => {
+                    // A held body may take many reads to arrive whole.
+                    deadline = tokio::time::Instant::now() + io_timeout;
                     let mut http = lock(http);
                     // Decided by the connection's first bytes: if its first
                     // write wasn't a request, or the server spoke before

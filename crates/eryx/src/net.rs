@@ -6440,6 +6440,38 @@ mod tests {
         (result.map_err(|e| e.kind()), start.elapsed())
     }
 
+    /// A held `Content-Length` body arriving slowly, but never idle for the
+    /// read's timeout, reaches the guest whole within one read.
+    #[tokio::test(start_paused = true)]
+    async fn held_bodies_arriving_slowly_dont_time_out() {
+        let (mut guest, mut server) = tokio::io::duplex(4096);
+        let mut state = ReadState::new(masks(&["SECRETVALUE"]));
+        let mut requests = sent([RequestKind::Other]);
+        let send = async {
+            server
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                .await
+                .unwrap();
+            for byte in [b"a", b"b", b"c", b"d"] {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                server.write_all(byte).await.unwrap();
+            }
+        };
+        let (_, (got, _)) = tokio::join!(
+            send,
+            timed(
+                &mut guest,
+                &mut state,
+                &mut requests,
+                Duration::from_millis(30)
+            )
+        );
+        assert_eq!(
+            got.unwrap(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd"
+        );
+    }
+
     /// A guest reading with `timeout_ms = 1` can't make the grace period
     /// release half a value either: bytes after a `101` split mid-value,
     /// with a pause shorter than the grace, stay masked however short each
