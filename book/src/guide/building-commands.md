@@ -263,8 +263,8 @@ Go is experimental. Upstream Go's `GOOS=wasip1` builds preview 1 modules,
 which eryx adapts but which report only 0 or 1 as their status. eryx-build's
 Go lane instead builds WASI 0.3 commands with a fork of Go ported to WASI
 0.3 (as implemented by the wasmtime eryx uses), and componentizes them with
-`wasm-tools`. The fork is the `wasip3-0.3.0-go1.27.4-exit-code` branch of
-[sd2k/go](https://github.com/sd2k/go/tree/wasip3-0.3.0-go1.27.4-exit-code)
+`wasm-tools`. The fork is the `wasip3-0.3.0-go1.27.4-branches-notetsleepg` branch of
+[sd2k/go](https://github.com/sd2k/go/tree/wasip3-0.3.0-go1.27.4-branches-notetsleepg)
 at a commit eryx-build pins. Run `eryx-build toolchain go` once: it fetches
 and builds the pinned fork (with `GOWASM=widearith`) into eryx-build's cache,
 where the lane finds it. Set `ERYX_GO_WASIP3_ROOT` (or pass `--dir`) only to
