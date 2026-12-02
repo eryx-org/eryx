@@ -1083,6 +1083,51 @@ fn language_preamble(
 }
 }
 
+/// The code that starts `language`'s guest in `dir`: its working directory
+/// and `PWD`, to run before the rest of the preamble. For Python,
+/// `os.chdir`; for the shell, `cd`, which its child commands inherit, and
+/// which ends the run if it fails (the shell guest fails a run whose
+/// preamble exits). Whether `dir` exists is only known in the guest, where
+/// mounts are served, so a missing directory fails the run, not this.
+///
+/// # Errors
+///
+/// `dir` isn't absolute, has an empty, `.` or `..` component or a NUL byte,
+/// or `language` is JavaScript, whose code has no working directory to set.
+#[cfg(feature = "unstable-internals")]
+#[doc(hidden)]
+pub fn working_dir_preamble(language: Language, dir: &str) -> Result<String, Error> {
+    let invalid = |message: String| Err(ErrorKind::Initialization(message).into());
+    let Some(rest) = dir.strip_prefix('/') else {
+        return invalid(format!("working_dir {dir:?} must be an absolute path"));
+    };
+    if dir.contains('\0')
+        || (!rest.is_empty() && rest.split('/').any(|c| matches!(c, "" | "." | "..")))
+    {
+        return invalid(format!(
+            "working_dir {dir:?} must be a normal absolute path: no empty, `.` or `..` \
+             components, no trailing slash and no NUL byte"
+        ));
+    }
+    match language {
+        Language::Python => {
+            let dir = python_str_literal(dir);
+            // `__import__`, not `import os`: the preamble runs in the code's
+            // globals, and shouldn't leave an `os` there.
+            Ok(format!(
+                "__import__('os').chdir({dir})\n__import__('os').environ['PWD'] = {dir}\n"
+            ))
+        }
+        Language::Shell => {
+            let dir = dir.replace('\'', "'\\''");
+            Ok(format!("cd -- '{dir}' || exit 1\n"))
+        }
+        Language::JavaScript => invalid(
+            "working_dir is only supported for Python and the shell, not JavaScript".to_owned(),
+        ),
+    }
+}
+
 /// Check the environment variables given with secrets `secrets`: each name
 /// matches `[A-Za-z_][A-Za-z0-9_]*`, so every guest can set it (the shell
 /// can't export other names), and isn't one the sandbox sets itself, which
@@ -5088,6 +5133,39 @@ mod tests {
             matches!(err.kind(), ErrorKind::Initialization(msg) if msg.contains("javascript")),
             "{err}"
         );
+    }
+
+    #[cfg(feature = "unstable-internals")]
+    #[test]
+    fn working_dir_preamble_enters_normal_absolute_paths() {
+        assert_eq!(
+            working_dir_preamble(Language::Shell, "/it's").unwrap(),
+            "cd -- '/it'\\''s' || exit 1\n"
+        );
+        assert_eq!(
+            working_dir_preamble(Language::Python, "/workspace").unwrap(),
+            "__import__('os').chdir(\"/workspace\")\n\
+             __import__('os').environ['PWD'] = \"/workspace\"\n"
+        );
+        assert!(working_dir_preamble(Language::Shell, "/").is_ok());
+        for bad in [
+            "",
+            "workspace",
+            "/a/",
+            "//a",
+            "/a//b",
+            "/a/./b",
+            "/a/..",
+            "/../etc",
+            "/a\0b",
+        ] {
+            assert!(
+                working_dir_preamble(Language::Shell, bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        let err = working_dir_preamble(Language::JavaScript, "/workspace").unwrap_err();
+        assert!(err.to_string().contains("not JavaScript"), "{err}");
     }
 
     #[cfg(feature = "unstable-internals")]

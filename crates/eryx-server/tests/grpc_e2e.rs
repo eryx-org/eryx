@@ -3042,6 +3042,7 @@ async fn rejects_invalid_replay_before_execution() {
         globals: "",
         callback_namespace: "",
         env: &no_env,
+        working_dir: "",
     };
     let echo = [echo_declaration()];
     for scenario in [
@@ -3054,6 +3055,7 @@ async fn rejects_invalid_replay_before_execution() {
         "changed callbacks",
         "changed globals",
         "changed env",
+        "changed working_dir",
         "expired",
         "extended expiry",
     ] {
@@ -3098,6 +3100,14 @@ async fn rejects_invalid_replay_before_execution() {
                 &mut journal,
                 JournalBinding {
                     env: &env,
+                    ..bound(code)
+                },
+                ttl,
+            ),
+            "changed working_dir" => signer.sign(
+                &mut journal,
+                JournalBinding {
+                    working_dir: "/mnt/repo",
                     ..bound(code)
                 },
                 ttl,
@@ -5199,6 +5209,7 @@ async fn capabilities_are_reported_by_get_info_and_every_result() {
         Capability::NestedListings,
         Capability::HeaderInjections,
         Capability::RedirectRedaction,
+        Capability::WorkingDir,
     ]
     .map(|c| c as i32);
     assert_eq!(info.capabilities, want);

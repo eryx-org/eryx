@@ -352,18 +352,35 @@ struct Sandbox;
 impl Guest for Sandbox {
     async fn execute(code: String) -> Result<ExecuteOutput, ExecuteError> {
         // The host's preamble exports the secrets' placeholders, for child
-        // commands; it runs first, and its status doesn't count.
+        // commands, and enters the request's working_dir; it runs first, and
+        // its status doesn't count unless it exits (as a failed `cd` to the
+        // working_dir does), which fails the run before the code.
         let (preamble, code) = split_preamble(&code);
         let mut shell = lock(&SHELL).take().unwrap_or_else(new_shell);
         // Callbacks can differ per execution; re-register the current set.
         register_builtins(&mut shell);
         if !preamble.is_empty() {
-            let _ = run_local(shell.run_string(
+            let result = run_local(shell.run_string(
                 preamble,
                 &SourceInfo::default(),
                 &ExecutionParameters::default(),
             ))
             .await;
+            if let Ok(result) = result
+                && result.is_exit()
+            {
+                *lock(&SHELL) = Some(shell);
+                let _ = std::io::stderr().flush();
+                let code = u8::from(result.exit_code);
+                return Err(ExecuteError {
+                    message: format!(
+                        "the run's setup exited with status {code} before the code ran"
+                    ),
+                    exit_code: Some(i32::from(code)),
+                    stdout: vec![],
+                    stderr: vec![],
+                });
+            }
         }
         let (status, stopped) = run_local(async {
             let status = shell

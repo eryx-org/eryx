@@ -552,12 +552,13 @@ impl EryxService {
 
 /// The protocol features this server honours, which older servers ignore
 /// without an error, as `GetInfo` and every `ExecuteResult` list them.
-const CAPABILITIES: [Capability; 5] = [
+const CAPABILITIES: [Capability; 6] = [
     Capability::MountAccessReports,
     Capability::MountWriteBudget,
     Capability::NestedListings,
     Capability::HeaderInjections,
     Capability::RedirectRedaction,
+    Capability::WorkingDir,
 ];
 
 /// [`CAPABILITIES`] as the proto carries them.
@@ -670,6 +671,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
         let scrub_result = execute_req.scrub_result;
         let globals = execute_req.globals;
         let env = execute_req.env;
+        let working_dir = execute_req.working_dir;
 
         let binding = crate::replay::JournalBinding {
             code: &code,
@@ -679,6 +681,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             globals: &globals,
             env: &env,
             callback_namespace: &callback_namespace,
+            working_dir: &working_dir,
         };
         // A rejected replay must not become a fresh run: completed callbacks
         // and direct script effects may already have happened.
@@ -793,6 +796,12 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             callback_names.iter().map(String::as_str),
         )
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let working_dir_preamble = if working_dir.is_empty() {
+            String::new()
+        } else {
+            eryx::working_dir_preamble(language, &working_dir)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?
+        };
         let vfs_storage = if files.is_empty() {
             None
         } else {
@@ -815,6 +824,9 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         // The client's data as globals, after eryx's own preamble.
         preamble.push_str(&globals_preamble);
+        // Entering the working_dir comes first, so a failure stops the run
+        // before anything else.
+        preamble.insert_str(0, &working_dir_preamble);
 
         // Header injections' values are scrubbed like secrets' placeholders.
         let has_secrets = !secrets.is_empty() || !credentials.is_empty();
@@ -1056,6 +1068,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                     globals: &globals,
                     env: &env,
                     callback_namespace: &callback_namespace,
+                    working_dir: &working_dir,
                     language,
                     vfs_storage,
                     volumes: volumes.unwrap_or_default(),
@@ -1510,6 +1523,8 @@ struct SessionParams<'a> {
     env: &'a std::collections::BTreeMap<String, String>,
     /// The request's callback namespace, which the replay journal is bound to.
     callback_namespace: &'a str,
+    /// The request's working_dir, which the replay journal is bound to.
+    working_dir: &'a str,
     /// The guest language: only Python gets the (Python) preamble.
     language: eryx::Language,
     /// VFS pre-populated with the request's supporting files, if any.
@@ -1922,6 +1937,7 @@ async fn execute_with_session(
                 globals: params.globals,
                 env: params.env,
                 callback_namespace: params.callback_namespace,
+                working_dir: params.working_dir,
             };
             params
                 .journal_signer

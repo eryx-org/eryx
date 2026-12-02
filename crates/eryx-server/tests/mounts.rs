@@ -1350,3 +1350,109 @@ async fn an_empty_writable_mount_is_usable_at_once() {
     let paths: Vec<_> = changes.iter().map(|c| c.path.as_str()).collect();
     assert_eq!(paths, ["a", "a/b", "a/b/f"]);
 }
+
+/// `request` with `tree` mounted writable at `/mnt/repo` and the code
+/// started in `working_dir`.
+fn in_dir(language: Language, code: &str, working_dir: &str) -> ExecuteRequest {
+    ExecuteRequest {
+        working_dir: working_dir.into(),
+        ..mounted(language, code, true)
+    }
+}
+
+/// With working_dir, the shell starts there, with PWD set: relative paths,
+/// such as a `mkdir`, land in the mount, and a child command starts there too.
+#[cfg(feature = "shell")]
+#[tokio::test]
+async fn the_shell_starts_in_the_working_dir() {
+    let channel = start_server().await;
+    let code = r#"pwd; echo "$PWD"; mkdir x; read -r line < README.md; echo "$line"; bash -c 'pwd; cat src/main.py'"#;
+    let (result, _, changes, _) =
+        exchange(channel.clone(), in_dir(Language::Shell, code, "/mnt/repo")).await;
+    assert_eq!(
+        stdout(&result),
+        "/mnt/repo\n/mnt/repo\nhello mounts\n/mnt/repo\nprint('hi')\n"
+    );
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].path, "x");
+
+    // Unset, it's `/` as before.
+    let (result, _) = run(channel, Language::Shell, r#"pwd; echo "$PWD""#).await;
+    assert_eq!(stdout(&result), "/\n/\n");
+}
+
+/// With working_dir, Python starts there: `os.getcwd()`, `PWD` and relative
+/// paths.
+#[tokio::test]
+async fn python_starts_in_the_working_dir() {
+    let channel = start_server().await;
+    let code = "import os\nprint(os.getcwd(), os.environ['PWD'])\n\
+                print(open('README.md').read(), end='')\nos.mkdir('x')";
+    let (result, _, changes, _) =
+        exchange(channel.clone(), in_dir(Language::Python, code, "/mnt/repo")).await;
+    assert_eq!(stdout(&result), "/mnt/repo /mnt/repo\nhello mounts\n");
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].path, "x");
+
+    let (result, _) = run(channel, Language::Python, "import os\nprint(os.getcwd())").await;
+    assert_eq!(stdout(&result), "/\n");
+}
+
+/// A working_dir that doesn't exist fails the run before the code, saying
+/// which directory.
+#[tokio::test]
+async fn a_missing_working_dir_fails_the_run() {
+    let channel = start_server().await;
+    let shell = cfg!(feature = "shell").then_some((Language::Shell, "echo ran"));
+    for (language, code) in [Some((Language::Python, "print('ran')")), shell]
+        .into_iter()
+        .flatten()
+    {
+        let (result, _, _, _) =
+            exchange(channel.clone(), in_dir(language, code, "/mnt/repo/nope")).await;
+        assert!(!result.success, "{language:?}");
+        assert!(
+            result.stdout.is_empty(),
+            "{language:?}: {:?}",
+            result.stdout
+        );
+        let said = format!(
+            "{}{}",
+            result.error,
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(said.contains("/mnt/repo/nope"), "{language:?}: {said}");
+    }
+}
+
+/// A working_dir that isn't a normal absolute path, or one for JavaScript,
+/// is refused.
+#[tokio::test]
+async fn bad_working_dirs_are_refused() {
+    let channel = start_server().await;
+    let javascript = cfg!(feature = "javascript").then_some((Language::Javascript, "/mnt/repo"));
+    let cases = [
+        (Language::Python, "mnt/repo"),
+        (Language::Python, "/mnt/repo/"),
+        (Language::Python, "/mnt/../etc"),
+        (Language::Python, "/mnt/./repo"),
+    ];
+    for (language, dir) in cases.into_iter().chain(javascript) {
+        let mut client = EryxClient::new(channel.clone());
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(ClientMessage {
+            message: Some(client_message::Message::ExecuteRequest(Box::new(in_dir(
+                language, "1", dir,
+            )))),
+        })
+        .await
+        .unwrap();
+        let status = client.execute(ReceiverStream::new(rx)).await.unwrap_err();
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "{dir}: {status:?}"
+        );
+        assert!(status.message().contains("working_dir"), "{status:?}");
+    }
+}
