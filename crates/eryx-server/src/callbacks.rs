@@ -4,7 +4,7 @@
 //! that send callback requests over the gRPC response stream and await
 //! responses from the client via per-request oneshot channels.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -37,7 +37,8 @@ const CLIENT_CLOSED: &str =
 /// Map of pending callback requests, keyed by request ID.
 pub type PendingCallbacks = Arc<DashMap<String, oneshot::Sender<CallbackResult>>>;
 
-/// Build eryx [`DynamicCallback`]s from protobuf declarations.
+/// Build eryx [`DynamicCallback`]s from protobuf declarations, whose metrics
+/// label them by name if it's in `metric_names` and as `other` if not.
 ///
 /// Each callback, when invoked by Python:
 /// 1. Generates a UUID `request_id`
@@ -51,6 +52,7 @@ pub type PendingCallbacks = Arc<DashMap<String, oneshot::Sender<CallbackResult>>
 /// or still waiting, fails immediately instead of waiting for its timeout.
 pub fn build_callbacks(
     declarations: &[CallbackDeclaration],
+    metric_names: &HashSet<String>,
     grpc_tx: mpsc::Sender<ServerMessage>,
     pending: PendingCallbacks,
     inbound_closed: CancellationToken,
@@ -64,6 +66,11 @@ pub fn build_callbacks(
                 pending: Arc::clone(&pending),
                 inbound_closed: inbound_closed.clone(),
                 name: decl.name.clone(),
+                metric_label: if metric_names.contains(&decl.name) {
+                    decl.name.clone()
+                } else {
+                    crate::metrics::OTHER_CALLBACK.to_owned()
+                },
             };
             if decl.command {
                 return Box::new(CommandCallback::new(
@@ -108,17 +115,62 @@ struct Client {
     pending: PendingCallbacks,
     inbound_closed: CancellationToken,
     name: String,
+    /// The `callback` label of its metrics: its name, or `other`.
+    metric_label: String,
+}
+
+/// Records a callback invocation's outcome and duration when dropped: one
+/// dropped before it finished (its execution timed out or was cancelled)
+/// is `abandoned`.
+struct Invocation<'a> {
+    callback: &'a str,
+    started: Instant,
+    outcome: &'static str,
+}
+
+impl Drop for Invocation<'_> {
+    fn drop(&mut self) {
+        let callback = self.callback.to_owned();
+        metrics::counter!(
+            crate::metrics::CALLBACK_INVOCATIONS_TOTAL,
+            "callback" => callback.clone(),
+            "outcome" => self.outcome,
+        )
+        .increment(1);
+        metrics::histogram!("eryx_callback_duration_seconds", "callback" => callback)
+            .record(self.started.elapsed().as_secs_f64());
+    }
 }
 
 impl Client {
     /// Send the client a request to run the callback with `args`, and wait
-    /// for its response.
+    /// for its response, counting the invocation.
     async fn call(&self, args: serde_json::Value) -> Result<serde_json::Value, CallbackError> {
+        let mut invocation = Invocation {
+            callback: &self.metric_label,
+            started: Instant::now(),
+            outcome: "abandoned",
+        };
+        let result = self.request(args).await;
+        invocation.outcome = match &result {
+            Ok(_) => "ok",
+            Err(CallbackError::Suspend(_)) => "suspend",
+            Err(CallbackError::ExecutionFailed(e)) if e == CLIENT_CLOSED => "client_closed",
+            Err(_) => "error",
+        };
+        debug_assert!(crate::metrics::CALLBACK_OUTCOMES.contains(&invocation.outcome));
+        result
+    }
+
+    /// Send the client a request to run the callback with `args`, and wait
+    /// for its response.
+    async fn request(&self, args: serde_json::Value) -> Result<serde_json::Value, CallbackError> {
         let Self {
             tx,
             pending,
             inbound_closed,
             name,
+            metric_label: _,
         } = self;
         let started = Instant::now();
         let request_id = Uuid::new_v4().to_string();
@@ -343,10 +395,68 @@ mod tests {
             },
         ];
 
-        let callbacks = build_callbacks(&decls, tx, pending, CancellationToken::new());
+        let callbacks = build_callbacks(
+            &decls,
+            &HashSet::new(),
+            tx,
+            pending,
+            CancellationToken::new(),
+        );
         assert_eq!(callbacks.len(), 2);
         assert_eq!(callbacks[0].name(), "echo");
         assert_eq!(callbacks[1].name(), "noop");
+    }
+
+    /// Callbacks are counted by outcome, labelled by name only when the
+    /// operator allowed it; one dropped midway is `abandoned`.
+    #[tokio::test]
+    async fn callbacks_are_counted_by_allowed_name_and_outcome() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let (tx, _rx) = mpsc::channel(16);
+        let decls = [
+            make_echo_declaration(),
+            CallbackDeclaration {
+                name: "secret_name".to_string(),
+                ..make_echo_declaration()
+            },
+        ];
+        let allowed = HashSet::from(["echo".to_owned()]);
+        let open = build_callbacks(
+            &decls,
+            &allowed,
+            tx.clone(),
+            Arc::new(DashMap::new()),
+            CancellationToken::new(),
+        );
+        // No response comes, so this one is still waiting when it's dropped
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            open[0].invoke(json!({"message": "hi"})),
+        )
+        .await;
+        assert!(waited.is_err());
+
+        let closed = CancellationToken::new();
+        closed.cancel();
+        let callbacks = build_callbacks(&decls, &allowed, tx, Arc::new(DashMap::new()), closed);
+        for callback in &callbacks {
+            assert!(callback.invoke(json!({"message": "hi"})).await.is_err());
+        }
+
+        let rendered = handle.render();
+        for series in [
+            r#"eryx_callback_invocations_total{callback="echo",outcome="abandoned"} 1"#,
+            r#"eryx_callback_invocations_total{callback="echo",outcome="client_closed"} 1"#,
+            r#"eryx_callback_invocations_total{callback="other",outcome="client_closed"} 1"#,
+        ] {
+            assert!(
+                rendered.contains(series),
+                "missing {series} in:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("secret_name"), "{rendered}");
     }
 
     #[tokio::test]
@@ -356,6 +466,7 @@ mod tests {
 
         let callbacks = build_callbacks(
             &[make_echo_declaration()],
+            &HashSet::new(),
             tx,
             Arc::clone(&pending),
             CancellationToken::new(),
@@ -392,6 +503,7 @@ mod tests {
 
         let callbacks = build_callbacks(
             &[make_echo_declaration()],
+            &HashSet::new(),
             tx,
             Arc::clone(&pending),
             CancellationToken::new(),
@@ -427,6 +539,7 @@ mod tests {
         let closed = CancellationToken::new();
         let callbacks = build_callbacks(
             &[make_echo_declaration()],
+            &HashSet::new(),
             tx,
             Arc::clone(&pending),
             closed.clone(),

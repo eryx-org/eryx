@@ -60,6 +60,8 @@ use crate::error::{Error, ErrorKind};
 use crate::wasm::ExecutorState;
 
 mod cached;
+mod count;
+pub use count::register_command_metrics;
 mod imports;
 mod pipe;
 mod piped;
@@ -1540,9 +1542,34 @@ impl Spawner {
         self.commands.clone()
     }
 
+    /// Set up a child running `cmd` (see [`Self::prepare_uncounted`]),
+    /// counting a spawn refused before it runs.
+    fn prepare(
+        &self,
+        cmd: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: String,
+        #[cfg(any(feature = "unstable-vfs", feature = "shell"))] vfs: Option<
+            eryx_vfs::HybridVfsCtx<eryx_vfs::ArcStorage>,
+        >,
+    ) -> Result<Prepared, ProcessError> {
+        let name = cmd.clone();
+        let registered = self.commands.get(&cmd).is_some();
+        self.prepare_uncounted(
+            cmd,
+            args,
+            env,
+            cwd,
+            #[cfg(any(feature = "unstable-vfs", feature = "shell"))]
+            vfs,
+        )
+        .inspect_err(|e| count::refused(&name, registered, e))
+    }
+
     /// Set up a child running `cmd`: its command, environment, proxy, live
     /// slot and pipes, and its argv and env charged to the budget.
-    fn prepare(
+    fn prepare_uncounted(
         &self,
         cmd: String,
         args: Vec<String>,
@@ -2603,8 +2630,17 @@ impl<T> Drop for Metered<T> {
 
 impl ChildRun {
     /// Run the child to completion, returning its exit code and the fuel it
-    /// burned.
+    /// burned, and count how it ended (`killed` if it's dropped first).
     async fn run(self) -> (Result<i32, String>, u64) {
+        let mut counted = count::Run::new(&self.argv[0]);
+        let (code, fuel_used, outcome) = self.run_uncounted().await;
+        counted.outcome = outcome;
+        (code, fuel_used)
+    }
+
+    /// Run the child to completion, returning its exit code, the fuel it
+    /// burned and how it ended.
+    async fn run_uncounted(self) -> (Result<i32, String>, u64, count::Outcome) {
         #[cfg(all(
             any(feature = "embedded", feature = "preinit"),
             any(feature = "unstable-vfs", feature = "shell")
@@ -2681,7 +2717,11 @@ impl ChildRun {
                 .map(|_| ())
                 .map_err(std::io::Error::other);
             if let Err(e) = mounted {
-                return (Err(format!("mounting the proxy CA: {e}")), 0);
+                return (
+                    Err(format!("mounting the proxy CA: {e}")),
+                    0,
+                    count::Outcome::SpawnFailed,
+                );
             }
         }
         let wasi = wasi.build();
@@ -2713,27 +2753,28 @@ impl ChildRun {
         store.limiter(|s| &mut s.limits);
         let mut store = match meter_child(store, self.fuel, self.fuel_used) {
             Ok(store) => store,
-            Err(e) => return (Err(e), 0),
+            Err(e) => return (Err(e), 0, count::Outcome::SpawnFailed),
         };
 
-        let mut trapped = None;
-        let code = async {
-            match self.pre.run(&mut store).await {
-                Err(e) => {
-                    trapped = trap_notice(&self.argv[0], &e);
-                    Err(format!("instantiate: {e}"))
-                }
-                Ok(Err(e)) => {
-                    trapped = trap_notice(&self.argv[0], &e);
-                    Err(format!("{}: {e}", self.argv[0]))
-                }
-                Ok(Ok(code)) => Ok(code),
-            }
-        }
-        .await;
+        let ran = self.pre.run(&mut store).await;
+        let refused = store.data().limits.refused();
+        // How it ended, once, for its count and for what the shell is told.
+        let (code, outcome, trapped) = match ran {
+            Err(e) => (
+                Err(format!("instantiate: {e}")),
+                count::Outcome::instantiate_failed(&e, refused),
+                trap_notice(&self.argv[0], &e),
+            ),
+            Ok(Err(e)) => (
+                Err(format!("{}: {e}", self.argv[0])),
+                count::Outcome::trapped(&e, refused),
+                trap_notice(&self.argv[0], &e),
+            ),
+            Ok(Ok(code)) => (Ok(code), count::Outcome::exited(code), None),
+        };
         // Failed to instantiate (its initial memory refused) or trapped
         // after a refused grow.
-        if code.is_err() && store.data().limits.refused() {
+        if code.is_err() && refused {
             self.notices
                 .write(&self._args.budget.pool_full(&self.argv[0]));
         } else if let Some(notice) = trapped {
@@ -2743,7 +2784,7 @@ impl ChildRun {
         // Dropping the store closes the child's ends of its pipes, which ends
         // its output streams.
         drop(store);
-        (code, fuel_used)
+        (code, fuel_used, outcome)
     }
 }
 
@@ -2756,7 +2797,10 @@ impl ChildRun {
     /// `executor`'s runtime on the child's pipes and filesystem, plus the
     /// runtime's own read-only mounts, charging its memory to the
     /// children's pool.
-    async fn run_guest(self, executor: &crate::Executor) -> (Result<i32, String>, u64) {
+    async fn run_guest(
+        self,
+        executor: &crate::Executor,
+    ) -> (Result<i32, String>, u64, count::Outcome) {
         let mut wasi = WasiCtxBuilder::new();
         wasi.stdin(self.stdin)
             .stdout(self.stdout)
@@ -2765,7 +2809,13 @@ impl ChildRun {
             .allow_udp(false);
         let vfs = match crate::session::executor::command_vfs_context(executor, self.vfs) {
             Ok(vfs) => vfs,
-            Err(e) => return (Err(format!("mounting the runtime's files: {e}")), 0),
+            Err(e) => {
+                return (
+                    Err(format!("mounting the runtime's files: {e}")),
+                    0,
+                    count::Outcome::SpawnFailed,
+                );
+            }
         };
         let memory = crate::wasm::MemoryTracker::for_child(self.memory);
         let mut state = ExecutorState::for_command(wasi.build(), vfs, memory, self.spawner);
@@ -2776,7 +2826,7 @@ impl ChildRun {
         store.limiter(|s| &mut s.memory_tracker);
         let mut store = match meter_child(store, self.fuel, self.fuel_used) {
             Ok(store) => store,
-            Err(e) => return (Err(e), 0),
+            Err(e) => return (Err(e), 0, count::Outcome::SpawnFailed),
         };
         // `prepare` put the shell's directory in PWD.
         let cwd = self
@@ -2785,11 +2835,16 @@ impl ChildRun {
             .find(|(k, _)| k == "PWD")
             .map_or_else(|| "/".to_owned(), |(_, pwd)| pwd.clone());
         let name = self.argv[0].clone();
-        let code = executor
+        let ran = executor
             .run_command(&mut store, self.argv, self.env, cwd)
-            .await
-            .map_err(|e| format!("{name}: {e}"));
-        if code.is_err() && store.data().memory_tracker.child_refused() {
+            .await;
+        let refused = store.data().memory_tracker.child_refused();
+        let outcome = match &ran {
+            Ok(code) => count::Outcome::exited(*code),
+            Err(e) => count::Outcome::trapped(e, refused),
+        };
+        let code = ran.map_err(|e| format!("{name}: {e}"));
+        if code.is_err() && refused {
             self.notices.write(&self._args.budget.pool_full(&name));
         }
         tracing::debug!(
@@ -2800,7 +2855,7 @@ impl ChildRun {
         let fuel_used = self.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
         // Dropping the store closes the child's ends of its pipes.
         drop(store);
-        (code, fuel_used)
+        (code, fuel_used, outcome)
     }
 }
 
@@ -4072,6 +4127,56 @@ pub(crate) mod tests {
         tokio::select! {
             (code, _) = run.run() => panic!("`tc spin` exited: {code:?}"),
             () = charged => {}
+        }
+    }
+
+    /// Each run is counted by how it ended: a trap is neither an exit nor a
+    /// limit, and a run dropped midway is killed.
+    #[tokio::test]
+    async fn runs_are_counted_by_outcome() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let command = Command::from_bytes(&test_cmd_wasm()).unwrap();
+        crate::wasm::ensure_epoch_ticker(command.pre.engine()).unwrap();
+        // The parent's ends stay open (output to a closed pipe would fail
+        // the run).
+        let mut ends = Vec::new();
+        let mut run = |argv: &[&str]| {
+            let (stdin_tx, stdin) = pipe::pipe(PIPE_CAPACITY);
+            let (stdout, stdout_rx) = pipe::pipe(PIPE_CAPACITY);
+            let (stderr, stderr_rx) = pipe::pipe(PIPE_CAPACITY);
+            ends.push((stdin_tx, stdout_rx, stderr_rx));
+            child_run(&command, argv, stdin, stdout, stderr)
+        };
+        assert_eq!(run(&["tc", "exit", "0"]).run().await.0.unwrap(), 0);
+        assert_eq!(run(&["tc", "exit", "3"]).run().await.0.unwrap(), 3);
+        assert!(run(&["tc", "trap"]).run().await.0.is_err());
+        let mut starved = run(&["tc", "busy", "100"]);
+        starved.fuel = 10_000_000;
+        assert!(starved.run().await.0.is_err());
+        let mut cramped = run(&["tc", "oom", "256"]);
+        cramped.memory = ChildMemory::reserve(Arc::default(), 32 << 20, 0).unwrap();
+        assert!(cramped.run().await.0.is_err());
+        let spinning = run(&["tc", "spin"]);
+        let stopped =
+            tokio::time::timeout(std::time::Duration::from_millis(50), spinning.run()).await;
+        assert!(stopped.is_err());
+
+        let rendered = handle.render();
+        for outcome in [
+            "ok",
+            "nonzero_exit",
+            "trap",
+            "out_of_fuel",
+            "memory_limit",
+            "killed",
+        ] {
+            let series = format!(r#"eryx_commands_total{{command="tc",outcome="{outcome}"}} 1"#);
+            assert!(
+                rendered.contains(&series),
+                "missing {series} in:\n{rendered}"
+            );
         }
     }
 
