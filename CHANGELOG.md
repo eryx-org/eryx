@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `eryx` - [0.16.6](https://github.com/eryx-org/eryx/compare/eryx-v0.16.5...eryx-v0.16.6) - 2026-12-02
+
+### Added
+- *(shell)* grep -r/-R, -A/-B/-C context and -o ([#1291](https://github.com/eryx-org/eryx/pull/1291))
+- *(eryx)* time child commands with eryx_command_duration_seconds ([#1290](https://github.com/eryx-org/eryx/pull/1290))
+
+### Fixed
+- *(net)* see a queued client reset behind unread bytes, and count it apart ([#1288](https://github.com/eryx-org/eryx/pull/1288))
+
+### Other
+- *(net)* git clones a pack too long for the masker to hold ([#1295](https://github.com/eryx-org/eryx/pull/1295))
+
 ## `eryx-precompile` - [0.16.5](https://github.com/eryx-org/eryx/compare/eryx-precompile-v0.16.4...eryx-precompile-v0.16.5) - 2026-12-02
 
 ### Other

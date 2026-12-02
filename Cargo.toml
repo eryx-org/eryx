@@ -10,7 +10,7 @@ exclude = ["crates/eryx-guest-shell", "crates/eryx-bundler"]
 # - cargo-nextest: Fast test runner (`cargo nextest run`)
 
 [workspace.package]
-version = "0.16.5"
+version = "0.16.6"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -31,9 +31,9 @@ clap = { version = "^4.6.6", features = ["derive", "env"] } #unified
 criterion = { version = "0.8", features = ["async_tokio"] } # benchmarking
 crossterm = "0.29"                                          # terminal control
 dashmap = "6"                                               # concurrent maps
-eryx = { path = "crates/eryx", version = "^0.16.5" }
-eryx-macros = { path = "crates/eryx-macros", version = "^0.16.5" }
-eryx-runtime = { path = "crates/eryx-runtime", version = "^0.16.5" } #unified
+eryx = { path = "crates/eryx", version = "^0.16.6" }
+eryx-macros = { path = "crates/eryx-macros", version = "^0.16.6" }
+eryx-runtime = { path = "crates/eryx-runtime", version = "^0.16.6" } #unified
 eryx-vfs = { path = "crates/eryx-vfs", version = "^0.14.6" } #unified
 flate2 = "1.0"
 futures = "0.3"
