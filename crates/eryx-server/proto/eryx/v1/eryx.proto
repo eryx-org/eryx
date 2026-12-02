@@ -57,6 +57,8 @@ enum Capability {
   // with loses its Location and Content-Location when they point at another
   // scheme, host or port (see HeaderInjection).
   CAPABILITY_REDIRECT_REDACTION = 5;
+  // ExecuteRequest.working_dir.
+  CAPABILITY_WORKING_DIR = 6;
 }
 
 // Messages sent from the client (Go worker) to the server (Eryx).
@@ -255,6 +257,21 @@ message ExecuteRequest {
   // callback journal is bound to the variables it was recorded with. Counts
   // towards the server's message size limit like `code`.
   map<string, string> env = 22;
+
+  // Python and the shell: the directory the code starts in, e.g.
+  // "/workspace", so relative paths resolve there: os.getcwd() in Python,
+  // `pwd` in the shell, and the shell's child commands inherit it. PWD is
+  // set to it too (PWD can't be given in `env`). Empty: `/`, or with
+  // persist_state the shell's restored directory. It must be absolute with
+  // no empty, `.` or `..` components (so no trailing slash, except "/"
+  // itself) and no NUL byte; that, or setting it for JavaScript, is
+  // INVALID_ARGUMENT. Whether it exists is only known once the code starts,
+  // as mounts are served on demand: a directory that doesn't exist (in a
+  // mount, a supporting file's directory or the sandbox's own filesystem)
+  // fails the run before the code, as FAILURE_KIND_SCRIPT_FAILED with the
+  // directory named in `error` or stderr. A server without
+  // CAPABILITY_WORKING_DIR ignores it.
+  string working_dir = 23;
 }
 
 // A directory the client serves to the code; see ExecuteRequest.mounts.

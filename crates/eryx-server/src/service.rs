@@ -552,12 +552,13 @@ impl EryxService {
 
 /// The protocol features this server honours, which older servers ignore
 /// without an error, as `GetInfo` and every `ExecuteResult` list them.
-const CAPABILITIES: [Capability; 5] = [
+const CAPABILITIES: [Capability; 6] = [
     Capability::MountAccessReports,
     Capability::MountWriteBudget,
     Capability::NestedListings,
     Capability::HeaderInjections,
     Capability::RedirectRedaction,
+    Capability::WorkingDir,
 ];
 
 /// [`CAPABILITIES`] as the proto carries them.
@@ -815,6 +816,13 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         // The client's data as globals, after eryx's own preamble.
         preamble.push_str(&globals_preamble);
+        // Entering the working_dir comes first, so a failure stops the run
+        // before anything else.
+        if !execute_req.working_dir.is_empty() {
+            let enter = eryx::working_dir_preamble(language, &execute_req.working_dir)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            preamble.insert_str(0, &enter);
+        }
 
         // Header injections' values are scrubbed like secrets' placeholders.
         let has_secrets = !secrets.is_empty() || !credentials.is_empty();

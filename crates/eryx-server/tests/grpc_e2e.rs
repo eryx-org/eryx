@@ -5199,6 +5199,7 @@ async fn capabilities_are_reported_by_get_info_and_every_result() {
         Capability::NestedListings,
         Capability::HeaderInjections,
         Capability::RedirectRedaction,
+        Capability::WorkingDir,
     ]
     .map(|c| c as i32);
     assert_eq!(info.capabilities, want);

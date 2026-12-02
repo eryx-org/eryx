@@ -182,7 +182,7 @@ If the client disconnects, the server cancels the in-flight execution, including
 
 ### What a server supports
 
-An older server ignores fields it doesn't know without an error, so a client that relies on one checks for it. `GetInfo` returns the server's `version` (for logs) and its `capabilities`: mount access reports (`report_access`), write budgets (`max_write_bytes`), nested listings, header injections, and redirect redaction (a credentialed request's redirect elsewhere loses its `Location`). A server older than `GetInfo` answers `UNIMPLEMENTED` and supports none of them. Every `ExecuteResult` lists the same `capabilities`, from the server that ran the code: behind a load balancer that may not be the one `GetInfo` asked, so check the result before applying a run's changes.
+An older server ignores fields it doesn't know without an error, so a client that relies on one checks for it. `GetInfo` returns the server's `version` (for logs) and its `capabilities`: mount access reports (`report_access`), write budgets (`max_write_bytes`), nested listings, header injections, redirect redaction (a credentialed request's redirect elsewhere loses its `Location`), and `working_dir`. A server older than `GetInfo` answers `UNIMPLEMENTED` and supports none of them. Every `ExecuteResult` lists the same `capabilities`, from the server that ran the code: behind a load balancer that may not be the one `GetInfo` asked, so check the result before applying a run's changes.
 
 ## Configuring a request
 
@@ -204,6 +204,7 @@ An older server ignores fields it doesn't know without an error, so a client tha
 | `result_variable` / `scrub_result` | Capture a [result variable](./callbacks.md) (default `result`) into `ExecuteResult.result` as JSON. `scrub_result` opts the result into placeholder scrubbing (off by default — the result is a programmatic side channel). |
 | `globals` | Data for the script: a JSON object, as a string, whose top-level keys become globals before the code runs (Python and JavaScript; the shell rejects it). See [Globals](#globals). |
 | `env` | [Environment variables](./sandboxes.md#environment-variables) for the code, by name: in `os.environ`, `process.env`, or exported in the shell for its commands. See [Environment variables](#environment-variables). |
+| `working_dir` | The directory Python or the shell starts in, such as `/mnt/repo`, with `PWD` set to it (empty: `/`). See [Working directory](#working-directory). |
 | `callback_journal` | Opt into [callback replay](#callback-replay). See below. |
 | `language` / `allowed_commands` | The guest language (unset is Python). For the shell, `allowed_commands` narrows this request to some of the server's commands: unset allows all, set with no names allows none, and other commands exit 127. The shell's `grep` builtin and its nested `sh`/`bash` count as commands; other builtins and callbacks aren't restricted. Setting it for another language is `INVALID_ARGUMENT`. |
 | `environment` | The name of one of the server's `--environments` to mount (empty: none). It must be for the request's `language`. |
@@ -227,6 +228,15 @@ An older server ignores fields it doesn't know without an error, so a client tha
 - With `persist_state`, a request's variables replace restored values of the same names. The shell's snapshot keeps what an earlier request exported, its `env` included, like any other shell variable; Python and JavaScript start each request with only that request's variables.
 - A [callback journal](#callback-replay) is bound to the variables it was recorded with.
 - It counts towards the server's message size limit like `code`.
+
+### Working directory
+
+`working_dir` starts the code in a directory, so a client that mounts its files at a fixed path doesn't have to begin every script with `cd`: with `working_dir: "/mnt/repo"`, Python's `os.getcwd()` and the shell's `pwd` are `/mnt/repo`, `PWD` is set to it, relative paths such as `open("README.md")` or `mkdir out` resolve there, and the shell's commands start there too. The code is passed through untouched, so line numbers and `from __future__` imports are unaffected.
+
+- It must be absolute with no empty, `.` or `..` components (so no trailing slash, except `/` itself) and no NUL byte; otherwise, or on a JavaScript request, the request is `INVALID_ARGUMENT`. `PWD` still can't be given in `env`: this is the way to set it.
+- Whether the directory exists is only known once the run starts, since mounts are served as the code uses them. A directory that doesn't exist, in a mount, a [supporting file](./vfs.md)'s directory or the sandbox's own filesystem, fails the run before the code: `success` is false with `FAILURE_KIND_SCRIPT_FAILED`, and the error or stderr names the directory.
+- Empty means `/`, as before. With `persist_state`, the shell otherwise keeps the directory its snapshot was in; a request's `working_dir` replaces it.
+- An older server ignores it, so check for `CAPABILITY_WORKING_DIR` (see [What a server supports](#what-a-server-supports)).
 
 ### Mounts
 
