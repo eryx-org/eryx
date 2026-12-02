@@ -23,7 +23,8 @@ eryx = { workspace = true, features = ["embedded", "environment", "unstable-vfs"
 hex.workspace = true
 hmac.workspace = true
 metrics.workspace = true
-metrics-exporter-prometheus.workspace = true
+# protobuf: native histograms, which are served only as protobuf
+metrics-exporter-prometheus = { workspace = true, features = ["protobuf"] }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true

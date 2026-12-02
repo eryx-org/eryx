@@ -5,7 +5,7 @@
 //! first event and a dashboard can't tell zero from absent. [`register_zero`]
 //! registers every series whose labels are known up front.
 
-use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder};
+use metrics_exporter_prometheus::{Matcher, NativeHistogramConfig, PrometheusBuilder};
 
 use crate::proto::eryx::v1::FailureKind;
 
@@ -33,52 +33,28 @@ pub(crate) const CALLBACK_OUTCOMES: [&str; 5] =
 /// (it timed out, ran out of fuel, ...).
 const EXIT_CLASSES: [&str; 8] = ["0", "1", "2", "126", "127", "signal", "other", "none"];
 
-/// Durations from 10ms to 10 minutes, for executions.
-const EXECUTION_SECONDS: &[f64] = &[
-    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0,
-];
-/// Durations from 1ms to 2 minutes, for round trips to the client.
-const ROUND_TRIP_SECONDS: &[f64] = &[
-    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 120.0,
-];
-/// Durations from 100µs to 30s, for taking a sandbox from a pool.
-const ACQUIRE_SECONDS: &[f64] = &[
-    0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0,
-];
-/// Counts per execution, from 0 to 5000.
-const PER_EXECUTION: &[f64] = &[
-    0.0, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 5000.0,
-];
+/// Every eryx histogram's native histogram: buckets a factor of 1.1 apart
+/// (schema 3, as the Prometheus Go client's `NativeHistogramBucketFactor`
+/// of 1.1 gives), at most 160 of them (a range of about a million to one at
+/// full resolution; past that the exporter halves the resolution), and a
+/// zero bucket below 1µs or one byte, instruction or request.
+const NATIVE_FACTOR: f64 = 1.1;
+const NATIVE_MAX_BUCKETS: u32 = 160;
+const NATIVE_ZERO_THRESHOLD: f64 = 1e-6;
 
-/// The exporter, with each histogram's buckets. Without buckets the
-/// exporter makes summaries, which can't be aggregated across pods.
+/// The exporter, with every eryx histogram (durations, peak memory, fuel,
+/// mount requests per execution) a native histogram. Native histograms are
+/// served only to a scraper that asks for protobuf, and replace the classic
+/// ones: a text scrape doesn't have them (the exporter can't send both).
 ///
 /// # Errors
 ///
-/// Returns an error if a bucket list is empty.
-pub fn builder() -> Result<PrometheusBuilder, BuildError> {
-    // Powers of two, from 1 MiB to 16 GiB.
-    let memory_bytes: Vec<f64> = (20..=34).map(|p| f64::from(2u32).powi(p)).collect();
-    // Powers of ten, from a million to ten trillion instructions.
-    let fuel: Vec<f64> = (6..=13).map(|p| 10f64.powi(p)).collect();
-    let buckets: [(&str, &[f64]); 8] = [
-        ("eryx_execution_duration_seconds", EXECUTION_SECONDS),
-        ("eryx_mount_request_duration_seconds", ROUND_TRIP_SECONDS),
-        ("eryx_callback_duration_seconds", ROUND_TRIP_SECONDS),
-        (
-            "eryx_sandbox_pool_acquire_duration_seconds",
-            ACQUIRE_SECONDS,
-        ),
-        ("eryx_mount_requests_per_execution", PER_EXECUTION),
-        ("eryx_mount_accesses_reported", PER_EXECUTION),
-        ("eryx_execution_peak_memory_bytes", &memory_bytes),
-        ("eryx_execution_fuel_consumed", &fuel),
-    ];
-    buckets
-        .into_iter()
-        .try_fold(PrometheusBuilder::new(), |builder, (name, values)| {
-            builder.set_buckets_for_metric(Matcher::Full(name.to_owned()), values)
-        })
+/// Returns an error if the native histogram configuration is invalid.
+pub fn builder() -> Result<PrometheusBuilder, &'static str> {
+    let native =
+        NativeHistogramConfig::new(NATIVE_FACTOR, NATIVE_MAX_BUCKETS, NATIVE_ZERO_THRESHOLD)?;
+    Ok(PrometheusBuilder::new()
+        .set_native_histogram_for_metric(Matcher::Prefix("eryx_".to_owned()), native))
 }
 
 /// Register the series whose labels are known up front at zero, with
@@ -166,10 +142,11 @@ pub(crate) fn exit_class(code: i32) -> &'static str {
 mod tests {
     use super::*;
 
-    /// Every series dashboards need before its first event is rendered, and
-    /// the duration metrics render as histograms.
+    /// Every series dashboards need before its first event is rendered, in
+    /// the text format too; histograms are native, so a text scrape doesn't
+    /// have them.
     #[test]
-    fn zero_series_and_histograms_render() {
+    fn zero_series_render_as_text() {
         let recorder = builder().unwrap().build_recorder();
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
@@ -191,7 +168,6 @@ mod tests {
             r#"eryx_net_bytes_total{direction="received"} 0"#,
             r#"eryx_net_denied_total{reason="host_not_allowed"} 0"#,
             r#"eryx_net_proxy_requests_total{result="refused"} 0"#,
-            r#"eryx_execution_duration_seconds_bucket{le="0.25"} 1"#,
         ] {
             assert!(
                 rendered.contains(series),
@@ -205,6 +181,131 @@ mod tests {
             )),
             "{rendered}"
         );
+        assert!(
+            !rendered.contains("eryx_execution_duration_seconds"),
+            "{rendered}"
+        );
+    }
+
+    /// The parts of Prometheus' `MetricFamily` this checks (field numbers
+    /// from its `metrics.proto`).
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Family {
+        #[prost(string, optional, tag = "1")]
+        name: Option<String>,
+        #[prost(message, repeated, tag = "4")]
+        metric: Vec<Metric>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Metric {
+        #[prost(message, optional, tag = "7")]
+        histogram: Option<Histogram>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Histogram {
+        #[prost(uint64, optional, tag = "1")]
+        sample_count: Option<u64>,
+        #[prost(message, repeated, tag = "3")]
+        bucket: Vec<Bucket>,
+        #[prost(sint32, optional, tag = "5")]
+        schema: Option<i32>,
+        #[prost(double, optional, tag = "6")]
+        zero_threshold: Option<f64>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Bucket {}
+
+    /// A protobuf scrape gets each histogram as a native one: a schema and
+    /// a zero threshold, and no classic buckets.
+    #[test]
+    fn histograms_are_native_in_protobuf() {
+        use prost::Message as _;
+
+        let recorder = builder().unwrap().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            for name in [
+                "eryx_execution_duration_seconds",
+                "eryx_execution_peak_memory_bytes",
+            ] {
+                metrics::histogram!(name).record(0.2);
+                metrics::histogram!(name).record(3.0);
+            }
+            metrics::counter!(EXECUTIONS_TOTAL, "status" => "success", "failure_kind" => "none")
+                .increment(1);
+        });
+        let rendered = handle.render_protobuf();
+        let mut buf = rendered.as_slice();
+        let mut families = std::collections::HashMap::new();
+        while !buf.is_empty() {
+            let family = Family::decode_length_delimited(&mut buf).unwrap();
+            families.insert(family.name.clone().unwrap_or_default(), family);
+        }
+        for name in [
+            "eryx_execution_duration_seconds",
+            "eryx_execution_peak_memory_bytes",
+        ] {
+            let histogram = families[name].metric[0].histogram.clone().unwrap();
+            assert_eq!(histogram.sample_count, Some(2), "{name}");
+            assert_eq!(histogram.schema, Some(3), "{name}");
+            assert_eq!(
+                histogram.zero_threshold,
+                Some(NATIVE_ZERO_THRESHOLD),
+                "{name}"
+            );
+            assert!(histogram.bucket.is_empty(), "{name}: classic buckets");
+        }
+        // Counters are there too, as ever.
+        assert!(families.contains_key(EXECUTIONS_TOTAL));
+    }
+
+    /// The listener serves protobuf to a scraper that asks for it, and text
+    /// to one that doesn't.
+    #[tokio::test]
+    async fn the_listener_negotiates_protobuf() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let (recorder, exporter) = builder().unwrap().with_http_listener(addr).build().unwrap();
+        tokio::spawn(exporter);
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!("eryx_execution_duration_seconds").record(0.2);
+        });
+        let get = |accept: &'static str| async move {
+            let mut stream = loop {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            };
+            let request = format!(
+                "GET /metrics HTTP/1.1\r\nHost: x\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            String::from_utf8_lossy(&response).into_owned()
+        };
+        let protobuf = get(
+            "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited",
+        )
+        .await;
+        assert!(
+            protobuf.contains("application/vnd.google.protobuf"),
+            "{protobuf}"
+        );
+        assert!(
+            protobuf.contains("eryx_execution_duration_seconds"),
+            "{protobuf}"
+        );
+        let text = get("text/plain").await;
+        assert!(text.contains("text/plain"), "{text}");
+        assert!(!text.contains("eryx_execution_duration_seconds"), "{text}");
     }
 
     #[test]
