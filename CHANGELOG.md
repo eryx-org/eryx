@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `eryx-precompile` - [0.16.5](https://github.com/eryx-org/eryx/compare/eryx-precompile-v0.16.4...eryx-precompile-v0.16.5) - 2026-12-02
+
+### Other
+- update Cargo.lock dependencies
+
+## `eryx-build` - [0.16.5](https://github.com/eryx-org/eryx/compare/eryx-build-v0.16.4...eryx-build-v0.16.5) - 2026-12-02
+
+### Fixed
+- *(eryx-build)* pin the Go lane's default fork to a46055db ([#1287](https://github.com/eryx-org/eryx/pull/1287))
+- *(eryx-build)* pin the Go lane's default fork to 3c69fd76 ([#1284](https://github.com/eryx-org/eryx/pull/1284))
+- *(eryx-build)* name an unknown {dep:...} placeholder instead of passing it on ([#1275](https://github.com/eryx-org/eryx/pull/1275))
+- *(eryx-build)* substitute C-lane flags everywhere and shim _exit ([#1271](https://github.com/eryx-org/eryx/pull/1271))
+
+## `eryx` - [0.16.5](https://github.com/eryx-org/eryx/compare/eryx-v0.16.4...eryx-v0.16.5) - 2026-12-02
+
+### Added
+- *(server)* start the code in ExecuteRequest.working_dir ([#1286](https://github.com/eryx-org/eryx/pull/1286))
+- server, child command and network metrics; histograms, failure kinds and zero series ([#1278](https://github.com/eryx-org/eryx/pull/1278))
+- *(net)* drop redirects elsewhere on credentialed requests, and report capabilities ([#1269](https://github.com/eryx-org/eryx/pull/1269))
+- *(shell)* add a which builtin ([#1272](https://github.com/eryx-org/eryx/pull/1272))
+
+### Fixed
+- *(net)* let a child's connection wait for a slot rather than 503 at once ([#1285](https://github.com/eryx-org/eryx/pull/1285))
+- *(shell)* say which directory cd couldn't change to, as bash does ([#1281](https://github.com/eryx-org/eryx/pull/1281))
+- *(process)* say on stderr when a command traps ([#1276](https://github.com/eryx-org/eryx/pull/1276))
+- *(net)* set Content-Length to the masked body's length ([#1270](https://github.com/eryx-org/eryx/pull/1270))
+
+### Other
+- *(deps)* consolidated dependency updates ([#1266](https://github.com/eryx-org/eryx/pull/1266))
+
+## `eryx-vfs` - [0.14.6](https://github.com/eryx-org/eryx/compare/eryx-vfs-v0.14.5...eryx-vfs-v0.14.6) - 2026-12-02
+
+### Added
+- *(server)* per-command read-only host mounts (--shell-command-mount) ([#1273](https://github.com/eryx-org/eryx/pull/1273))
+
+### Fixed
+- *(vfs)* let a preopen of an overlay find its root without a warning ([#1280](https://github.com/eryx-org/eryx/pull/1280))
+- *(vfs)* open a host directory without O_DIRECTORY as a directory ([#1274](https://github.com/eryx-org/eryx/pull/1274))
+
 ## `eryx` - [0.16.4](https://github.com/eryx-org/eryx/compare/eryx-v0.16.3...eryx-v0.16.4) - 2026-11-28
 
 ### Added
