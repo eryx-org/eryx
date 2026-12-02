@@ -236,6 +236,7 @@ An older server ignores fields it doesn't know without an error, so a client tha
 - It must be absolute with no empty, `.` or `..` components (so no trailing slash, except `/` itself) and no NUL byte; otherwise, or on a JavaScript request, the request is `INVALID_ARGUMENT`. `PWD` still can't be given in `env`: this is the way to set it.
 - Whether the directory exists is only known once the run starts, since mounts are served as the code uses them. A directory that doesn't exist, in a mount, a [supporting file](./vfs.md)'s directory or the sandbox's own filesystem, fails the run before the code: `success` is false with `FAILURE_KIND_SCRIPT_FAILED`, and the error or stderr names the directory.
 - Empty means `/`, as before. With `persist_state`, the shell otherwise keeps the directory its snapshot was in; a request's `working_dir` replaces it.
+- A [callback journal](#callback-replay) is bound to the `working_dir` it was recorded with.
 - An older server ignores it, so check for `CAPABILITY_WORKING_DIR` (see [What a server supports](#what-a-server-supports)).
 
 ### Mounts
@@ -387,13 +388,13 @@ When a callback suspends, the server **halts the guest immediately** (no further
 
 Replayed journal entries are returned to Python **verbatim** — the server does not re-execute the callback to validate them. A journal is therefore a **trusted input**: a crafted journal could inject arbitrary values into a script. Because the server hands a recorded journal back to the client (who echoes it on the next run), it must defend against tampering when that journal round-trips through storage or an intermediary.
 
-The server signs every outgoing journal with **HMAC-SHA256** (`CallbackJournal.signature`). The MAC covers the journal entries, the script `code`, the `state_snapshot` the run started from (when `persist_state` is set), the declared callback names, the `environment`'s name and content hash (when one is set), the request's `globals` and `env`, and an expiry time (`CallbackJournal.expires_at_unix_secs`, `--journal-ttl-secs` after signing). A signature therefore binds a journal to the exact script, starting state, callback set, environment, globals and environment variables that produced it. On an incoming replay request the server:
+The server signs every outgoing journal with **HMAC-SHA256** (`CallbackJournal.signature`). The MAC covers the journal entries, the script `code`, the `state_snapshot` the run started from (when `persist_state` is set), the declared callback names, the `environment`'s name and content hash (when one is set), the request's `globals`, `env` and `working_dir`, and an expiry time (`CallbackJournal.expires_at_unix_secs`, `--journal-ttl-secs` after signing). A signature therefore binds a journal to the exact script, starting state, callback set, environment, globals, environment variables and working directory that produced it. On an incoming replay request the server:
 
-- **Verifies** the signature against the request's `code`, `state_snapshot`, callback names, `environment`, `globals` and `env` before matching, and checks the journal has not expired.
+- **Verifies** the signature against the request's `code`, `state_snapshot`, callback names, `environment`, `globals`, `env` and `working_dir` before matching, and checks the journal has not expired.
 - **Rejects** an unsigned non-empty, mis-signed, expired, or mismatched journal with `FAILED_PRECONDITION` before executing Python. A rejected replay never becomes a fresh run: completed callbacks may already have produced external effects.
 - Accepts an empty, unsigned journal to start a new journaling session. An empty journal that carries a signature must still pass verification.
 
-To run an edited script, explicitly start a new execution without the old journal. To resume a suspended run, send the same `code`, callbacks, `environment`, `globals`, `env` and `state_snapshot` as the run that suspended, and echo the journal back unchanged (including `expires_at_unix_secs`). Journals signed by servers before this binding was added fail verification and must be discarded.
+To run an edited script, explicitly start a new execution without the old journal. To resume a suspended run, send the same `code`, callbacks, `environment`, `globals`, `env`, `working_dir` and `state_snapshot` as the run that suspended, and echo the journal back unchanged (including `expires_at_unix_secs`). Journals signed by servers before this binding was added fail verification and must be discarded.
 
 Configure the signing key explicitly so journals are portable:
 

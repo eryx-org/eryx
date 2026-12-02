@@ -269,7 +269,8 @@ message ExecuteRequest {
   // as mounts are served on demand: a directory that doesn't exist (in a
   // mount, a supporting file's directory or the sandbox's own filesystem)
   // fails the run before the code, as FAILURE_KIND_SCRIPT_FAILED with the
-  // directory named in `error` or stderr. A server without
+  // directory named in `error` or stderr. A callback journal is bound to
+  // the working_dir it was recorded with. A server without
   // CAPABILITY_WORKING_DIR ignores it.
   string working_dir = 23;
 }
@@ -1014,7 +1015,8 @@ message CallbackJournal {
   // Ordered callback invocations, in the order they were initiated.
   repeated CallbackJournalEntry entries = 1;
   // HMAC-SHA256 over the journal entries, script code, starting state,
-  // callback names, environment, globals and expiry. Produced by the server
+  // callback names, environment, globals, callback namespace, env,
+  // working_dir and expiry. Produced by the server
   // using a configured signing key. Empty on the first request (no journal to
   // sign yet); the server returns a signed journal in the result.
   bytes signature = 2;

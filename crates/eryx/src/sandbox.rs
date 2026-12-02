@@ -1112,8 +1112,10 @@ pub fn working_dir_preamble(language: Language, dir: &str) -> Result<String, Err
     match language {
         Language::Python => {
             let dir = python_str_literal(dir);
+            // `__import__`, not `import os`: the preamble runs in the code's
+            // globals, and shouldn't leave an `os` there.
             Ok(format!(
-                "import os\nos.chdir({dir})\nos.environ['PWD'] = {dir}\n"
+                "__import__('os').chdir({dir})\n__import__('os').environ['PWD'] = {dir}\n"
             ))
         }
         Language::Shell => {
@@ -5142,7 +5144,8 @@ mod tests {
         );
         assert_eq!(
             working_dir_preamble(Language::Python, "/workspace").unwrap(),
-            "import os\nos.chdir(\"/workspace\")\nos.environ['PWD'] = \"/workspace\"\n"
+            "__import__('os').chdir(\"/workspace\")\n\
+             __import__('os').environ['PWD'] = \"/workspace\"\n"
         );
         assert!(working_dir_preamble(Language::Shell, "/").is_ok());
         for bad in [

@@ -20,10 +20,11 @@
 //! covers the journal entries (via deterministic protobuf encoding), its expiry
 //! time, and the [`JournalBinding`]: the script code, the state snapshot the run
 //! started from, the declared callback names, the environment, the
-//! request's globals, its callback namespace and its environment variables.
-//! A journal therefore only replays into the same script, starting state,
-//! callback set, environment, globals, callback namespace and environment
-//! variables that produced it, and
+//! request's globals, its callback namespace, its environment variables and
+//! its working directory. A journal therefore only replays into the same
+//! script, starting state, callback set, environment, globals, callback
+//! namespace, environment variables and working directory that produced it,
+//! and
 //! only until it expires. This is correct for the primary replay use case
 //! (re-running the same script); for edit-and-retry, the signature won't
 //! verify and the server rejects the replay before executing the script.
@@ -53,9 +54,9 @@ const MAC_DOMAIN: &[u8] = b"eryx-journal-v2";
 
 /// The MAC domain names the optional inputs fed right after it, in this
 /// order: `-environment` (its name and content hash), `-globals` (the
-/// request's globals), `-callback-namespace` and `-env` (the request's
+/// request's globals), `-callback-namespace`, `-env` (the request's
 /// environment variables: their count, then each name and value in name
-/// order). A run with none feeds
+/// order) and `-working-dir`. A run with none feeds
 /// [`MAC_DOMAIN`] alone, so journals recorded without them keep the
 /// signatures they had before.
 const MAC_DOMAIN_ENVIRONMENT: &[u8] = b"-environment";
@@ -65,6 +66,8 @@ const MAC_DOMAIN_GLOBALS: &[u8] = b"-globals";
 const MAC_DOMAIN_CALLBACK_NAMESPACE: &[u8] = b"-callback-namespace";
 /// See [`MAC_DOMAIN_ENVIRONMENT`].
 const MAC_DOMAIN_ENV: &[u8] = b"-env";
+/// See [`MAC_DOMAIN_ENVIRONMENT`].
+const MAC_DOMAIN_WORKING_DIR: &[u8] = b"-working-dir";
 
 /// The request context a journal is bound to, besides its entries.
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +90,9 @@ pub struct JournalBinding<'a> {
     /// The request's environment variables, which the script reads like its
     /// globals; empty for none.
     pub env: &'a std::collections::BTreeMap<String, String>,
+    /// The request's working directory, which decides what the script's
+    /// relative paths open; empty for none.
+    pub working_dir: &'a str,
 }
 
 /// An environment a journal is bound to: its name and its content hash, so a
@@ -200,6 +206,9 @@ impl JournalSigner {
         if !binding.env.is_empty() {
             domain.extend_from_slice(MAC_DOMAIN_ENV);
         }
+        if !binding.working_dir.is_empty() {
+            domain.extend_from_slice(MAC_DOMAIN_WORKING_DIR);
+        }
         feed(&domain);
         if let Some(environment) = binding.environment {
             feed(environment.name.as_bytes());
@@ -217,6 +226,9 @@ impl JournalSigner {
                 feed(name.as_bytes());
                 feed(value.as_bytes());
             }
+        }
+        if !binding.working_dir.is_empty() {
+            feed(binding.working_dir.as_bytes());
         }
         feed(&journal.expires_at_unix_secs.to_le_bytes());
         feed(binding.code.as_bytes());
@@ -389,6 +401,7 @@ mod tests {
             globals: "",
             callback_namespace: "",
             env: &NO_ENV,
+            working_dir: "",
         }
     }
 
@@ -625,6 +638,21 @@ mod tests {
         }
         let journal = signed(&signer, with(&NO_ENV));
         assert!(!signer.verify(&journal, with(&a1)));
+    }
+
+    #[test]
+    fn journal_is_bound_to_working_dir() {
+        let with = |working_dir| JournalBinding {
+            working_dir,
+            ..binding("code")
+        };
+        let signer = JournalSigner::random();
+        let journal = signed(&signer, with("/mnt/repo"));
+        assert!(signer.verify(&journal, with("/mnt/repo")));
+        assert!(!signer.verify(&journal, with("/mnt/other")));
+        assert!(!signer.verify(&journal, with("")));
+        let journal = signed(&signer, with(""));
+        assert!(!signer.verify(&journal, with("/mnt/repo")));
     }
 
     /// With both an environment and globals, the journal is bound to each.

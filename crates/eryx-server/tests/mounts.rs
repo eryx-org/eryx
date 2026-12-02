@@ -1403,10 +1403,11 @@ async fn python_starts_in_the_working_dir() {
 #[tokio::test]
 async fn a_missing_working_dir_fails_the_run() {
     let channel = start_server().await;
-    let mut languages = vec![(Language::Python, "print('ran')")];
-    #[cfg(feature = "shell")]
-    languages.push((Language::Shell, "echo ran"));
-    for (language, code) in languages {
+    let shell = cfg!(feature = "shell").then_some((Language::Shell, "echo ran"));
+    for (language, code) in [Some((Language::Python, "print('ran')")), shell]
+        .into_iter()
+        .flatten()
+    {
         let (result, _, _, _) =
             exchange(channel.clone(), in_dir(language, code, "/mnt/repo/nope")).await;
         assert!(!result.success, "{language:?}");
@@ -1429,15 +1430,14 @@ async fn a_missing_working_dir_fails_the_run() {
 #[tokio::test]
 async fn bad_working_dirs_are_refused() {
     let channel = start_server().await;
-    let mut cases = vec![
+    let javascript = cfg!(feature = "javascript").then_some((Language::Javascript, "/mnt/repo"));
+    let cases = [
         (Language::Python, "mnt/repo"),
         (Language::Python, "/mnt/repo/"),
         (Language::Python, "/mnt/../etc"),
         (Language::Python, "/mnt/./repo"),
     ];
-    #[cfg(feature = "javascript")]
-    cases.push((Language::Javascript, "/mnt/repo"));
-    for (language, dir) in cases {
+    for (language, dir) in cases.into_iter().chain(javascript) {
         let mut client = EryxClient::new(channel.clone());
         let (tx, rx) = mpsc::channel(1);
         tx.send(ClientMessage {
