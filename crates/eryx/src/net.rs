@@ -281,8 +281,13 @@ impl NetConfig {
     /// [`ConnectionManager::child_network`]). A child's connection past it
     /// waits up to the connect timeout for one to close (and then connects
     /// under a timeout of its own), and then gets a `503`, as it does at once
-    /// when as many are already waiting. The guest's own connections fail at
-    /// once.
+    /// when as many are already waiting. A host the policy blocks is only
+    /// refused when it's dialled, so that one waits too, and gets the `503`
+    /// if the wait runs out. A waiting plain HTTP request whose client closes
+    /// is still sent once a slot frees (a close can't be told from a
+    /// half-close), so a client that retries a non-idempotent request after
+    /// a shorter timeout of its own can have it sent twice. The guest's own
+    /// connections fail at once.
     #[must_use]
     pub fn with_max_connections(mut self, max: u32) -> Self {
         self.max_connections = max;

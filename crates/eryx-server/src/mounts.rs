@@ -1082,8 +1082,8 @@ struct RemoteStorage {
     report: bool,
 }
 
-/// A guest operation that reads a mount, so its storage can tell the
-/// guest's use of a path from an overlay's own lookups
+/// A guest operation on a mount, so its storage can tell the guest's use of
+/// a path from an overlay's own lookups
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Use {
     Read,
@@ -1091,6 +1091,9 @@ enum Use {
     List,
     /// [`VfsStorage::identity`]: only a miss is the guest's use
     Identity,
+    /// Creating or writing a path: only a miss is the guest's use, as a
+    /// new path depends on the client not having it
+    Create,
 }
 
 /// The guest's operation in progress on a mount
@@ -1132,13 +1135,16 @@ fn quota<T>(result: VfsResult<T>) -> VfsResult<T> {
 /// A path is missing to the guest when its operation fails as not found and
 /// the client's storage found it missing too: not when the overlay hid it
 /// (the guest deleted it), nor when the overlay's probe of the client's
-/// storage failed but the guest's operation didn't (a directory the guest
-/// made).
+/// storage failed but the guest's lookup didn't (a directory the guest
+/// made). A path the guest creates or writes is missing too when the
+/// client's storage found it missing: the change relies on its not being
+/// there, so a run that only creates still reports what it relied on.
 struct Guest(Arc<dyn VfsStorage>, Option<Report>);
 
 impl Guest {
     /// Run the guest's `op` on `path`, recording it as missing if `missed`
-    /// says its result is a miss and the client's storage found it missing
+    /// says its result is a miss (for [`Use::Create`], that it succeeded)
+    /// and the client's storage found it missing
     async fn reading<T>(
         &self,
         op: Use,
@@ -1170,6 +1176,17 @@ impl Guest {
     }
 }
 
+impl Guest {
+    /// Run the guest's creation or write of `path`
+    async fn creating<T>(
+        &self,
+        path: &str,
+        run: impl Future<Output = VfsResult<T>> + Send,
+    ) -> VfsResult<T> {
+        self.reading(Use::Create, path, run, Result::is_ok).await
+    }
+}
+
 /// The result is a failure that says the path isn't there
 fn not_found<T>(result: &VfsResult<T>) -> bool {
     matches!(
@@ -1191,23 +1208,29 @@ impl VfsStorage for Guest {
     }
 
     async fn write(&self, path: &str, data: &[u8]) -> VfsResult<()> {
-        quota(self.0.write(path, data).await)
+        quota(self.creating(path, self.0.write(path, data)).await)
     }
 
     async fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> VfsResult<()> {
-        quota(self.0.write_at(path, offset, data).await)
+        quota(
+            self.creating(path, self.0.write_at(path, offset, data))
+                .await,
+        )
     }
 
     async fn append(&self, path: &str, data: &[u8]) -> VfsResult<u64> {
-        quota(self.0.append(path, data).await)
+        quota(self.creating(path, self.0.append(path, data)).await)
     }
 
     async fn create_file(&self, path: &str, exclusive: bool) -> VfsResult<bool> {
-        quota(self.0.create_file(path, exclusive).await)
+        quota(
+            self.creating(path, self.0.create_file(path, exclusive))
+                .await,
+        )
     }
 
     async fn set_size(&self, path: &str, size: u64) -> VfsResult<()> {
-        quota(self.0.set_size(path, size).await)
+        quota(self.creating(path, self.0.set_size(path, size)).await)
     }
 
     async fn delete(&self, path: &str) -> VfsResult<()> {
@@ -1236,7 +1259,7 @@ impl VfsStorage for Guest {
     }
 
     async fn mkdir(&self, path: &str) -> VfsResult<()> {
-        quota(self.0.mkdir(path).await)
+        quota(self.creating(path, self.0.mkdir(path)).await)
     }
 
     async fn rmdir(&self, path: &str) -> VfsResult<()> {
@@ -1244,7 +1267,7 @@ impl VfsStorage for Guest {
     }
 
     async fn rename(&self, from: &str, to: &str) -> VfsResult<()> {
-        quota(self.0.rename(from, to).await)
+        quota(self.creating(to, self.0.rename(from, to)).await)
     }
 
     async fn set_times(
@@ -1897,10 +1920,11 @@ mod tests {
     }
 
     /// On a writable mount, the overlay's own lookups and copy-ups aren't the
-    /// guest's use, nor is reading back what it wrote
+    /// guest's use, nor is reading back what it wrote; what it creates where
+    /// the client has nothing is missing
     #[tokio::test]
     async fn the_overlays_own_lookups_arent_reported() {
-        use fs_access::Kind::{Read, Stated};
+        use fs_access::Kind::{Missing, Read, Stated};
         let files = vec![
             ("a.txt", &b"abc"[..]),
             ("dir/b.txt", b"bcd"),
@@ -1922,7 +1946,14 @@ mod tests {
         // finds nothing there, but the guest's listing succeeds
         storage.mkdir("/mnt/m/made").await.unwrap();
         assert!(storage.list("/mnt/m/made").await.unwrap().is_empty());
-        assert!(accesses(&mounts).is_empty(), "{:?}", accesses(&mounts));
+        assert_eq!(
+            accesses(&mounts),
+            [
+                seen("b.txt", Missing, ""),
+                seen("dir/new.txt", Missing, ""),
+                seen("made", Missing, ""),
+            ]
+        );
 
         // The client's files still count when the guest reads them
         let files = vec![("a.txt", &b"abc"[..]), ("b.txt", b"bcd")];

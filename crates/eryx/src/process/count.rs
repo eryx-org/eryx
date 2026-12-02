@@ -6,8 +6,13 @@
 //! name, or `not_found` for a name that isn't one (logged at debug, never a
 //! label, as a script can make up any number of them).
 
+use std::time::Instant;
+
 /// The counter's name.
 const COMMANDS_TOTAL: &str = "eryx_commands_total";
+/// Each run's wall time, from its spawn to its end, by the same labels. A
+/// spawn refused before it ran has no duration.
+const COMMAND_DURATION_SECONDS: &str = "eryx_command_duration_seconds";
 
 /// The `command` label of a spawn whose name isn't registered.
 const NOT_FOUND: &str = "not_found";
@@ -115,7 +120,8 @@ impl Outcome {
 
 /// Count a spawn of `name` refused before it ran; `registered` if a
 /// command is registered under it. An unregistered name is never a label,
-/// whatever refused it (a limit can, before the name is looked up).
+/// whatever refused it (a limit can, before the name is looked up). It never
+/// ran, so it has no duration.
 pub(super) fn refused(name: &str, registered: bool, error: &super::ProcessError) {
     use super::ProcessError;
     let outcome = match error {
@@ -130,29 +136,31 @@ pub(super) fn refused(name: &str, registered: bool, error: &super::ProcessError)
         tracing::debug!(command = %name, ?outcome, "spawn of an unregistered command");
         NOT_FOUND
     };
-    count(command, outcome);
+    metrics::counter!(COMMANDS_TOTAL, &labels(command, outcome)).increment(1);
 }
 
-fn count(command: &str, outcome: Outcome) {
-    metrics::counter!(
-        COMMANDS_TOTAL,
-        "command" => command.to_owned(),
-        "outcome" => outcome.label(),
-    )
-    .increment(1);
+fn labels(command: &str, outcome: Outcome) -> [(&'static str, String); 2] {
+    [
+        ("command", command.to_owned()),
+        ("outcome", outcome.label().to_owned()),
+    ]
 }
 
 /// Counts a run of the registered command `command` when dropped, as
-/// [`Killed`](Outcome::Killed) unless its outcome was set.
+/// [`Killed`](Outcome::Killed) unless its outcome was set, with its wall
+/// time since it was spawned.
 pub(super) struct Run {
     command: String,
+    spawned: Instant,
     pub(super) outcome: Outcome,
 }
 
 impl Run {
-    pub(super) fn new(command: &str) -> Self {
+    /// The run of `command`, which was `spawned` then.
+    pub(super) fn new(command: &str, spawned: Instant) -> Self {
         Self {
             command: command.to_owned(),
+            spawned,
             outcome: Outcome::Killed,
         }
     }
@@ -160,32 +168,28 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        count(&self.command, self.outcome);
+        let labels = labels(&self.command, self.outcome);
+        metrics::counter!(COMMANDS_TOTAL, &labels).increment(1);
+        metrics::histogram!(COMMAND_DURATION_SECONDS, &labels)
+            .record(self.spawned.elapsed().as_secs_f64());
     }
 }
 
 /// Register `eryx_commands_total` at zero for each of `names` (registered
 /// commands) and every outcome, and for unregistered names, so a dashboard
 /// can tell zero from absent and `increase()` sees the first of each.
+/// `eryx_command_duration_seconds` has no zero series: a pair's ~21 series
+/// appear only once one has run, and the counter already shows the first.
 pub fn register_command_metrics<'a>(names: impl IntoIterator<Item = &'a str>) {
     for name in names {
         for outcome in Outcome::ALL {
-            if outcome != Outcome::NotFound {
-                metrics::counter!(
-                    COMMANDS_TOTAL,
-                    "command" => name.to_owned(),
-                    "outcome" => outcome.label(),
-                )
-                .increment(0);
+            if outcome == Outcome::NotFound {
+                continue;
             }
+            metrics::counter!(COMMANDS_TOTAL, &labels(name, outcome)).increment(0);
         }
     }
-    metrics::counter!(
-        COMMANDS_TOTAL,
-        "command" => NOT_FOUND,
-        "outcome" => Outcome::NotFound.label(),
-    )
-    .increment(0);
+    metrics::counter!(COMMANDS_TOTAL, &labels(NOT_FOUND, Outcome::NotFound)).increment(0);
 }
 
 #[cfg(test)]
@@ -240,6 +244,11 @@ mod tests {
                 "missing {series} in:\n{rendered}"
             );
         }
+        // The histogram has no zero series.
+        assert!(
+            !rendered.contains("eryx_command_duration_seconds"),
+            "{rendered}"
+        );
         assert!(!rendered.contains(r#"command="rg",outcome="not_found""#));
     }
 }
