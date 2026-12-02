@@ -37,6 +37,12 @@ const EXIT_CLASSES: [&str; 8] = ["0", "1", "2", "126", "127", "signal", "other",
 const EXECUTION_SECONDS: &[f64] = &[
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0,
 ];
+/// Durations from 1ms to 10 minutes, for child commands: from `true` to a
+/// build.
+const COMMAND_SECONDS: &[f64] = &[
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+    120.0, 300.0, 600.0,
+];
 /// Durations from 1ms to 2 minutes, for round trips to the client.
 const ROUND_TRIP_SECONDS: &[f64] = &[
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 120.0,
@@ -61,8 +67,9 @@ pub fn builder() -> Result<PrometheusBuilder, BuildError> {
     let memory_bytes: Vec<f64> = (20..=34).map(|p| f64::from(2u32).powi(p)).collect();
     // Powers of ten, from a million to ten trillion instructions.
     let fuel: Vec<f64> = (6..=13).map(|p| 10f64.powi(p)).collect();
-    let buckets: [(&str, &[f64]); 8] = [
+    let buckets: [(&str, &[f64]); 9] = [
         ("eryx_execution_duration_seconds", EXECUTION_SECONDS),
+        ("eryx_command_duration_seconds", COMMAND_SECONDS),
         ("eryx_mount_request_duration_seconds", ROUND_TRIP_SECONDS),
         ("eryx_callback_duration_seconds", ROUND_TRIP_SECONDS),
         (
@@ -175,6 +182,8 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             register_zero(&["query".to_owned()]);
             metrics::histogram!("eryx_execution_duration_seconds").record(0.2);
+            metrics::histogram!("eryx_command_duration_seconds", "command" => "rg", "outcome" => "ok")
+                .record(0.002);
         });
         let rendered = handle.render();
         for series in [
@@ -193,6 +202,8 @@ mod tests {
             r#"eryx_net_proxy_requests_total{result="refused"} 0"#,
             r#"eryx_net_proxy_requests_total{result="abandoned"} 0"#,
             r#"eryx_execution_duration_seconds_bucket{le="0.25"} 1"#,
+            r#"eryx_command_duration_seconds_bucket{command="rg",outcome="ok",le="0.001"} 0"#,
+            r#"eryx_command_duration_seconds_bucket{command="rg",outcome="ok",le="0.0025"} 1"#,
         ] {
             assert!(
                 rendered.contains(series),
