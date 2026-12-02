@@ -129,7 +129,10 @@ impl<SE: ShellExtensions> builtins::Builtin<SE> for GrepCommand {
             let show_name = opts
                 .with_filename
                 .unwrap_or(*in_directory || opts.files.len() > 1);
-            let data = if file == "-" {
+            // An operand `-` is stdin; a file of that name found in a
+            // directory isn't.
+            let stdin = file == "-" && !in_directory;
+            let data = if stdin {
                 read_stdin(&context).await
             } else {
                 read_file(&context, file)
@@ -144,11 +147,7 @@ impl<SE: ShellExtensions> builtins::Builtin<SE> for GrepCommand {
                     continue;
                 }
             };
-            let name = if file == "-" {
-                "(standard input)"
-            } else {
-                file
-            };
+            let name = if stdin { "(standard input)" } else { file };
             matched |= search(
                 &data,
                 &regex,
@@ -557,11 +556,20 @@ impl Opts {
 
     /// One regex for all patterns, with the options applied.
     fn regex(&self) -> Result<regex_lite::Regex, regex_lite::Error> {
-        let alternatives: Vec<String> = self
+        let mut patterns: Vec<&str> = self
             .patterns
             .iter()
             // A newline separates patterns, as in GNU grep.
             .flat_map(|p| p.split('\n'))
+            .collect();
+        // regex-lite takes the first alternative that matches where GNU
+        // takes the longest, which `-o` shows: longest first, so several
+        // patterns (`-e a -e ab`) match as GNU's do.
+        // ponytail: alternation inside one -E pattern (`a|ab`) still takes
+        // the first; needs a leftmost-longest engine.
+        patterns.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        let alternatives: Vec<String> = patterns
+            .into_iter()
             .map(|p| {
                 if self.fixed {
                     regex_lite::escape(p)
@@ -807,6 +815,15 @@ mod tests {
         assert_eq!(grep(&["-o", "x*"], &[(None, "ab\n")]), "");
         assert_eq!(grep(&["-ov", "m"], &[(None, "a\nm\n")]), "");
         assert_eq!(grep(&["-co", "m"], &[(None, "m m\n")]), "1\n");
+        // The longest of several patterns, as GNU's leftmost-longest.
+        assert_eq!(
+            grep(&["-Fo", "-e", "a", "-e", "ab"], &[(None, "ab\n")]),
+            "ab\n"
+        );
+        assert_eq!(
+            grep(&["-o", "-e", "a", "-e", "a.c"], &[(None, "abc\n")]),
+            "abc\n"
+        );
         // Context isn't printed, but counts as printed for the separators.
         assert_eq!(grep(&["-o", "-A1", "m"], &[(None, "m\nz\nm\n")]), "m\nm\n");
         assert_eq!(
@@ -857,9 +874,11 @@ mod tests {
         );
         assert_eq!(list(&["-r", "x", "-"]).0, named(&["-"], false));
         assert_eq!(list(&["x", "d"]).0, named(&["d"], false));
-        // With no operand, the working directory, named relative to it.
+        // With no operand, the working directory, named relative to it: a
+        // file named `-` there is found in a directory, so it isn't stdin.
+        std::fs::write(root.join("-"), "x\n").unwrap();
         let (files, errors) = list(&["-r", "x"]);
-        assert_eq!(files, named(&["d/f", "d/sub/g"], true));
+        assert_eq!(files, named(&["-", "d/f", "d/sub/g"], true));
         assert!(errors.is_empty());
         let (files, errors) = list(&["-r", "x", "missing"]);
         assert_eq!(files, named(&["missing"], false));
