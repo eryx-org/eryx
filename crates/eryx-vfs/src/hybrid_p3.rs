@@ -384,7 +384,8 @@ impl<U, S: VfsStorage + Clone + 'static> types::HostDescriptorWithStore<U> for H
         fd: Resource<HybridDescriptor>,
         path: String,
     ) -> HybridFsResult<String> {
-        store.with(|mut s| s.get().readlink_at_now(&fd, &path))
+        let op = store.with(|mut s| s.get().readlink_at_op(&fd, path))?;
+        op.await
     }
 
     async fn remove_directory_at(

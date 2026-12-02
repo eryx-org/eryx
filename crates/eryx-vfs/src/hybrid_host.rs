@@ -416,7 +416,7 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for HybridVfsState<'
         fd: Resource<HybridDescriptor>,
         path: String,
     ) -> HybridFsResult<String> {
-        self.readlink_at_now(&fd, &path)
+        self.readlink_at_op(&fd, path)?.await
     }
 
     async fn remove_directory_at(
@@ -1303,28 +1303,40 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
         }
     }
 
-    pub(crate) fn readlink_at_now(
+    /// Storage has no symlinks, so reading one there fails as it does for
+    /// any other kind of entry: `Invalid` (`EINVAL`) for a path that exists,
+    /// which is how `realpath` (`std::fs::canonicalize`) learns a component
+    /// isn't a link, and `NoEntry` for one that doesn't.
+    pub(crate) fn readlink_at_op(
         &mut self,
         fd: &Resource<HybridDescriptor>,
-        path: &str,
-    ) -> HybridFsResult<String> {
+        path: String,
+    ) -> HybridFsResult<Op<String>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Vfs(_) => {
-                Err(crate::VfsError::PermissionDenied("symlinks not supported".to_string()).into())
+            HybridDescriptor::Vfs(vfs_desc) => {
+                if !vfs_desc.is_dir {
+                    return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
+                }
+                let full_path = vfs_desc.resolve_path(&path)?;
+                let storage = self.ctx.storage_for(vfs_desc).clone();
+                Ok(op(async move {
+                    storage.stat(&full_path).await?;
+                    Err(crate::VfsError::InvalidPath(full_path).into())
+                }))
             }
             HybridDescriptor::RealDir { dir, .. } => {
-                let target = dir.dir.read_link(path)?;
-                Ok(target.to_string_lossy().into_owned())
+                let target = dir.dir.read_link(&path)?;
+                Ok(done(target.to_string_lossy().into_owned()))
             }
             HybridDescriptor::RealFile { guest_path, .. } => {
                 Err(crate::VfsError::NotDirectory(guest_path.clone()).into())
             }
             HybridDescriptor::Synthetic { guest_path } => {
-                let target = join_guest_path(guest_path, path);
+                let target = join_guest_path(guest_path, &path);
                 match self.ctx.resolve_from_root(&target) {
                     RootEntry::Mount { index, rest } if !rest.is_empty() => {
-                        self.with_mount(index, |s, fd| s.readlink_at_now(fd, &rest))
+                        self.with_mount(index, |s, fd| s.readlink_at_op(fd, rest))
                     }
                     RootEntry::NotFound => Err(crate::VfsError::NotFound(target).into()),
                     // Nothing in the root is a symlink.
@@ -1968,6 +1980,37 @@ mod tests {
 
     fn is_err<T>(result: HybridFsResult<T>, pred: impl Fn(&crate::VfsError) -> bool) -> bool {
         result.map(drop).map_err(vfs_err).is_err_and(|e| pred(&e))
+    }
+
+    /// `realpath` reads every component as a link and takes `EINVAL` to mean
+    /// it isn't one, so storage (which has no links) must answer that for
+    /// what exists, from a mount or through the root.
+    #[tokio::test]
+    async fn reading_a_link_in_storage_says_whether_the_path_exists() {
+        let mut ctx = rooted_ctx();
+        let mut table = ResourceTable::new();
+        let mut state = HybridVfsState::new(&mut ctx, &mut table);
+        let tmp = preopen(&mut state, 0);
+        let root = preopen(&mut state, 2);
+        state
+            .create_directory_at(borrow(&tmp), "dir".to_string())
+            .await
+            .unwrap();
+
+        for (dir, path) in [(&tmp, "dir"), (&root, "tmp/dir"), (&root, "tmp")] {
+            let link = state.readlink_at(borrow(dir), path.to_string()).await;
+            assert!(
+                is_err(link, |e| matches!(e, crate::VfsError::InvalidPath(_))),
+                "{path}"
+            );
+        }
+        for (dir, path) in [(&tmp, "missing"), (&root, "tmp/missing")] {
+            let link = state.readlink_at(borrow(dir), path.to_string()).await;
+            assert!(
+                is_err(link, |e| matches!(e, crate::VfsError::NotFound(_))),
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
