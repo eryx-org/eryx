@@ -221,7 +221,7 @@ pub(crate) fn exit_class(code: i32) -> &'static str {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -411,7 +411,7 @@ mod tests {
             };
             let mut stream = tokio::time::timeout(std::time::Duration::from_secs(10), connect)
                 .await
-                .expect("the metrics listener didn't come up");
+                .unwrap_or_else(|e| panic!("the metrics listener didn't come up: {e}"));
             let request = format!(
                 "GET /metrics HTTP/1.1\r\nHost: x\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
             );
