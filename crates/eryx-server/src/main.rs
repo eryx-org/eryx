@@ -81,6 +81,13 @@ struct Args {
     )]
     metrics_callback_names: Vec<String>,
 
+    /// Serve histograms as native Prometheus histograms, which a scraper
+    /// gets only by asking for protobuf. They replace the classic ones, so a
+    /// text-format scraper no longer gets histograms. Off keeps the classic
+    /// buckets.
+    #[arg(long, env = "ERYX_METRICS_NATIVE_HISTOGRAMS")]
+    metrics_native_histograms: bool,
+
     /// Guest languages to accept, comma-separated; a request for any other
     /// is rejected. Each gets its own sandbox pool, sized by the pool flags:
     /// Python's is created at startup, the others' on their first request.
@@ -998,7 +1005,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Install the Prometheus metrics exporter. It starts an HTTP listener
     // that serves /metrics for scraping.
-    let prom_builder = eryx_server::metrics::builder()?.with_http_listener(args.metrics_addr);
+    let prom_builder = eryx_server::metrics::builder(args.metrics_native_histograms)?
+        .with_http_listener(args.metrics_addr);
     prom_builder.install().map_err(|e| {
         format!(
             "failed to install prometheus metrics exporter on {}: {e}",
@@ -1265,6 +1273,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Native histograms are off unless asked for.
+    #[test]
+    fn native_histograms_are_opt_in() {
+        let args = Args::try_parse_from(["eryx-server"]).unwrap();
+        assert!(!args.metrics_native_histograms);
+        let args = Args::try_parse_from(["eryx-server", "--metrics-native-histograms"]).unwrap();
+        assert!(args.metrics_native_histograms);
+    }
 
     #[test]
     fn shell_command_flags_parse() {
