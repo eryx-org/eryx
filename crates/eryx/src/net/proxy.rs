@@ -724,13 +724,18 @@ impl Entry {
 const HANG_UP_POLL: Duration = Duration::from_millis(250);
 
 /// Resolves once `client` is gone: its connection reset, or, with
-/// `gone_on_eof`, its end closed. With nothing unread, `peek` waits for
-/// either. Once bytes are waiting (its request's body, or a pipelined
-/// request) they hide a close behind them from `peek`, which the socket's
-/// readiness still shows (and its pending error, a reset); and a
-/// half-closed client (EOF without
-/// `gone_on_eof`) is still there until it resets. Either way `peek` returns
-/// at once, so this looks again every [`HANG_UP_POLL`] rather than spin.
+/// `gone_on_eof`, its end closed.
+///
+/// - Nothing unread: `peek` waits, and sees a reset (an error) or a close
+///   (EOF) when it comes.
+/// - Bytes unread (its request's body, or a pipelined request): `peek`
+///   returns them and can't see past them, so the socket's pending error
+///   shows a reset and its readiness a close.
+/// - Half-closed (EOF without `gone_on_eof`): it's still there, waiting for
+///   its response, until it resets, which the pending error shows.
+///
+/// In the last two `peek` returns at once, so this looks again every
+/// [`HANG_UP_POLL`] rather than spin.
 async fn hung_up(client: &TcpStream, gone_on_eof: bool) {
     let mut byte = [0u8; 1];
     loop {
@@ -2318,6 +2323,9 @@ mod tests {
     /// the slot when it frees rather than a 503.
     #[tokio::test]
     async fn a_reset_behind_unread_bytes_frees_the_place() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
         let (port, cert, _) = upstream(false).await;
         let target = format!("api.test:{port}");
         let limited = Arc::new(proxy(
@@ -2352,6 +2360,13 @@ mod tests {
         drop(held);
         let (_next, status) = next.await.unwrap();
         assert!(status.contains(" 200 "), "{status}");
+        // Counted as a client that went, not a failure.
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"eryx_net_proxy_requests_total{result="abandoned"} 1"#),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(r#"result="io_error""#), "{rendered}");
     }
 
     /// A request is checked before it waits for a slot: one without the
