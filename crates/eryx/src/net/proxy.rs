@@ -579,6 +579,8 @@ enum ProxyError {
     /// connection, or a spent byte limit): the child was told, or the
     /// connection just ends, so nothing more to reply.
     Stopped,
+    /// The child hung up while it waited for a slot; nothing to reply.
+    Abandoned,
 }
 
 impl std::fmt::Display for ProxyError {
@@ -589,6 +591,7 @@ impl std::fmt::Display for ProxyError {
             Self::AuthRequired => f.write_str("this proxy needs the password in its URL"),
             Self::Io(e) => write!(f, "{e}"),
             Self::Stopped => f.write_str("refused mid-connection"),
+            Self::Abandoned => f.write_str("hung up while waiting for a connection"),
         }
     }
 }
@@ -630,7 +633,7 @@ impl ProxyError {
             }
             Self::Busy => "503 Service Unavailable",
             Self::Upstream(_) => "502 Bad Gateway",
-            Self::Io(_) | Self::Stopped => return None,
+            Self::Io(_) | Self::Stopped | Self::Abandoned => return None,
         };
         let mut body =
             crate::secrets::scrub_placeholders(&format!("eryx proxy: {self}\n"), &policy.secrets);
@@ -709,23 +712,42 @@ impl Entry {
                 count::deny(Denial::ConnectionLimit);
                 ProxyError::Busy
             }),
-            () = hung_up(client, gone_on_eof) => Err(ProxyError::Io(std::io::ErrorKind::ConnectionAborted.into())),
+            () = hung_up(client, gone_on_eof) => Err(ProxyError::Abandoned),
         };
         drop(places);
         admitted
     }
 }
 
+/// How often [`hung_up`] looks again while unread bytes (a request body
+/// arriving, say) hide whether the client is still there.
+const HANG_UP_POLL: Duration = Duration::from_millis(250);
+
 /// Resolves once `client` is gone: its connection reset, or, with
-/// `gone_on_eof`, its end closed. Its request head has been read, so until
-/// it's answered it sends nothing more unless it pipelines, and then this
-/// never resolves.
+/// `gone_on_eof`, its end closed. With nothing unread, `peek` waits for
+/// either. Once bytes are waiting (its request's body, or a pipelined
+/// request) they hide a close behind them from `peek`, which the socket's
+/// readiness still shows (and its pending error, a reset); and a
+/// half-closed client (EOF without
+/// `gone_on_eof`) is still there until it resets. Either way `peek` returns
+/// at once, so this looks again every [`HANG_UP_POLL`] rather than spin.
 async fn hung_up(client: &TcpStream, gone_on_eof: bool) {
     let mut byte = [0u8; 1];
-    match client.peek(&mut byte).await {
-        Err(_) => {}
-        Ok(0) if gone_on_eof => {}
-        Ok(_) => std::future::pending().await,
+    loop {
+        match client.peek(&mut byte).await {
+            Err(_) => return,
+            Ok(0) if gone_on_eof => return,
+            Ok(_) => {}
+        }
+        // A reset leaves unread bytes readable, but sets the socket's error.
+        if !matches!(client.take_error(), Ok(None)) {
+            return;
+        }
+        match client.ready(tokio::io::Interest::READABLE).await {
+            Err(_) => return,
+            Ok(ready) if ready.is_read_closed() && gone_on_eof => return,
+            Ok(_) => tokio::time::sleep(HANG_UP_POLL).await,
+        }
     }
 }
 
@@ -749,6 +771,7 @@ async fn serve(shared: &Shared, mut client: TcpStream) -> Result<(), ProxyError>
         Err(ProxyError::Upstream(_)) => "upstream_error",
         Err(ProxyError::Io(_)) => "io_error",
         Err(ProxyError::Stopped) => "refused",
+        Err(ProxyError::Abandoned) => "abandoned",
     });
     if let Err(e) = &result
         && let Some(response) = e.response(&shared.policy)
@@ -814,7 +837,10 @@ async fn route(shared: &Shared, client: &mut TcpStream, entry: Entry) -> Result<
     };
     // A plain HTTP client may half-close once it's sent its request, and
     // still wait for the response, so its end closing doesn't mean it's
-    // gone.
+    // gone. Nor can it be told from one that closed because it gave up: the
+    // request is still sent once a slot frees, so a client that retries a
+    // request that isn't idempotent after a shorter timeout of its own can
+    // have it sent twice. A reset does mean it's gone.
     let _permits = admitted(shared, client, entry, false).await?;
     let upstream = shared
         .policy
@@ -833,7 +859,8 @@ async fn route(shared: &Shared, client: &mut TcpStream, entry: Entry) -> Result<
 
 /// `entry`'s shares, once the request has passed the checks that need no
 /// dial, so one that shouldn't get a slot is answered at once (a host the
-/// policy refuses is found only when dialling, so that one waits); and its
+/// policy refuses is found only when dialling, so that one waits, and gets
+/// a 503 if the wait runs out); and its
 /// byte limit again, which other connections may have spent meanwhile.
 async fn admitted(
     shared: &Shared,
@@ -2284,6 +2311,47 @@ mod tests {
         request.read_to_end(&mut response).await.unwrap();
         let response = String::from_utf8_lossy(&response);
         assert!(response.contains(" 200 OK"), "{response}");
+    }
+
+    /// A queued request whose body has started arriving is still seen to go
+    /// when its client resets: its place is freed for the next, which gets
+    /// the slot when it frees rather than a 503.
+    #[tokio::test]
+    async fn a_reset_behind_unread_bytes_frees_the_place() {
+        let (port, cert, _) = upstream(false).await;
+        let target = format!("api.test:{port}");
+        let limited = Arc::new(proxy(
+            quick(&cert).with_max_connections(1),
+            ChildNetwork::Inherit,
+            true,
+        ));
+        let (held, status) = connect_to(&limited, &target).await;
+        assert!(status.contains(" 200 "), "{status}");
+        let mut gone = TcpStream::connect(limited.addr()).await.unwrap();
+        gone.write_all(
+            format!(
+                "POST http://{target}/other HTTP/1.1\r\nHost: {target}\r\nContent-Length: 10\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        // Once its head is read and it's queued, some of its body arrives.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        gone.write_all(b"12345").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        gone.set_zero_linger().unwrap();
+        drop(gone);
+        // More than one look at the socket, so it's seen to have gone.
+        tokio::time::sleep(HANG_UP_POLL * 3).await;
+        let next = {
+            let (limited, target) = (Arc::clone(&limited), target.clone());
+            tokio::spawn(async move { connect_to(&limited, &target).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(held);
+        let (_next, status) = next.await.unwrap();
+        assert!(status.contains(" 200 "), "{status}");
     }
 
     /// A request is checked before it waits for a slot: one without the

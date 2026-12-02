@@ -191,6 +191,7 @@ mod tests {
             r#"eryx_net_bytes_total{direction="received"} 0"#,
             r#"eryx_net_denied_total{reason="host_not_allowed"} 0"#,
             r#"eryx_net_proxy_requests_total{result="refused"} 0"#,
+            r#"eryx_net_proxy_requests_total{result="abandoned"} 0"#,
             r#"eryx_execution_duration_seconds_bucket{le="0.25"} 1"#,
         ] {
             assert!(

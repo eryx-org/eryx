@@ -61,7 +61,7 @@ The default `NetConfig` has sensible security defaults:
 
 | Setting | Default Value | Description |
 |---------|---------------|-------------|
-| `max_connections` | 10 | Maximum simultaneous connections, the guest's and its commands' together. A command's connection past it waits up to `connect_timeout_ms` for one to close (and then connects under its own `connect_timeout_ms`), then gets a `503` from the proxy; at most as many wait as the limit, and one past those gets the `503` at once. A request the proxy refuses for another reason (no password, a bad target) is answered at once. The guest's own connections fail at once |
+| `max_connections` | 10 | Maximum simultaneous connections, the guest's and its commands' together. A command's connection past it waits up to `connect_timeout_ms` for one to close (and then connects under its own `connect_timeout_ms`), then gets a `503` from the proxy; at most as many wait as the limit, and one past those gets the `503` at once. A request the proxy refuses before dialling (no password, a malformed target) is answered at once; a host the policy blocks is only refused when dialled, so that request waits in the queue too, and gets the `503` if the wait runs out. A queued plain HTTP request whose client closes is still sent once a slot frees, since a close can't be told from a half-close (a client that retries a non-idempotent request after a shorter timeout of its own can have it sent twice); a reset, or a CONNECT client closing, gives its place up. The guest's own connections fail at once |
 | `connect_timeout_ms` | 30,000 | Connection timeout (30 seconds) |
 | `io_timeout_ms` | 60,000 | Read/write timeout (60 seconds) |
 | `allow_all_hosts` | `false` | When true, all non-blocked hosts are allowed |
