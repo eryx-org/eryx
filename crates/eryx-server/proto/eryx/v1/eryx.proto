@@ -344,7 +344,9 @@ message Mount {
   // Only the code's own use counts, wherever it was answered from (the
   // run's cache, a listing's inline content, a fetched block): not the
   // server's lookups to place the code's writes, nor what the code reads
-  // back from them. The server's --max-mount-access-entries bounds the
+  // back from them. A path the code creates or writes where the client has
+  // nothing is KIND_MISSING, as the change relies on it not being there.
+  // The server's --max-mount-access-entries bounds the
   // paths reported per run, across its mounts; past it,
   // ExecuteResult.fs_accesses_truncated is set and the client must treat
   // everything it served as used.
@@ -371,7 +373,8 @@ message FsAccess {
   // How the code used the path, weakest first; the strongest wins.
   enum Kind {
     KIND_UNSPECIFIED = 0;
-    // Looked up and not found. Only if the code never saw it exist.
+    // Looked up and not found, or created where the client had nothing.
+    // Only if the code never saw it exist on the client.
     KIND_MISSING = 1;
     // Used its metadata (kind, size, modification time): a stat or an
     // existence check, including those an open makes.

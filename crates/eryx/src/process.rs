@@ -1554,9 +1554,11 @@ impl Spawner {
             eryx_vfs::HybridVfsCtx<eryx_vfs::ArcStorage>,
         >,
     ) -> Result<Prepared, ProcessError> {
+        let spawned = std::time::Instant::now();
         let name = cmd.clone();
         let registered = self.commands.get(&cmd).is_some();
         self.prepare_uncounted(
+            spawned,
             cmd,
             args,
             env,
@@ -1571,6 +1573,7 @@ impl Spawner {
     /// slot and pipes, and its argv and env charged to the budget.
     fn prepare_uncounted(
         &self,
+        spawned: std::time::Instant,
         cmd: String,
         args: Vec<String>,
         mut env: Vec<(String, String)>,
@@ -1709,6 +1712,7 @@ impl Spawner {
         let (stdout_tx, stdout_rx) = pipe::pipe(PIPE_CAPACITY);
         let (stderr_tx, stderr_rx) = pipe::pipe(PIPE_CAPACITY);
         let run = ChildRun {
+            spawned,
             pre: command.pre,
             argv,
             env,
@@ -2521,6 +2525,8 @@ pub struct ChildProcess {
 
 /// What `wait` runs a child with, taken out of its handle.
 struct ChildRun {
+    /// When it was spawned, for `eryx_command_duration_seconds`.
+    spawned: std::time::Instant,
     pre: Pre,
     argv: Vec<String>,
     env: Vec<(String, String)>,
@@ -2632,7 +2638,7 @@ impl ChildRun {
     /// Run the child to completion, returning its exit code and the fuel it
     /// burned, and count how it ended (`killed` if it's dropped first).
     async fn run(self) -> (Result<i32, String>, u64) {
-        let mut counted = count::Run::new(&self.argv[0]);
+        let mut counted = count::Run::new(&self.argv[0], self.spawned);
         let (code, fuel_used, outcome) = self.run_uncounted().await;
         counted.outcome = outcome;
         (code, fuel_used)
@@ -4072,6 +4078,7 @@ pub(crate) mod tests {
         stderr: pipe::Writer,
     ) -> ChildRun {
         ChildRun {
+            spawned: std::time::Instant::now(),
             pre: command.pre.clone(),
             argv: argv.iter().map(|&a| a.to_owned()).collect(),
             env: vec![],
@@ -4172,12 +4179,28 @@ pub(crate) mod tests {
             "memory_limit",
             "killed",
         ] {
-            let series = format!(r#"eryx_commands_total{{command="tc",outcome="{outcome}"}} 1"#);
-            assert!(
-                rendered.contains(&series),
-                "missing {series} in:\n{rendered}"
-            );
+            let labels = format!(r#"{{command="tc",outcome="{outcome}"}}"#);
+            for series in [
+                format!("eryx_commands_total{labels} 1"),
+                format!("eryx_command_duration_seconds_count{labels} 1"),
+            ] {
+                assert!(
+                    rendered.contains(&series),
+                    "missing {series} in:\n{rendered}"
+                );
+            }
         }
+        // Wall time from spawn: the spinning run lasted until it was dropped.
+        let killed = rendered
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(
+                    r#"eryx_command_duration_seconds_sum{command="tc",outcome="killed"} "#,
+                )
+            })
+            .and_then(|sum| sum.parse::<f64>().ok())
+            .unwrap();
+        assert!(killed >= 0.05, "{killed}");
     }
 
     /// Running reuses the command's `CommandPre`: nothing is compiled or
