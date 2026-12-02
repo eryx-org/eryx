@@ -1558,6 +1558,7 @@ impl Spawner {
         let name = cmd.clone();
         let registered = self.commands.get(&cmd).is_some();
         self.prepare_uncounted(
+            spawned,
             cmd,
             args,
             env,
@@ -1565,13 +1566,14 @@ impl Spawner {
             #[cfg(any(feature = "unstable-vfs", feature = "shell"))]
             vfs,
         )
-        .inspect_err(|e| count::refused(&name, registered, e, spawned))
+        .inspect_err(|e| count::refused(&name, registered, e))
     }
 
     /// Set up a child running `cmd`: its command, environment, proxy, live
     /// slot and pipes, and its argv and env charged to the budget.
     fn prepare_uncounted(
         &self,
+        spawned: std::time::Instant,
         cmd: String,
         args: Vec<String>,
         mut env: Vec<(String, String)>,
@@ -1710,7 +1712,7 @@ impl Spawner {
         let (stdout_tx, stdout_rx) = pipe::pipe(PIPE_CAPACITY);
         let (stderr_tx, stderr_rx) = pipe::pipe(PIPE_CAPACITY);
         let run = ChildRun {
-            spawned: std::time::Instant::now(),
+            spawned,
             pre: command.pre,
             argv,
             env,
