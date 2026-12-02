@@ -1815,6 +1815,73 @@ cat /tmp/c/.git/config; env; git config --list
     }
 }
 
+/// git clones a repository whose pack is over the masker's 1 MiB hold
+/// limit, with a credential the proxy masks out of responses: the pack's
+/// response goes to git close-delimited, which git reads whole.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ERYX_TEST_GIT_WASM (git with HTTPS) and the host's git"]
+async fn git_clones_a_pack_too_long_to_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let repos = git_repos(dir.path());
+    // 2 MiB that doesn't compress, so the pack is longer than that.
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    let big: Vec<u8> = (0..2 << 20)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    let work = dir.path().join("work");
+    std::fs::write(work.join("big.bin"), &big).unwrap();
+    for args in [
+        &["add", "big.bin"][..],
+        &["commit", "-q", "-m", "big"],
+        &[
+            "push",
+            "-q",
+            repos.join("repo.git").to_str().unwrap(),
+            "feature",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    let port = git_server(repos).await;
+    let sandbox = Sandbox::embedded()
+        .shell()
+        .with_command("git", git_cmd())
+        .with_network(git_test_network())
+        .with_child_network(ChildNetwork::Inherit)
+        .with_credential(
+            eryx::Credential::basic("x-access-token", REAL)
+                .for_hosts(["git.test"])
+                .for_commands(["git"])
+                .allow_plaintext(),
+        )
+        .build()
+        .unwrap();
+    let out = run(
+        &sandbox,
+        &format!(
+            "export HOME=/tmp\ncd /tmp\n\
+             git clone -q -b feature http://git.test:{port}/repo.git c && wc -c < c/big.bin\n\
+             git -C c fetch -q origin main && echo fetched\n"
+        ),
+    )
+    .await;
+    assert!(
+        out.starts_with(&format!("{}\nfetched\n", big.len())),
+        "{out}"
+    );
+}
+
 /// A network reaching the local git server as `git.test`.
 fn git_test_network() -> NetConfig {
     NetConfig::default()
