@@ -30,20 +30,29 @@ pub(crate) fn path_str(p: &Path) -> Result<String> {
         .with_context(|| format!("path is not valid UTF-8: {}", p.display()))
 }
 
-/// Compile `src/cwd_from_pwd.rs`'s constructor to a `wasm32-wasip2`
-/// object in `output_dir`, for the C and Rust lanes to link into every
-/// component (#978).
-pub(crate) fn cwd_from_pwd_obj(output_dir: &Path) -> Result<String> {
+/// The Rust target the C lane and, by default, the Rust lane build for.
+pub(crate) const WASIP2: &str = "wasm32-wasip2";
+
+/// Compile `src/cwd_from_pwd.rs`'s constructor to an object for `target`
+/// in `output_dir`, for the C and Rust lanes to link into every component
+/// (#978).
+pub(crate) fn cwd_from_pwd_obj(output_dir: &Path, target: &str) -> Result<String> {
     rust_obj(
         output_dir,
         "cwd_from_pwd",
         include_str!("../cwd_from_pwd.rs"),
+        target,
     )
 }
 
 /// Compile the `#![no_std]` Rust `source` to `<output_dir>/<name>.o` for
-/// `wasm32-wasip2`. Built with `rustc`, which the C and Rust lanes both have.
-pub(crate) fn rust_obj(output_dir: &Path, name: &str, source: &str) -> Result<String> {
+/// `target`. Built with `rustc`, which the C and Rust lanes both have.
+pub(crate) fn rust_obj(
+    output_dir: &Path,
+    name: &str,
+    source: &str,
+    target: &str,
+) -> Result<String> {
     let source_path = output_dir.join(format!("{name}.rs"));
     std::fs::write(&source_path, source)
         .with_context(|| format!("writing {}", source_path.display()))?;
@@ -55,7 +64,7 @@ pub(crate) fn rust_obj(output_dir: &Path, name: &str, source: &str) -> Result<St
             "--edition",
             "2024",
             "--target",
-            "wasm32-wasip2",
+            target,
             "--crate-type",
             "lib",
             "--emit",
@@ -68,7 +77,9 @@ pub(crate) fn rust_obj(output_dir: &Path, name: &str, source: &str) -> Result<St
         output_dir,
         &[],
     )
-    .with_context(|| format!("building {name}.o needs the wasm32-wasip2 Rust target (`rustup target add wasm32-wasip2`)"))?;
+    .with_context(|| {
+        format!("building {name}.o needs the {target} Rust target (`rustup target add {target}`)")
+    })?;
     Ok(obj)
 }
 
