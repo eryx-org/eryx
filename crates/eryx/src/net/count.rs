@@ -27,8 +27,9 @@ const CONNECT_FAILURES: [&str; 6] = [
     "io",
     "tls_handshake",
 ];
-/// The child proxy's `result`s: `ok`, or the error it answered with.
-pub(super) const PROXY_RESULTS: [&str; 7] = [
+/// The child proxy's `result`s: `ok`, the error it answered with, or
+/// `abandoned` for a child that hung up while it waited for a slot.
+pub(super) const PROXY_RESULTS: [&str; 8] = [
     "ok",
     "bad_request",
     "refused",
@@ -36,6 +37,7 @@ pub(super) const PROXY_RESULTS: [&str; 7] = [
     "busy",
     "upstream_error",
     "io_error",
+    "abandoned",
 ];
 
 /// Why the policy refused a connection or a request: the `reason` label.
