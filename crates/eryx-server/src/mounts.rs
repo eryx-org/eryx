@@ -733,6 +733,15 @@ enum Rejection {
 }
 
 impl Rejection {
+    const ALL: [Rejection; 6] = [
+        Rejection::BadName,
+        Rejection::BadContent,
+        Rejection::NotADirectory,
+        Rejection::Duplicate,
+        Rejection::TooManyEntries,
+        Rejection::ListingBytes,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             Rejection::BadName => "bad_name",
@@ -915,7 +924,12 @@ impl Remote {
             fs_request::Op::Read(_) => "read",
         };
         // A child of the guest's operation, whose context the client gets
-        let span = tracing::info_span!("fs_request", op = kind, error = tracing::field::Empty);
+        let span = tracing::info_span!(
+            "fs_request",
+            op = kind,
+            error = tracing::field::Empty,
+            otel.status_description = tracing::field::Empty,
+        );
         let trace_context = {
             let cx = span.context();
             let mut fields = HashMap::new();
@@ -975,6 +989,11 @@ impl Remote {
         .inspect(move |answer| {
             if let Err(failure) = answer {
                 request_span.record("error", tracing::field::debug(failure));
+                // The client's answers (not found, ...) are results; the
+                // request itself failing is an error
+                if matches!(failure, Failure::Other(_)) {
+                    request_span.record("otel.status_description", "fs request failed");
+                }
             }
         })
         .instrument(span)
@@ -986,8 +1005,34 @@ fn gone() -> Failure {
     Failure::Other("the client can no longer answer".to_string())
 }
 
+/// The `limit` label values of `eryx_mount_limit_hits_total`, one per
+/// `MountLimits` field that refuses operations
+const LIMITS: [&str; 6] = [
+    "ops",
+    "transfer_bytes",
+    "dir_entries",
+    "listing_bytes",
+    "write_bytes",
+    "cache_bytes",
+];
+
+/// Register the mounts' counters whose labels are known up front at zero
+/// (see [`crate::metrics::register_zero`])
+pub(crate) fn register_zero() {
+    for limit in LIMITS {
+        metrics::counter!("eryx_mount_limit_hits_total", "limit" => limit).increment(0);
+    }
+    for rejection in Rejection::ALL {
+        metrics::counter!("eryx_mount_nested_listings_rejected_total", "reason" => rejection.label())
+            .increment(0);
+    }
+    metrics::counter!("eryx_mount_access_reports_truncated_total").increment(0);
+}
+
 /// Count an operation refused at one of the `MountLimits`, by a fixed name
+/// from [`LIMITS`]
 fn limit_hit(limit: &'static str) {
+    debug_assert!(LIMITS.contains(&limit), "unregistered limit {limit}");
     metrics::counter!("eryx_mount_limit_hits_total", "limit" => limit).increment(1);
 }
 

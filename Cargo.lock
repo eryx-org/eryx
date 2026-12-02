@@ -1122,6 +1122,8 @@ dependencies = [
  "http",
  "ipnet",
  "libc",
+ "metrics",
+ "metrics-exporter-prometheus",
  "rand 0.10.4",
  "rcgen",
  "regex",

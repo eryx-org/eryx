@@ -34,6 +34,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
+use super::count::{self, Denial};
 use super::credential::Credential;
 use super::policy::{NetPolicy, RequestFramer, ResponseMasker};
 use super::{
@@ -533,6 +534,7 @@ impl Shared {
             .filter_map(|b| b.bytes().max())
             .min()
             .unwrap_or_default();
+        count::deny(Denial::ByteLimit);
         ProxyError::Refused(format!(
             "network limit reached: {max} bytes sent and received"
         ))
@@ -571,8 +573,12 @@ enum ProxyError {
     Busy,
     /// Reaching the upstream failed (502).
     Upstream(String),
-    /// The child's side failed; nothing to reply.
+    /// Reading or writing failed, on either side; nothing to reply.
     Io(std::io::Error),
+    /// Refused after the response started (a later request on the
+    /// connection, or a spent byte limit): the child was told, or the
+    /// connection just ends, so nothing more to reply.
+    Stopped,
 }
 
 impl std::fmt::Display for ProxyError {
@@ -582,6 +588,7 @@ impl std::fmt::Display for ProxyError {
             Self::Busy => f.write_str("too many proxied connections"),
             Self::AuthRequired => f.write_str("this proxy needs the password in its URL"),
             Self::Io(e) => write!(f, "{e}"),
+            Self::Stopped => f.write_str("refused mid-connection"),
         }
     }
 }
@@ -623,7 +630,7 @@ impl ProxyError {
             }
             Self::Busy => "503 Service Unavailable",
             Self::Upstream(_) => "502 Bad Gateway",
-            Self::Io(_) => return None,
+            Self::Io(_) | Self::Stopped => return None,
         };
         let mut body =
             crate::secrets::scrub_placeholders(&format!("eryx proxy: {self}\n"), &policy.secrets);
@@ -677,8 +684,22 @@ async fn admit(shared: &Shared) -> Option<Vec<Option<tokio::sync::OwnedSemaphore
 async fn serve(shared: &Shared, mut client: TcpStream) -> Result<(), ProxyError> {
     let result = match admit(shared).await {
         Some(_permits) => route(shared, &mut client).await,
-        None => Err(ProxyError::Busy),
+        // Refused for the limit: no place to wait, or the wait ran out.
+        None => {
+            count::deny(Denial::ConnectionLimit);
+            Err(ProxyError::Busy)
+        }
     };
+    count::proxied(match &result {
+        Ok(()) => "ok",
+        Err(ProxyError::BadRequest(_)) => "bad_request",
+        Err(ProxyError::Refused(_)) => "refused",
+        Err(ProxyError::AuthRequired) => "auth_required",
+        Err(ProxyError::Busy) => "busy",
+        Err(ProxyError::Upstream(_)) => "upstream_error",
+        Err(ProxyError::Io(_)) => "io_error",
+        Err(ProxyError::Stopped) => "refused",
+    });
     if let Err(e) = &result
         && let Some(response) = e.response(&shared.policy)
     {
@@ -767,11 +788,13 @@ async fn connect(
 
     if shared.allow_tunnels {
         if policy.has_http_rules(host, port) {
+            count::deny(Denial::TunnelRefused);
             return Err(ProxyError::Refused(format!(
                 "{host} has HTTP rules, so it can't be tunnelled"
             )));
         }
         if shared.credentials.iter().any(|c| c.for_host(host, port)) {
+            count::deny(Denial::TunnelRefused);
             return Err(ProxyError::Refused(format!(
                 "{host} has a credential, so it can't be tunnelled"
             )));
@@ -779,7 +802,9 @@ async fn connect(
         client
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
-        splice(shared, client, upstream.into_stream()).await;
+        if splice(shared, client, upstream.into_stream()).await {
+            return Err(limit_spent());
+        }
         return Ok(());
     }
 
@@ -888,7 +913,7 @@ where
         let cap = shared.read_cap();
         if cap == 0 {
             let _ = child_w.shutdown().await;
-            return Ok(());
+            return Err(limit_spent());
         }
         tokio::select! {
             n = child_r.read(&mut buf[..cap]), if !child_done => {
@@ -900,7 +925,7 @@ where
                 }
                 if !shared.take_sent(n) {
                     let _ = child_w.shutdown().await;
-                    return Ok(());
+                    return Err(limit_spent());
                 }
                 match framer.frame(&buf[..n]) {
                     // Not refunded if it fails: some of it may have gone.
@@ -911,7 +936,7 @@ where
                             let _ = child_w.write_all(&response).await;
                         }
                         let _ = child_w.shutdown().await;
-                        return Ok(());
+                        return Err(ProxyError::Stopped);
                     }
                 }
             }
@@ -925,17 +950,24 @@ where
                 child_w.write_all(&data[..granted]).await?;
                 if granted < data.len() {
                     let _ = child_w.shutdown().await;
-                    return Ok(());
+                    return Err(limit_spent());
                 }
             }
         }
     }
 }
 
+/// A connection ended mid-stream by its spent byte limit, counted.
+fn limit_spent() -> ProxyError {
+    count::deny(Denial::ByteLimit);
+    ProxyError::Stopped
+}
+
 /// Copy bytes both ways between the `child` and its `upstream`, charging
 /// them to the byte limits, until either side closes, the limits are spent,
-/// or neither sends anything for the I/O timeout.
-async fn splice<A, B>(shared: &Shared, child: A, upstream: B)
+/// or neither sends anything for the I/O timeout. True if the limits ended
+/// it.
+async fn splice<A, B>(shared: &Shared, child: A, upstream: B) -> bool
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -946,33 +978,34 @@ where
     let mut b_buf = vec![0u8; BUF_LEN];
     loop {
         let cap = shared.read_cap();
+        // `Some(more)`, or `None` once the limits are spent.
         let step = tokio::time::timeout(shared.io_timeout, async {
             if cap == 0 {
-                return false;
+                return None;
             }
             tokio::select! {
                 n = a_r.read(&mut a_buf[..cap]) => match n {
+                    Ok(n) if n > 0 && !shared.take_sent(n) => None,
                     // Not refunded if the write fails: some of it may
                     // have gone.
-                    Ok(n) if n > 0 && shared.take_sent(n) => {
-                        b_w.write_all(&a_buf[..n]).await.is_ok()
-                    }
-                    _ => false,
+                    Ok(n) if n > 0 => Some(b_w.write_all(&a_buf[..n]).await.is_ok()),
+                    _ => Some(false),
                 },
                 n = b_r.read(&mut b_buf[..cap]) => match n {
                     Ok(n) if n > 0 => {
                         let granted = shared.take_received(n);
-                        a_w.write_all(&b_buf[..granted]).await.is_ok() && granted == n
+                        let written = a_w.write_all(&b_buf[..granted]).await.is_ok();
+                        if written && granted < n { None } else { Some(written) }
                     }
-                    _ => false,
+                    _ => Some(false),
                 },
             }
         })
         .await;
-        if !matches!(step, Ok(true)) {
+        if !matches!(step, Ok(Some(true))) {
             let _ = a_w.shutdown().await;
             let _ = b_w.shutdown().await;
-            return;
+            return matches!(step, Ok(None));
         }
     }
 }
@@ -1367,6 +1400,36 @@ mod tests {
         let proxy = super::tests::proxy(blocked, ChildNetwork::Inherit, false);
         let (_, status) = connect_to(&proxy, &format!("api.test:{port}")).await;
         assert!(status.contains(" 403 "), "{status}");
+    }
+
+    /// The proxy's requests are counted by result, and its refusals by
+    /// reason, never by host.
+    #[tokio::test]
+    async fn proxied_requests_and_refusals_are_counted() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (port, cert, _) = upstream(false).await;
+        let proxy = proxy(config(&cert), ChildNetwork::Inherit, false);
+        let (_, status) = connect_to(&proxy, &format!("evil.test:{port}")).await;
+        assert!(status.contains(" 403 "), "{status}");
+        let ruled = config(&cert).allow_http(crate::net::HttpRule::new("api.test"));
+        let proxy = super::tests::proxy(ruled, ChildNetwork::Inherit, true);
+        let (_, status) = connect_to(&proxy, &format!("api.test:{port}")).await;
+        assert!(status.contains(" 403 "), "{status}");
+
+        let rendered = handle.render();
+        for series in [
+            r#"eryx_net_proxy_requests_total{result="refused"} 2"#,
+            r#"eryx_net_denied_total{reason="host_not_allowed"} 1"#,
+            r#"eryx_net_denied_total{reason="tunnel_refused"} 1"#,
+        ] {
+            assert!(
+                rendered.contains(series),
+                "missing {series} in:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("evil.test"), "{rendered}");
     }
 
     /// Inside a CONNECT, only HTTP/1.1 requests for that host go through.

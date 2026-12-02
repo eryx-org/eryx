@@ -33,6 +33,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use super::count::{self, Denial, refuse};
 use super::credential::Credential;
 use super::response::{self, CARRY_GRACE, CLOSED, RequestKind, SentRequest, UNSOLICITED};
 use super::{
@@ -173,7 +174,10 @@ impl NetPolicy {
         // Check blocked first (always enforced).
         for pattern in &self.config.blocked_hosts {
             if host_matches_pattern(host, port, pattern) {
-                return Err(TcpError::NotPermitted(format!("host '{host}' is blocked")));
+                return Err(refuse(
+                    Denial::HostBlocked,
+                    format!("host '{host}' is blocked"),
+                ));
             }
         }
 
@@ -186,9 +190,10 @@ impl NetPolicy {
                 .iter()
                 .any(|p| host_matches_pattern(host, port, p))
         {
-            return Err(TcpError::NotPermitted(format!(
-                "host '{host}' port {port} not in allowed list"
-            )));
+            return Err(refuse(
+                Denial::HostNotAllowed,
+                format!("host '{host}' port {port} not in allowed list"),
+            ));
         }
 
         match &self.parent {
@@ -261,9 +266,10 @@ impl NetPolicy {
             // The address stays in the host's logs: telling the guest would let
             // it map internal DNS names to addresses.
             tracing::debug!(host, addr = %blocked[0].ip(), "host resolves to a blocked network");
-            return Err(TcpError::NotPermitted(format!(
-                "host '{host}' resolves to a blocked network"
-            )));
+            return Err(refuse(
+                Denial::BlockedNetwork,
+                format!("host '{host}' resolves to a blocked network"),
+            ));
         }
         Ok(allowed)
     }
@@ -274,6 +280,17 @@ impl NetPolicy {
     /// pass the network checks, so a DNS answer can't change between the
     /// check and the dial. Resolving and connecting each get `timeout`.
     pub(crate) async fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<CheckedTcp, TcpError> {
+        let connected = self.connect_uncounted(host, port, timeout).await;
+        count::dialled(&connected);
+        connected
+    }
+
+    async fn connect_uncounted(
         &self,
         host: &str,
         port: u16,
@@ -310,11 +327,23 @@ impl NetPolicy {
         server_name: &str,
         timeout: Duration,
     ) -> Result<TlsStream<TcpStream>, TlsError> {
+        let connected = self.tls_connect_uncounted(tcp, server_name, timeout).await;
+        count::handshaken(&connected);
+        connected
+    }
+
+    async fn tls_connect_uncounted(
+        &self,
+        tcp: CheckedTcp,
+        server_name: &str,
+        timeout: Duration,
+    ) -> Result<TlsStream<TcpStream>, TlsError> {
         let CheckedTcp { stream: tcp, host } = tcp;
         if !same_host(&host, server_name) {
-            return Err(TlsError::Tcp(TcpError::NotPermitted(format!(
-                "TLS hostname '{server_name}' does not match the connected host"
-            ))));
+            return Err(TlsError::Tcp(refuse(
+                Denial::TlsNameMismatch,
+                format!("TLS hostname '{server_name}' does not match the connected host"),
+            )));
         }
 
         let connector = TlsConnector::from(self.tls_config.clone());
@@ -408,21 +437,26 @@ impl NetPolicy {
         http_only: bool,
     ) -> Result<Option<bool>, TcpError> {
         if state.buffer.starts_with(b"\r") || state.buffer.starts_with(b"\n") {
-            return Err(TcpError::NotPermitted(
+            return Err(refuse(
+                Denial::MalformedHttp,
                 "HTTP request starts with an empty line".into(),
             ));
         }
         match request_start(&state.buffer) {
-            Some(false) if http_only => Err(TcpError::NotPermitted(format!(
-                "only HTTP/1.1 requests may be sent to {host}"
-            ))),
+            Some(false) if http_only => Err(refuse(
+                Denial::NotHttp,
+                format!("only HTTP/1.1 requests may be sent to {host}"),
+            )),
             Some(false)
                 if self.any_http_rules() && (state.started || self.has_http_rules(host, port)) =>
             {
-                Err(TcpError::NotPermitted(format!(
-                    "only HTTP/1.1 requests may be sent on this connection to {host} \
+                Err(refuse(
+                    Denial::NotHttp,
+                    format!(
+                        "only HTTP/1.1 requests may be sent on this connection to {host} \
                      (HTTP rules are set)"
-                )))
+                    ),
+                ))
             }
             Some(false) => {
                 state.raw = true;
@@ -430,9 +464,12 @@ impl NetPolicy {
             }
             // Refused now, not once the headers end: an HTTP/0.9 request
             // has no headers.
-            Some(true) if request_line(&String::from_utf8_lossy(&state.buffer)).is_none() => Err(
-                TcpError::NotPermitted("malformed HTTP/1.x request line".into()),
-            ),
+            Some(true) if request_line(&String::from_utf8_lossy(&state.buffer)).is_none() => {
+                Err(refuse(
+                    Denial::MalformedHttp,
+                    "malformed HTTP/1.x request line".into(),
+                ))
+            }
             other => Ok(other),
         }
     }
@@ -450,7 +487,7 @@ impl NetPolicy {
     ) -> Result<(), TcpError> {
         // `request_body` has checked that the headers are UTF-8.
         let text = String::from_utf8_lossy(headers);
-        let malformed = || TcpError::NotPermitted("malformed HTTP request line".into());
+        let malformed = || refuse(Denial::MalformedHttp, "malformed HTTP request line".into());
         let (method, target) = request_line(&text).ok_or_else(malformed)?;
         let named = request_authorities(&text).ok_or_else(malformed)?;
         // A server could route by either of two hosts that disagree.
@@ -460,21 +497,24 @@ impl NetPolicy {
                 .windows(2)
                 .all(|w| same_host(strip_port(w[0]), strip_port(w[1])))
         {
-            return Err(TcpError::NotPermitted(
+            return Err(refuse(
+                Denial::HostMismatch,
                 "HTTP request names more than one host".into(),
             ));
         }
         if http_only && !named.iter().all(|a| same_host(strip_port(a), host)) {
-            return Err(TcpError::NotPermitted(format!(
-                "HTTP request names a host other than {host}"
-            )));
+            return Err(refuse(
+                Denial::HostMismatch,
+                format!("HTTP request names a host other than {host}"),
+            ));
         }
         // A host with rules only gets requests naming itself: a server may
         // route by, or decode into the path, an authority the rules weren't
         // checked against (`http://..%2fsecret/public`, `Host: other`).
         if self.has_http_rules(host, port) && !named.iter().all(|a| same_host(strip_port(a), host))
         {
-            return Err(TcpError::NotPermitted(
+            return Err(refuse(
+                Denial::HostMismatch,
                 "HTTP request names a host other than the connection's, which has HTTP rules"
                     .into(),
             ));
@@ -484,7 +524,7 @@ impl NetPolicy {
                 policy
                     .config
                     .check_http_request_on_port(host, port, method, target)
-                    .map_err(TcpError::NotPermitted)?;
+                    .map_err(|m| refuse(Denial::HttpRuleDenied, m))?;
             }
         }
         Ok(())
@@ -505,7 +545,8 @@ impl NetPolicy {
         let names_target = request_authorities(&text)
             .is_some_and(|hosts| hosts.iter().all(|a| same_host(strip_port(a), target_host)));
         if !names_target && self.secrets.values().any(|s| text.contains(&s.placeholder)) {
-            return Err(TcpError::NotPermitted(
+            return Err(refuse(
+                Denial::SecretDenied,
                 "Secret not allowed: request names a different host than the connection".into(),
             ));
         }
@@ -540,7 +581,8 @@ impl NetPolicy {
                 // A placeholder inside `Basic` credentials isn't visible to the
                 // check above.
                 if !names_target && substituted_value != value {
-                    return Err(TcpError::NotPermitted(
+                    return Err(refuse(
+                        Denial::SecretDenied,
                         "Secret not allowed: request names a different host than the connection"
                             .into(),
                     ));
@@ -619,22 +661,25 @@ impl NetPolicy {
                 .any(|p| host_matches_pattern(target_host, port, p));
 
             if !host_allowed {
-                return Err(TcpError::NotPermitted(
+                return Err(refuse(
+                    Denial::SecretDenied,
                     "Secret not allowed for the target host".into(),
                 ));
             }
             if let Some(allowed) = &secret_config.header
                 && !allowed.eq_ignore_ascii_case(header)
             {
-                return Err(TcpError::NotPermitted(format!(
-                    "Secret not allowed in the {header} header"
-                )));
+                return Err(refuse(
+                    Denial::SecretDenied,
+                    format!("Secret not allowed in the {header} header"),
+                ));
             }
             if !request_matches_rules(&secret_config.http_rules, target_host, port, method, target)
             {
-                return Err(TcpError::NotPermitted(format!(
-                    "Secret not allowed for this request: {method} {target}"
-                )));
+                return Err(refuse(
+                    Denial::SecretDenied,
+                    format!("Secret not allowed for this request: {method} {target}"),
+                ));
             }
 
             // Substitute
@@ -773,6 +818,7 @@ impl RequestFramer {
     pub(crate) fn frame(&mut self, data: &[u8]) -> Result<Vec<u8>, TcpError> {
         let shared = Arc::clone(&self.state);
         let mut state = lock(&shared);
+        // Uncounted: the refusal that failed it was counted.
         if state.failed {
             return Err(TcpError::NotPermitted(
                 "an earlier write on this connection was refused".into(),
@@ -839,10 +885,13 @@ impl RequestFramer {
                     // proxy's, still gets nothing it can't check (as in
                     // `classify`).
                     if pos < input.len() && (http_only || policy.has_http_rules(host, port)) {
-                        return Err(TcpError::NotPermitted(format!(
-                            "only HTTP/1.1 requests may be sent on this connection to {host}, \
+                        return Err(refuse(
+                            Denial::NotHttp,
+                            format!(
+                                "only HTTP/1.1 requests may be sent on this connection to {host}, \
                              which spoke first"
-                        )));
+                            ),
+                        ));
                     }
                     out.extend_from_slice(&input[pos..]);
                     break;
@@ -852,7 +901,8 @@ impl RequestFramer {
                         break;
                     }
                     if checked {
-                        return Err(TcpError::NotPermitted(
+                        return Err(refuse(
+                            Denial::UpgradeRefused,
                             "nothing may follow a CONNECT or Upgrade request on this \
                              connection (HTTP rules are set, or it's proxied)"
                                 .into(),
@@ -891,9 +941,10 @@ impl RequestFramer {
                         }
                         None => {
                             if state.buffer.len() > MAX_HEADER_LEN {
-                                return Err(TcpError::NotPermitted(format!(
-                                    "HTTP request line exceeds {MAX_HEADER_LEN} bytes"
-                                )));
+                                return Err(refuse(
+                                    Denial::MalformedHttp,
+                                    format!("HTTP request line exceeds {MAX_HEADER_LEN} bytes"),
+                                ));
                             }
                             break;
                         }
@@ -902,9 +953,10 @@ impl RequestFramer {
                         find_header_end(&state.buffer[searched..]).map(|end| searched + end)
                     else {
                         if state.buffer.len() > MAX_HEADER_LEN {
-                            return Err(TcpError::NotPermitted(format!(
-                                "HTTP request headers exceed {MAX_HEADER_LEN} bytes"
-                            )));
+                            return Err(refuse(
+                                Denial::MalformedHttp,
+                                format!("HTTP request headers exceed {MAX_HEADER_LEN} bytes"),
+                            ));
                         }
                         break;
                     };
@@ -914,7 +966,8 @@ impl RequestFramer {
 
                     // Check for HTTP/2 (not supported with secrets)
                     if is_http2(&headers) {
-                        return Err(TcpError::NotPermitted(
+                        return Err(refuse(
+                            Denial::NotHttp,
                             "HTTP/2 is not supported here. Use HTTP/1.1.".into(),
                         ));
                     }
@@ -924,10 +977,13 @@ impl RequestFramer {
                     // neither: the server could send an earlier request's
                     // credential back in pieces.
                     if !self.credentials.is_empty() && switches_protocols(&headers) {
-                        return Err(TcpError::NotPermitted(format!(
-                            "CONNECT and Upgrade requests (WebSockets, say) can't be sent to \
+                        return Err(refuse(
+                            Denial::UpgradeRefused,
+                            format!(
+                                "CONNECT and Upgrade requests (WebSockets, say) can't be sent to \
                              {host}, which a credential is added for"
-                        )));
+                            ),
+                        ));
                     }
 
                     state.body = request_body(&headers)?;
@@ -1085,9 +1141,10 @@ fn inject_credentials(
                 continue;
             }
             if !credential.sends_over(over_tls) {
-                return Err(TcpError::NotPermitted(format!(
-                    "a credential for {host} is only sent over TLS: use https"
-                )));
+                return Err(refuse(
+                    Denial::CredentialNeedsTls,
+                    format!("a credential for {host} is only sent over TLS: use https"),
+                ));
             }
             applied.push(credential);
         }

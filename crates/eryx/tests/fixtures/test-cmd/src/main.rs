@@ -6,6 +6,8 @@
 //! - `env NAME`: print `$NAME`;
 //! - `cat PATH`, `write PATH TEXT`: read or write a file;
 //! - `exit N`: exit with status `N`, after printing `bye` to stderr;
+//! - `trap`: trap (`unreachable`);
+//! - `oom MIB`: allocate MIB MiB, trapping if it can't;
 //! - `spin`: loop forever;
 //! - `yes`: print `y` lines until stdout is closed (`lines`: one write
 //!   each);
@@ -307,6 +309,12 @@ fn main() {
         ["spin"] => loop {
             std::hint::spin_loop();
         },
+        ["trap"] => std::arch::wasm32::unreachable(),
+        ["oom", mib] => {
+            let held = vec![1u8; mib.parse::<usize>().unwrap_or(0) << 20];
+            std::hint::black_box(&held);
+            Ok(String::new())
+        }
         ["exit", code] => {
             eprintln!("bye");
             std::process::exit(code.parse().unwrap_or(2));
