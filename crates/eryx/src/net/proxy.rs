@@ -647,44 +647,86 @@ impl ProxyError {
     }
 }
 
-/// A connection's shares of every budget, to hold while it's open, or
-/// `None` when it's refused.
-///
-/// Children open connections in bursts (a CLI fanning out requests, each
-/// its own CONNECT), so one past a limit waits for another to close, as
-/// connecting would, up to the connect timeout. Only as many may wait as
-/// each budget allows connections: past that, or once the wait is up,
-/// it's refused, so waiting ones (which needn't still be open, or even be
-/// a child's) stay bounded. Budgets are taken narrowest first, the same
-/// order for every connection, so none waits on another in a cycle.
-async fn admit(shared: &Shared) -> Option<Vec<Option<tokio::sync::OwnedSemaphorePermit>>> {
+/// A connection's shares of every budget, held while it's open.
+type Permits = Vec<Option<tokio::sync::OwnedSemaphorePermit>>;
+
+/// How a connection got in: with its shares of every budget, or with a
+/// place to wait for them in. Every open connection holds one or the other,
+/// from the moment it's accepted, so open connections stay bounded however
+/// clients behave (they needn't be children: anything on the host can
+/// reach the proxy's port).
+enum Entry {
+    Admitted(Permits),
+    Queued(Permits),
+}
+
+/// A connection's way in: its shares, if they're free, or else a place in
+/// each budget's queue (as many as it has connections); `None` when there's
+/// no place either, for an immediate 503.
+fn enter(shared: &Shared) -> Option<Entry> {
     if let Ok(permits) = shared.budgets.iter().map(NetBudget::try_acquire).collect() {
-        return Some(permits);
+        return Some(Entry::Admitted(permits));
     }
-    let _places: Vec<_> = shared
+    shared
         .budgets
         .iter()
         .map(NetBudget::try_queue)
         .collect::<Result<_, _>>()
-        .ok()?;
-    tokio::time::timeout(shared.connect_timeout, async {
-        let mut permits = Vec::with_capacity(shared.budgets.len());
-        for budget in &shared.budgets {
-            permits.push(budget.acquire().await.ok()?);
-        }
-        Some(permits)
-    })
-    .await
-    .ok()
-    .flatten()
+        .ok()
+        .map(Entry::Queued)
+}
+
+impl Entry {
+    /// The connection's shares. A queued one waits for them, once its
+    /// request has been checked: children open connections in bursts (a CLI
+    /// fanning out requests, each its own CONNECT), so one past a limit
+    /// waits for another to close, as connecting would, up to the connect
+    /// timeout, and gives up its place if the child hangs up first. Budgets
+    /// are taken narrowest first, the same order for every connection, so
+    /// none waits on another in a cycle; one already taken is held while
+    /// the next is waited for, so a command's limit counts its waiting
+    /// connections too.
+    async fn admit(self, shared: &Shared, client: &TcpStream) -> Result<Permits, ProxyError> {
+        let places = match self {
+            Self::Admitted(permits) => return Ok(permits),
+            Self::Queued(places) => places,
+        };
+        let wait = tokio::time::timeout(shared.connect_timeout, async {
+            let mut permits = Vec::with_capacity(shared.budgets.len());
+            for budget in &shared.budgets {
+                permits.push(budget.acquire().await.ok()?);
+            }
+            Some(permits)
+        });
+        let admitted = tokio::select! {
+            permits = wait => permits.ok().flatten().ok_or_else(|| {
+                count::deny(Denial::ConnectionLimit);
+                ProxyError::Busy
+            }),
+            () = hung_up(client) => Err(ProxyError::Io(std::io::ErrorKind::ConnectionAborted.into())),
+        };
+        drop(places);
+        admitted
+    }
+}
+
+/// Resolves once `client` has closed its end of the connection. Its request
+/// head has been read, so until it's answered it sends nothing more unless
+/// it pipelines, and then this never resolves.
+async fn hung_up(client: &TcpStream) {
+    let mut byte = [0u8; 1];
+    match client.peek(&mut byte).await {
+        Ok(0) | Err(_) => {}
+        Ok(_) => std::future::pending().await,
+    }
 }
 
 /// Serve one connection from a child, replying with the error if it's
 /// refused before any response has started.
 async fn serve(shared: &Shared, mut client: TcpStream) -> Result<(), ProxyError> {
-    let result = match admit(shared).await {
-        Some(_permits) => route(shared, &mut client).await,
-        // Refused for the limit: no place to wait, or the wait ran out.
+    let result = match enter(shared) {
+        Some(entry) => route(shared, &mut client, entry).await,
+        // Refused for the limit, with no place to wait in.
         None => {
             count::deny(Denial::ConnectionLimit);
             Err(ProxyError::Busy)
@@ -710,7 +752,7 @@ async fn serve(shared: &Shared, mut client: TcpStream) -> Result<(), ProxyError>
 
 /// Read the first request's head and handle it as `CONNECT` or plain HTTP.
 /// Errors returned here are reported to the child in plain HTTP.
-async fn route(shared: &Shared, client: &mut TcpStream) -> Result<(), ProxyError> {
+async fn route(shared: &Shared, client: &mut TcpStream, entry: Entry) -> Result<(), ProxyError> {
     let (head, rest) = tokio::time::timeout(shared.io_timeout, read_head(client))
         .await
         .map_err(|_| ProxyError::BadRequest("timed out reading the request".into()))??;
@@ -735,6 +777,9 @@ async fn route(shared: &Shared, client: &mut TcpStream) -> Result<(), ProxyError
     if shared.read_cap() == 0 {
         return Err(shared.over_limit());
     }
+    // Only a request that passed those waits for a slot, so one that
+    // shouldn't get one is answered at once.
+    let _permits = entry.admit(shared, client).await?;
 
     if method == "CONNECT" {
         let (host, port) = split_authority(target)
@@ -1211,7 +1256,7 @@ mod tests {
     /// [`config`] with a short connect timeout, which is also how long a
     /// child's connection past the connection limit waits for a slot.
     fn quick(cert: &[u8]) -> NetConfig {
-        config(cert).with_connect_timeout(Duration::from_secs(1))
+        config(cert).with_connect_timeout(Duration::from_secs(2))
     }
 
     fn secrets() -> HashMap<String, SecretConfig> {
@@ -2159,10 +2204,49 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let (_, status) = connect_to(&limited, &target).await;
         assert!(status.contains(" 503 "), "{status}");
-        assert!(started.elapsed() < Duration::from_millis(900));
+        assert!(started.elapsed() < Duration::from_millis(1500));
         let status = waiting.await.unwrap();
         assert!(status.contains(" 503 "), "{status}");
-        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert!(started.elapsed() >= Duration::from_millis(1800));
+
+        // One that hangs up while it waits gives its place back: the next
+        // waits in it, and gets the slot when it frees.
+        let mut gone = TcpStream::connect(limited.addr()).await.unwrap();
+        gone.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(gone);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let next = {
+            let (limited, target) = (Arc::clone(&limited), target.clone());
+            tokio::spawn(async move { connect_to(&limited, &target).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(_held);
+        let (_next, status) = next.await.unwrap();
+        assert!(status.contains(" 200 "), "{status}");
+    }
+
+    /// A request is checked before it waits for a slot: one without the
+    /// proxy's password gets its 407 at once, even with the limit reached.
+    #[tokio::test]
+    async fn requests_are_checked_before_they_wait() {
+        let (port, cert, _) = upstream(true).await;
+        let target = format!("api.test:{port}");
+        let credential = Credential::bearer(TOKEN).for_hosts(["other.test"]);
+        let proxy = credential_proxy(
+            quick(&cert).with_max_connections(1),
+            std::slice::from_ref(&credential),
+            false,
+        );
+        let (held, status) = connect_authorized(&proxy, &target).await;
+        assert!(status.contains(" 200 "), "{status}");
+        let _held = tls(&proxy, held, "api.test").await;
+        let started = std::time::Instant::now();
+        let (_, status) = connect_to(&proxy, &target).await;
+        assert!(status.contains(" 407 "), "{status}");
+        assert!(started.elapsed() < Duration::from_millis(1500));
     }
 
     /// A narrowed limit holds across both of the children's proxies, below
