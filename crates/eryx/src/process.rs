@@ -3812,6 +3812,35 @@ pub(crate) mod tests {
         assert!(Command::from_component(&engine, &empty, 0).is_err());
     }
 
+    /// A command using the component model's threading builtins loads:
+    /// wasip3 commands built against wasi-libc's cooperative-threads sysroot
+    /// (`eryx-build`'s `[build] threads`) use them for `std::thread`, and
+    /// the engine refuses them unless its config turns them on.
+    #[test]
+    fn commands_using_threads_load() {
+        let wasm = wat::parse_str(
+            r#"(component
+                (core module $m
+                    (import "" "thread.index" (func $index (result i32)))
+                    (import "" "thread.yield" (func $yield (result i32)))
+                    (func (export "run") (result i32)
+                        (drop (call $index))
+                        (drop (call $yield))
+                        (i32.const 0)))
+                (core func $index (canon thread.index))
+                (core func $yield (canon thread.yield))
+                (core instance $i (instantiate $m (with "" (instance
+                    (export "thread.index" (func $index))
+                    (export "thread.yield" (func $yield))))))
+                (func $run (result (result)) (canon lift (core func $i "run")))
+                (instance $cli (export "run" (func $run)))
+                (export "wasi:cli/run@0.2.0" (instance $cli))
+            )"#,
+        )
+        .unwrap();
+        Command::from_bytes(&wasm).unwrap();
+    }
+
     /// A command importing what children don't get is refused at load with
     /// each such import named, and one exporting no `wasi:cli/run` is told
     /// it isn't a command; `inspect` reports every import.

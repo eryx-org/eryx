@@ -63,6 +63,7 @@ fn reference_config(level: CpuFeatureLevel) -> Config {
     config.wasm_component_model_async(true);
     // As eryx's engine (wasm features are part of the compiled bytes).
     config.wasm_component_model_more_async_builtins(true);
+    config.wasm_component_model_threading(true);
     config.epoch_interruption(true);
     config.consume_fuel(true);
     config.memory_init_cow(true);
@@ -238,6 +239,7 @@ mod aarch64 {
         config.wasm_component_model(true);
         config.wasm_component_model_async(true);
         config.wasm_component_model_more_async_builtins(true);
+        config.wasm_component_model_threading(true);
         config.epoch_interruption(true);
         config.consume_fuel(true);
         config.memory_init_cow(true);
