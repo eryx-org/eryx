@@ -716,6 +716,8 @@ grep -rn -C1 match d
 echo ==; cd d && grep -r match; cd ..
 echo ==; grep -o 'mat[a-z]*' d/sub/g
 grep match d; echo "dir=$?"
+printf 'match\0\n' > d/sub/bin.dat
+echo ==; grep -r --include='*.dat' match d 2>&1; grep -rI --exclude-dir=sub -c match d
 "#,
         )
         .await
@@ -723,7 +725,8 @@ grep match d; echo "dir=$?"
     assert_eq!(
         out.stdout_utf8().unwrap(),
         "d/f-2-b\nd/f:3:match1\nd/f-4-c\n--\nd/f-7-f\nd/f:8:match2\nd/f-9-g\n--\n\
-         d/sub/g:1:x match y\n==\nf:match1\nf:match2\nsub/g:x match y\n==\nmatch\ndir=2\n"
+         d/sub/g:1:x match y\n==\nf:match1\nf:match2\nsub/g:x match y\n==\nmatch\ndir=2\n\
+         ==\ngrep: d/sub/bin.dat: binary file matches\nd/f:2\n"
     );
 }
 

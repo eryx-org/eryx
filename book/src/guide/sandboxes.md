@@ -78,8 +78,9 @@ available on a Python builder, as are library preambles. JavaScript has
 which is also 0 for a shell script that succeeds). Besides bash's builtins,
 the shell has `grep` built in. Patterns are GNU basic regular expressions, as
 in grep (`a\|b`, `\(x\)`), and `-E` and `-F` work as usual. So do `-r` and
-`-R` (recursive), `-A`, `-B` and `-C` (context) and `-o`, printing as GNU grep
-does. Callbacks are commands (see
+`-R` (recursive, with `--include`, `--exclude` and `--exclude-dir`), `-A`,
+`-B` and `-C` (context), `-o`, and `-a` and `-I` for binary files, printing as
+GNU grep does. Callbacks are commands (see
 [Callbacks in the Shell](./callbacks.md#callbacks-in-the-shell)).
 
 `sh` and `bash` run a nested shell in the same guest: `bash -c 'CMD' [NAME

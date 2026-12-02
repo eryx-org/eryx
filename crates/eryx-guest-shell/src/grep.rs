@@ -2,7 +2,8 @@
 //! included under eryx's licence (MIT OR Apache-2.0) by its author.
 //!
 //! ```text
-//! grep [-vinclLHhqsEFwxorR] [-m NUM] [-A NUM] [-B NUM] [-C NUM] [-NUM]
+//! grep [-vinclLHhqsEFwxorRaI] [-m NUM] [-A NUM] [-B NUM] [-C NUM] [-NUM]
+//!      [--include=GLOB] [--exclude=GLOB] [--exclude-dir=GLOB]
 //!      [-e PATTERN]... [PATTERN] [FILE]...
 //! ```
 //!
@@ -19,7 +20,11 @@
 //! and `-R` follows all of them; names show for files found in a directory
 //! and with several operands. `-A`, `-B` and `-C` print context lines
 //! (`name-NUM-line`), with `--` between groups that aren't adjacent, and
-//! `-o` prints each match on its own line. Files are searched in name order.
+//! `-o` prints each match on its own line, the longest where patterns
+//! overlap. `--include`, `--exclude` and `--exclude-dir` filter by name, and
+//! a symlink back to a directory being searched is skipped as a loop. A file
+//! with a NUL is binary: a match in it is reported, not printed, unless
+//! `-a`; `-I` skips it. Files are searched in name order.
 
 use std::io::Write as _;
 
@@ -40,7 +45,8 @@ impl builtins::ParseArgs for GrepCommand {
         match content_type {
             builtins::ContentType::ManPage => error::unimp("no man page"),
             builtins::ContentType::ShortUsage => Ok(
-                "grep [-vinclLHhqsEFwxorR] [-m NUM] [-A NUM] [-B NUM] [-C NUM] \
+                "grep [-vinclLHhqsEFwxorRaI] [-m NUM] [-A NUM] [-B NUM] [-C NUM] \
+                    [--include=GLOB] [--exclude=GLOB] [--exclude-dir=GLOB] \
                     [-e PATTERN]... [PATTERN] [FILE]..."
                     .into(),
             ),
@@ -104,8 +110,8 @@ impl<SE: ShellExtensions> builtins::Builtin<SE> for GrepCommand {
                 return Ok(ExecutionResult::new(2));
             }
         };
-        let regex = match opts.regex() {
-            Ok(r) => r,
+        let matcher = match opts.matcher() {
+            Ok(m) => m,
             Err(e) => {
                 writeln!(context.stderr(), "grep: {e}")?;
                 return Ok(ExecutionResult::new(2));
@@ -113,19 +119,19 @@ impl<SE: ShellExtensions> builtins::Builtin<SE> for GrepCommand {
         };
 
         let resolve = |path: &str| context.shell.absolute_path(path);
-        let mut errors = Vec::new();
-        let files = inputs(&opts, &resolve, &mut errors);
-        let mut failed = !errors.is_empty();
+        let found = inputs(&opts, &resolve);
+        let mut failed = !found.errors.is_empty();
         if !opts.no_messages {
-            for e in errors {
+            for e in found.errors.iter().chain(&found.warnings) {
                 writeln!(context.stderr(), "grep: {e}")?;
             }
         }
         let mut matched = false;
         let mut out = context.stdout();
+        let mut err = context.stderr();
         // Whether anything was printed yet, for the `--` between groups.
         let mut printed = false;
-        for (file, in_directory) in &files {
+        for (file, in_directory) in &found.files {
             let show_name = opts
                 .with_filename
                 .unwrap_or(*in_directory || opts.files.len() > 1);
@@ -142,20 +148,18 @@ impl<SE: ShellExtensions> builtins::Builtin<SE> for GrepCommand {
                 Err(e) => {
                     failed = true;
                     if !opts.no_messages {
-                        writeln!(context.stderr(), "grep: {file}: {e}")?;
+                        writeln!(err, "grep: {file}: {e}")?;
                     }
                     continue;
                 }
             };
             let name = if stdin { "(standard input)" } else { file };
-            matched |= search(
-                &data,
-                &regex,
-                &opts,
-                show_name.then_some(name),
-                &mut out,
-                &mut printed,
-            )?;
+            let input = Input {
+                data: &data,
+                name,
+                show_name,
+            };
+            matched |= search(&input, &matcher, &opts, &mut out, &mut err, &mut printed)?;
             if matched && opts.quiet {
                 break;
             }
@@ -171,17 +175,96 @@ impl<SE: ShellExtensions> builtins::Builtin<SE> for GrepCommand {
     }
 }
 
+/// One input to search.
+struct Input<'a> {
+    data: &'a [u8],
+    /// Its name, `(standard input)` for stdin.
+    name: &'a str,
+    /// Whether its lines are printed with its name.
+    show_name: bool,
+}
+
+/// The patterns: `any` to select lines, and `each` (one per pattern) for
+/// `-o`, which prints the longest of the matches that start first.
+struct Matcher {
+    any: regex_lite::Regex,
+    each: Vec<regex_lite::Regex>,
+}
+
+impl Matcher {
+    fn is_match(&self, line: &str) -> bool {
+        self.any.is_match(line)
+    }
+
+    /// The non-empty matches in `line`, left to right: at each place, the
+    /// longest any pattern makes, as GNU's leftmost-longest matching.
+    // ponytail: alternation inside one pattern (`-E 'a|ab'`) is still
+    // leftmost-first, as regex-lite is; that needs a leftmost-longest engine.
+    fn matches(&self, line: &str) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        while at <= line.len() {
+            let best = self
+                .each
+                .iter()
+                .filter_map(|re| re.find_at(line, at))
+                .min_by_key(|m| (m.start(), std::cmp::Reverse(m.end())));
+            let Some(m) = best else { break };
+            if m.is_empty() {
+                // Empty matches print nothing: look on from the next char.
+                at = line[m.start()..]
+                    .chars()
+                    .next()
+                    .map_or(line.len() + 1, |c| m.start() + c.len_utf8());
+                continue;
+            }
+            found.push((m.start(), m.end()));
+            at = m.end();
+        }
+        found
+    }
+}
+
+/// The offset in `line` of `offset` in its lossy UTF-8 decoding, where each
+/// invalid sequence reads as one U+FFFD (three bytes): matches are found in
+/// the decoding, and printed from the line.
+fn line_offset(line: &[u8], offset: usize) -> usize {
+    let (mut decoded, mut original) = (0, 0);
+    for chunk in line.utf8_chunks() {
+        let valid = chunk.valid().len();
+        if offset <= decoded + valid {
+            return original + offset - decoded;
+        }
+        decoded += valid;
+        original += valid;
+        let invalid = chunk.invalid().len();
+        if invalid > 0 {
+            if offset <= decoded {
+                return original;
+            }
+            decoded += char::REPLACEMENT_CHARACTER.len_utf8();
+            original += invalid;
+        }
+    }
+    original
+}
+
 /// Search one input, printing what the options ask for; whether a line
 /// matched. `printed` says whether any line was printed yet, by this input
-/// or one before it, so a group of context lines can be set apart.
+/// or one before it, so a group of context lines can be set apart. Lines
+/// are read one at a time, keeping only the `-B` context held back.
 fn search(
-    data: &[u8],
-    regex: &regex_lite::Regex,
+    input: &Input<'_>,
+    matcher: &Matcher,
     opts: &Opts,
-    name: Option<&str>,
     out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
     printed: &mut bool,
 ) -> std::io::Result<bool> {
+    // As GNU grep: a NUL makes a file binary; `-I` skips it, and otherwise
+    // a match in it is reported, not printed.
+    let binary = !opts.text && input.data.contains(&0);
+    let skip = binary && opts.skip_binary;
     let print_lines =
         !(opts.quiet || opts.files_with_matches || opts.files_without_match || opts.count);
     let (before, after) = opts.context();
@@ -189,6 +272,7 @@ fn search(
         .group_separator
         .as_deref()
         .filter(|_| opts.has_context());
+    let name = input.show_name.then_some(input.name);
     let prefix = |out: &mut dyn std::io::Write, number: usize, mark: char| {
         if let Some(name) = name {
             write!(out, "{name}{mark}")?;
@@ -198,18 +282,21 @@ fn search(
         }
         Ok::<_, std::io::Error>(())
     };
-    let lines: Vec<&[u8]> = lines(data).collect();
     let mut count = 0usize;
-    // The last line printed (context included), and how many lines of
-    // context after a match are still to print.
+    // The last line printed (context included), how many lines of context
+    // after a match are still to print, and the lines before one held back.
     let (mut last, mut after_left) = (None::<usize>, 0usize);
-    for (i, line) in lines.iter().enumerate() {
+    let mut held: std::collections::VecDeque<(usize, &[u8])> = std::collections::VecDeque::new();
+    for (i, line) in lines(input.data).enumerate() {
+        if skip {
+            break;
+        }
         let done = opts.max_count.is_some_and(|max| count >= max);
         let text = String::from_utf8_lossy(line);
-        let selected = !done && regex.is_match(&text) != opts.invert;
+        let selected = !done && matcher.is_match(&text) != opts.invert;
         if !selected {
-            // Context, `-o` suppressing it, but counting it as printed.
             if print_lines && after_left > 0 {
+                // Context, `-o` suppressing it, but counting it as printed.
                 after_left -= 1;
                 if !opts.only_matching {
                     prefix(out, i + 1, '-')?;
@@ -219,6 +306,11 @@ fn search(
                 last = Some(i);
             } else if done {
                 break;
+            } else if before > 0 {
+                if held.len() == before {
+                    held.pop_front();
+                }
+                held.push_back((i, line));
             }
             continue;
         }
@@ -229,14 +321,18 @@ fn search(
             }
             continue;
         }
-        let first = last.map_or(0, |l| l + 1).max(i.saturating_sub(before));
+        if binary {
+            writeln!(err, "grep: {}: binary file matches", input.name)?;
+            break;
+        }
+        let first = held.front().map_or(i, |&(j, _)| j);
         if let Some(separator) = separator
             && *printed
             && last.is_none_or(|l| first > l + 1)
         {
             writeln!(out, "{separator}")?;
         }
-        for (j, context) in lines.iter().enumerate().take(i).skip(first) {
+        for (j, context) in held.drain(..) {
             if !opts.only_matching {
                 prefix(out, j + 1, '-')?;
                 out.write_all(context)?;
@@ -244,11 +340,13 @@ fn search(
             }
         }
         if opts.only_matching {
-            // Nothing for an inverted match; empty matches print nothing.
+            // Nothing for an inverted match.
             if !opts.invert {
-                for m in regex.find_iter(&text).filter(|m| !m.is_empty()) {
+                for (start, end) in matcher.matches(&text) {
                     prefix(out, i + 1, ':')?;
-                    writeln!(out, "{}", m.as_str())?;
+                    // The match as it was in the line, invalid UTF-8 included.
+                    out.write_all(&line[line_offset(line, start)..line_offset(line, end)])?;
+                    out.write_all(b"\n")?;
                 }
             }
         } else {
@@ -264,9 +362,10 @@ fn search(
     if opts.quiet {
         return Ok(count > 0);
     }
+    let shown = input.name;
     match name {
-        _ if opts.files_with_matches && count > 0 => writeln!(out, "{}", name_or_stdin(name))?,
-        _ if opts.files_without_match && count == 0 => writeln!(out, "{}", name_or_stdin(name))?,
+        _ if opts.files_with_matches && count > 0 => writeln!(out, "{shown}")?,
+        _ if opts.files_without_match && count == 0 => writeln!(out, "{shown}")?,
         Some(name) if opts.count => writeln!(out, "{name}:{count}")?,
         None if opts.count => writeln!(out, "{count}")?,
         _ => {}
@@ -274,54 +373,77 @@ fn search(
     Ok(count > 0)
 }
 
-/// Deepest a `-R` search goes, which may follow a symlink loop.
-// ponytail: a depth cap rather than loop detection, which WASI's metadata
-// (no inode numbers) makes awkward; GNU reports the loop instead.
-const MAX_DEPTH: usize = 128;
+/// Deepest a recursive search goes.
+const MAX_DEPTH: usize = 256;
 
-/// The files to search, each with whether it was found in a directory (so
-/// its name shows), resolving paths with `resolve`; problems go to `errors`.
-fn inputs(
-    opts: &Opts,
-    resolve: &dyn Fn(&str) -> std::path::PathBuf,
-    errors: &mut Vec<String>,
-) -> Vec<(String, bool)> {
-    let mut files = Vec::new();
+/// What a search's operands expand to.
+#[derive(Debug, Default)]
+struct Found {
+    /// Each file, with whether it was found in a directory (so its name shows).
+    files: Vec<(String, bool)>,
+    /// Problems that make the exit status 2.
+    errors: Vec<String>,
+    /// Problems that don't: symlink loops skipped.
+    warnings: Vec<String>,
+}
+
+/// The files to search, resolving paths with `resolve`: operands, and with
+/// `-r` the files under directories, filtered by `--include`, `--exclude`
+/// and `--exclude-dir`.
+fn inputs(opts: &Opts, resolve: &dyn Fn(&str) -> std::path::PathBuf) -> Found {
+    let mut found = Found::default();
     if opts.files.is_empty() {
         if opts.recursive {
-            walk("", ".", opts.dereference, 0, resolve, &mut files, errors);
+            let real = normalize(&resolve("."));
+            walk(opts, "", ".", &mut vec![real], resolve, &mut found);
         } else {
-            files.push(("-".to_owned(), false));
+            found.files.push(("-".to_owned(), false));
         }
     }
     for file in &opts.files {
+        if file == "-" {
+            found.files.push((file.clone(), false));
+            continue;
+        }
         // An operand is followed, a symlink included.
-        if opts.recursive
-            && file != "-"
-            && std::fs::metadata(resolve(file)).is_ok_and(|m| m.is_dir())
-        {
-            walk(file, file, opts.dereference, 0, resolve, &mut files, errors);
-        } else {
-            files.push((file.clone(), false));
+        if opts.recursive && std::fs::metadata(resolve(file)).is_ok_and(|m| m.is_dir()) {
+            if !opts.dir_excluded(&operand_names(file)) {
+                let real = real_path(&resolve(file));
+                walk(opts, file, file, &mut vec![real], resolve, &mut found);
+            }
+        } else if opts.file_included(&operand_names(file)) {
+            found.files.push((file.clone(), false));
         }
     }
-    files
+    found
 }
 
-/// Add the files under `dir` (read as `path`) to `files`, named under
-/// `dir`, in name order: symlinks only with `follow`, and only regular files.
+/// The names an operand's globs are matched against, as GNU's are: the
+/// whole operand, and each suffix after a `/`.
+fn operand_names(operand: &str) -> Vec<&str> {
+    let operand = operand.trim_end_matches('/');
+    std::iter::once(operand)
+        .chain(operand.match_indices('/').map(|(i, _)| &operand[i + 1..]))
+        .collect()
+}
+
+/// Add the files under `dir` (read as `path`) to `found`, named under `dir`,
+/// in name order: symlinks only with `-R`, and only regular files. `stack`
+/// holds the real paths of the directories being walked, so a symlink back
+/// to one of them is skipped as a loop.
 fn walk(
+    opts: &Opts,
     dir: &str,
     path: &str,
-    follow: bool,
-    depth: usize,
+    stack: &mut Vec<std::path::PathBuf>,
     resolve: &dyn Fn(&str) -> std::path::PathBuf,
-    files: &mut Vec<(String, bool)>,
-    errors: &mut Vec<String>,
+    found: &mut Found,
 ) {
     let shown = if dir.is_empty() { "." } else { dir };
-    if depth > MAX_DEPTH {
-        errors.push(format!("{shown}: directories nested too deeply"));
+    if stack.len() > MAX_DEPTH {
+        found
+            .errors
+            .push(format!("{shown}: directories nested too deeply"));
         return;
     }
     let mut names: Vec<String> = match std::fs::read_dir(resolve(path)) {
@@ -329,7 +451,7 @@ fn walk(
             .filter_map(Result::ok)
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect(),
-        Err(e) => return errors.push(format!("{shown}: {e}")),
+        Err(e) => return found.errors.push(format!("{shown}: {e}")),
     };
     names.sort();
     for name in names {
@@ -339,25 +461,115 @@ fn walk(
             b => format!("{b}/{name}"),
         };
         let (child, child_path) = (join(dir), join(path));
-        let meta = match std::fs::symlink_metadata(resolve(&child_path)) {
-            Ok(m) if m.file_type().is_symlink() && !follow => continue,
-            Ok(m) if m.file_type().is_symlink() => std::fs::metadata(resolve(&child_path)),
+        let at = resolve(&child_path);
+        let Some(parent) = stack.last() else { return };
+        let mut real = parent.join(&name);
+        let meta = match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() && !opts.dereference => continue,
+            Ok(m) if m.file_type().is_symlink() => {
+                real = real_path(&real);
+                std::fs::metadata(&at)
+            }
             other => other,
         };
         match meta {
-            Ok(m) if m.is_dir() => walk(
-                &child,
-                &child_path,
-                follow,
-                depth + 1,
-                resolve,
-                files,
-                errors,
-            ),
-            Ok(m) if m.is_file() => files.push((child, true)),
+            Ok(m) if m.is_dir() => {
+                if opts.dir_excluded(&[&name]) {
+                    continue;
+                }
+                if stack.contains(&real) {
+                    found
+                        .warnings
+                        .push(format!("{child}: warning: recursive directory loop"));
+                    continue;
+                }
+                stack.push(real);
+                walk(opts, &child, &child_path, stack, resolve, found);
+                stack.pop();
+            }
+            Ok(m) if m.is_file() => {
+                if opts.file_included(&[&name]) {
+                    found.files.push((child, true));
+                }
+            }
             Ok(_) => {}
-            Err(e) => errors.push(format!("{child}: {e}")),
+            Err(e) => found.errors.push(format!("{child}: {e}")),
         }
+    }
+}
+
+/// `path` with its symlinks followed (at most 40, as Linux), each resolved
+/// against where it is, and `.` and `..` resolved without reading the
+/// filesystem: WASI has neither `canonicalize` nor inode numbers.
+fn real_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut path = normalize(path);
+    for _ in 0..40 {
+        let Ok(target) = std::fs::read_link(&path) else {
+            break;
+        };
+        let base = path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        path = normalize(&base.join(target));
+    }
+    path
+}
+
+/// `path` with `.` and `..` resolved lexically.
+fn normalize(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Whether `name` matches the shell-style `glob`: `*`, `?`, `[...]` (`!` or
+/// `^` negating, `a-z` ranges) and `\` escaping the next character.
+fn glob_matches(glob: &[u8], name: &[u8]) -> bool {
+    match glob.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|i| glob_matches(rest, &name[i..])),
+        Some((b'?', rest)) => !name.is_empty() && glob_matches(rest, &name[1..]),
+        Some((b'[', rest)) => {
+            let Some((&c, tail)) = name.split_first() else {
+                return false;
+            };
+            let (negated, set) = match rest.split_first() {
+                Some((b'!' | b'^', set)) => (true, set),
+                _ => (false, rest),
+            };
+            // `]` first in the set is a member; the set ends at the next.
+            let Some(end) = set.iter().skip(1).position(|&b| b == b']').map(|p| p + 1) else {
+                // No closing `]`: a literal `[`.
+                return c == b'[' && glob_matches(rest, tail);
+            };
+            let (members, after) = (&set[..end], &set[end + 1..]);
+            let mut hit = false;
+            let mut i = 0;
+            while i < members.len() {
+                if i + 2 < members.len() && members[i + 1] == b'-' {
+                    hit |= (members[i]..=members[i + 2]).contains(&c);
+                    i += 3;
+                } else {
+                    hit |= members[i] == c;
+                    i += 1;
+                }
+            }
+            hit != negated && glob_matches(after, tail)
+        }
+        Some((b'\\', rest)) if !rest.is_empty() => {
+            name.first() == rest.first() && glob_matches(&rest[1..], &name[1..])
+        }
+        Some((&g, rest)) => name.first() == Some(&g) && glob_matches(rest, &name[1..]),
     }
 }
 
@@ -369,10 +581,6 @@ fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
         .then(|| body.split(|&b| b == b'\n'))
         .into_iter()
         .flatten()
-}
-
-fn name_or_stdin(name: Option<&str>) -> &str {
-    name.unwrap_or("(standard input)")
 }
 
 #[derive(Debug, Default)]
@@ -407,6 +615,14 @@ struct Opts {
     /// Printed between context groups: `--`, or `--group-separator`'s;
     /// `None` with `--no-group-separator`.
     group_separator: Option<String>,
+    /// `-a`: binary files are searched as text.
+    text: bool,
+    /// `-I`: binary files are taken not to match.
+    skip_binary: bool,
+    /// `--include` (true) and `--exclude` (false) globs, in order.
+    file_globs: Vec<(bool, String)>,
+    /// `--exclude-dir` globs.
+    dir_globs: Vec<String>,
 }
 
 impl Opts {
@@ -458,6 +674,16 @@ impl Opts {
                     "context" => opts.context = Some(parse_context(&value()?)?),
                     "group-separator" => opts.group_separator = Some(value()?),
                     "no-group-separator" => opts.group_separator = None,
+                    "text" => opts.text = true,
+                    "binary-files" => match value()?.as_str() {
+                        "binary" => (opts.text, opts.skip_binary) = (false, false),
+                        "text" => (opts.text, opts.skip_binary) = (true, false),
+                        "without-match" => (opts.text, opts.skip_binary) = (false, true),
+                        _ => return Err("invalid argument for --binary-files".into()),
+                    },
+                    "include" => opts.file_globs.push((true, value()?)),
+                    "exclude" => opts.file_globs.push((false, value()?)),
+                    "exclude-dir" => opts.dir_globs.push(value()?),
                     _ => return Err(format!("unrecognized option '--{name}'")),
                 }
                 continue;
@@ -513,6 +739,8 @@ impl Opts {
                     'r' => opts.recursive = true,
                     'R' => (opts.recursive, opts.dereference) = (true, true),
                     'o' => opts.only_matching = true,
+                    'a' => opts.text = true,
+                    'I' => opts.skip_binary = true,
                     'A' | 'B' | 'C' => {
                         let n = Some(parse_context(&value()?)?);
                         match c {
@@ -554,43 +782,75 @@ impl Opts {
         self.after.is_some() || self.before.is_some() || self.context.is_some()
     }
 
-    /// One regex for all patterns, with the options applied.
-    fn regex(&self) -> Result<regex_lite::Regex, regex_lite::Error> {
-        let mut patterns: Vec<&str> = self
-            .patterns
+    /// Whether a file of one of `names` (see [`operand_names`]) is searched:
+    /// the last `--include` or `--exclude` that matches decides, and with
+    /// none, it is unless the first of them is an `--include`.
+    fn file_included(&self, names: &[&str]) -> bool {
+        let matches = |glob: &str| {
+            names
+                .iter()
+                .any(|n| glob_matches(glob.as_bytes(), n.as_bytes()))
+        };
+        match self.file_globs.iter().rev().find(|(_, glob)| matches(glob)) {
+            Some(&(include, _)) => include,
+            None => !self.file_globs.first().is_some_and(|&(include, _)| include),
+        }
+    }
+
+    /// Whether a directory of one of `names` is skipped by `--exclude-dir`.
+    fn dir_excluded(&self, names: &[&str]) -> bool {
+        self.dir_globs.iter().any(|glob| {
+            names
+                .iter()
+                .any(|n| glob_matches(glob.as_bytes(), n.as_bytes()))
+        })
+    }
+
+    /// Each pattern as a regex, with the options applied.
+    fn patterns(&self) -> Vec<String> {
+        self.patterns
             .iter()
             // A newline separates patterns, as in GNU grep.
             .flat_map(|p| p.split('\n'))
-            .collect();
-        // regex-lite takes the first alternative that matches where GNU
-        // takes the longest, which `-o` shows: longest first, so several
-        // patterns (`-e a -e ab`) match as GNU's do.
-        // ponytail: alternation inside one -E pattern (`a|ab`) still takes
-        // the first; needs a leftmost-longest engine.
-        patterns.sort_by_key(|p| std::cmp::Reverse(p.len()));
-        let alternatives: Vec<String> = patterns
-            .into_iter()
             .map(|p| {
-                if self.fixed {
+                let mut p = if self.fixed {
                     regex_lite::escape(p)
                 } else if self.extended {
                     p.to_owned()
                 } else {
                     bre_to_ere(p)
+                };
+                if self.word {
+                    p = format!(r"\b(?:{p})\b");
                 }
+                if self.line {
+                    p = format!("^(?:{p})$");
+                }
+                format!("(?:{p})")
             })
-            .map(|p| format!("(?:{p})"))
-            .collect();
-        let mut pattern = alternatives.join("|");
-        if self.word {
-            pattern = format!(r"\b(?:{pattern})\b");
-        }
-        if self.line {
-            pattern = format!("^(?:{pattern})$");
-        }
-        regex_lite::RegexBuilder::new(&pattern)
+            .collect()
+    }
+
+    fn build(&self, pattern: &str) -> Result<regex_lite::Regex, regex_lite::Error> {
+        regex_lite::RegexBuilder::new(pattern)
             .case_insensitive(self.ignore_case)
             .build()
+    }
+
+    /// One regex for all patterns, with the options applied.
+    fn regex(&self) -> Result<regex_lite::Regex, regex_lite::Error> {
+        self.build(&self.patterns().join("|"))
+    }
+
+    fn matcher(&self) -> Result<Matcher, regex_lite::Error> {
+        Ok(Matcher {
+            any: self.regex()?,
+            each: self
+                .patterns()
+                .iter()
+                .map(|p| self.build(p))
+                .collect::<Result<_, _>>()?,
+        })
     }
 }
 
@@ -720,13 +980,25 @@ mod tests {
     /// What grep prints for `args` over `inputs` (`(name, data)`, a `None`
     /// name for stdin), and whether a line matched.
     fn grep(args: &[&str], inputs: &[(Option<&str>, &str)]) -> String {
-        let o = opts(args);
-        let re = o.regex().unwrap();
-        let (mut out, mut printed) = (Vec::new(), false);
-        for (name, data) in inputs {
-            search(data.as_bytes(), &re, &o, *name, &mut out, &mut printed).unwrap();
-        }
+        let (out, err) = grep_bytes(args, inputs);
+        assert!(err.is_empty(), "{err}");
         String::from_utf8(out).unwrap()
+    }
+
+    /// What grep prints to stdout and stderr for `args` over `inputs`.
+    fn grep_bytes(args: &[&str], inputs: &[(Option<&str>, &str)]) -> (Vec<u8>, String) {
+        let o = opts(args);
+        let matcher = o.matcher().unwrap();
+        let (mut out, mut err, mut printed) = (Vec::new(), Vec::new(), false);
+        for (name, data) in inputs {
+            let input = Input {
+                data: data.as_bytes(),
+                name: name.unwrap_or("(standard input)"),
+                show_name: name.is_some(),
+            };
+            search(&input, &matcher, &o, &mut out, &mut err, &mut printed).unwrap();
+        }
+        (out, String::from_utf8(err).unwrap())
     }
 
     /// Context lines and group separators, as GNU grep 3.12 prints them.
@@ -824,6 +1096,34 @@ mod tests {
             grep(&["-o", "-e", "a", "-e", "a.c"], &[(None, "abc\n")]),
             "abc\n"
         );
+        // By the matches' lengths, not the patterns'.
+        assert_eq!(
+            grep(&["-Eo", "-e", "a+", "-e", "[a]"], &[(None, "aaa\n")]),
+            "aaa\n"
+        );
+        // A match is printed as it was, invalid UTF-8 included (GNU's in
+        // the C locale).
+        let o = opts(&["-o", "caf."]);
+        let (mut out, mut err, mut printed) = (Vec::new(), Vec::new(), false);
+        let input = Input {
+            data: b"caf\xe9 x\n",
+            name: "(standard input)",
+            show_name: false,
+        };
+        search(
+            &input,
+            &o.matcher().unwrap(),
+            &o,
+            &mut out,
+            &mut err,
+            &mut printed,
+        )
+        .unwrap();
+        assert_eq!(out, b"caf\xe9\n");
+        // `a`, U+FFFD for each invalid byte, then `b`.
+        assert_eq!(line_offset(b"a\xff\xfeb", 4), 2);
+        assert_eq!(line_offset(b"a\xff\xfeb", 7), 3);
+        assert_eq!(line_offset(b"a\xff\xfeb", 8), 4);
         // Context isn't printed, but counts as printed for the separators.
         assert_eq!(grep(&["-o", "-A1", "m"], &[(None, "m\nz\nm\n")]), "m\nm\n");
         assert_eq!(
@@ -850,9 +1150,8 @@ mod tests {
         std::os::unix::fs::symlink("d", root.join("dl")).unwrap();
         let resolve = |path: &str| root.join(path);
         let list = |args: &[&str]| {
-            let mut errors = Vec::new();
-            let files = inputs(&opts(args), &resolve, &mut errors);
-            (files, errors)
+            let found = inputs(&opts(args), &resolve);
+            (found.files, found.errors)
         };
         let named = |names: &[&str], shown: bool| -> Vec<(String, bool)> {
             names.iter().map(|n| ((*n).to_owned(), shown)).collect()
@@ -884,6 +1183,127 @@ mod tests {
         assert_eq!(files, named(&["missing"], false));
         assert!(errors.is_empty(), "reading it reports the error");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Binary files (with a NUL), as GNU grep 3.12 treats them: a match is
+    /// reported on stderr, not printed; `-a` searches them as text, `-I`
+    /// takes them not to match; counts and file lists are as for text.
+    #[test]
+    fn binary_files_match_gnu() {
+        let bin = (Some("bin"), "x\0y\n");
+        assert_eq!(
+            grep_bytes(&["x"], &[bin, (Some("txt"), "x\n")]),
+            (
+                b"txt:x\n".to_vec(),
+                "grep: bin: binary file matches\n".to_owned()
+            )
+        );
+        assert_eq!(
+            grep_bytes(&["-A1", "a"], &[(None, "a\nx\0\n")]),
+            (
+                Vec::new(),
+                "grep: (standard input): binary file matches\n".to_owned()
+            )
+        );
+        assert_eq!(
+            grep_bytes(&["-o", "x"], &[bin]).1,
+            "grep: bin: binary file matches\n"
+        );
+        assert_eq!(grep_bytes(&["-a", "x"], &[bin]).0, b"bin:x\0y\n");
+        assert_eq!(grep(&["-c", "x"], &[(None, "x\0y\nx\n")]), "2\n");
+        assert_eq!(grep(&["-l", "x"], &[bin]), "bin\n");
+        assert_eq!(grep(&["q"], &[(None, "zz\0\n")]), "");
+        assert_eq!(grep(&["-I", "x"], &[bin, (Some("txt"), "x\n")]), "txt:x\n");
+        assert_eq!(grep(&["-I", "-c", "x"], &[(None, "x\0\n")]), "0\n");
+        assert_eq!(grep(&["-I", "-L", "x"], &[bin]), "bin\n");
+        assert_eq!(grep(&["-I", "-l", "x"], &[bin]), "");
+        assert_eq!(grep(&["--binary-files=text", "-c", "x"], &[bin]), "bin:1\n");
+    }
+
+    /// `--include`, `--exclude` and `--exclude-dir`, as GNU grep 3.12 reads
+    /// them: on names in a directory and on operands (or their suffixes
+    /// after a `/`), the last matching file glob winning.
+    #[test]
+    fn recursive_filters_match_gnu() {
+        let root = std::env::temp_dir().join(format!("eryx-grep-filters-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["e/src", "e/node_modules"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in ["e/src/a.rs", "e/src/b.txt", "e/node_modules/c.rs"] {
+            std::fs::write(root.join(file), "x\n").unwrap();
+        }
+        let resolve = |path: &str| root.join(path);
+        let list = |args: &[&str]| -> Vec<String> {
+            inputs(&opts(args), &resolve)
+                .files
+                .into_iter()
+                .map(|(f, _)| f)
+                .collect()
+        };
+        assert_eq!(
+            list(&["-r", "--include=*.rs", "x", "e"]),
+            ["e/node_modules/c.rs", "e/src/a.rs"]
+        );
+        assert_eq!(list(&["-r", "--exclude=*.rs", "x", "e"]), ["e/src/b.txt"]);
+        assert_eq!(
+            list(&["-r", "--exclude-dir=node_modules", "x", "e"]),
+            ["e/src/a.rs", "e/src/b.txt"]
+        );
+        assert!(list(&["-r", "--exclude-dir=e", "x", "e"]).is_empty());
+        assert!(list(&["--exclude=*.rs", "x", "e/src/a.rs"]).is_empty());
+        assert!(list(&["--include=*.txt", "x", "e/src/a.rs"]).is_empty());
+        // A directory's glob is matched against its name, not a path.
+        assert_eq!(
+            list(&["-r", "--exclude-dir=e/node_modules", "x", "e"]).len(),
+            3
+        );
+        assert_eq!(
+            list(&["-r", "--include=*.rs", "--exclude=a*", "x", "e"]),
+            ["e/node_modules/c.rs"]
+        );
+        assert_eq!(
+            list(&["-r", "--exclude=a*", "--include=*.rs", "x", "e"]).len(),
+            3
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `-R` skips a symlink back to a directory it's in, with GNU's warning,
+    /// so two such links don't multiply the walk.
+    #[test]
+    fn symlink_loops_are_skipped() {
+        let root = std::env::temp_dir().join(format!("eryx-grep-loops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("t/s")).unwrap();
+        std::fs::write(root.join("t/s/f"), "x\n").unwrap();
+        std::os::unix::fs::symlink("..", root.join("t/s/a")).unwrap();
+        std::os::unix::fs::symlink("..", root.join("t/s/b")).unwrap();
+        std::os::unix::fs::symlink("../../t", root.join("t/s/c")).unwrap();
+        let resolve = |path: &str| root.join(path);
+        let found = inputs(&opts(&["-R", "x", "t"]), &resolve);
+        assert_eq!(found.files, [("t/s/f".to_owned(), true)]);
+        assert_eq!(
+            found.warnings,
+            [
+                "t/s/a: warning: recursive directory loop",
+                "t/s/b: warning: recursive directory loop",
+                "t/s/c: warning: recursive directory loop",
+            ]
+        );
+        assert!(found.errors.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn globs_match_like_the_shell() {
+        let m = |g: &str, n: &str| glob_matches(g.as_bytes(), n.as_bytes());
+        assert!(m("*.rs", "a.rs") && !m("*.rs", "a.rsx"));
+        assert!(m("a?c", "abc") && !m("a?c", "ac"));
+        assert!(m("[ab]x", "bx") && !m("[!ab]x", "bx") && m("[^ab]x", "cx"));
+        assert!(m("[a-c]", "b") && !m("[a-c]", "d"));
+        assert!(m("[]]", "]") && m("\\*", "*") && !m("\\*", "a"));
+        assert!(m("[", "[") && m("*", ""));
     }
 
     #[test]
