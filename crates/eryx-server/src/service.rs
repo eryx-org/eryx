@@ -2064,12 +2064,39 @@ async fn execute_with_session(
         }
         Err(e) => {
             let failure_kind = classify_failure(&e);
-            tracing::warn!(
-                success = false,
-                error = %e,
-                failure_kind = ?failure_kind,
-                "session execution completed"
-            );
+            match failure_kind {
+                // The script's own failure or its own limit: the client's to
+                // see, not the operator's. `error` carries the script's stderr,
+                // so it stays out of the server's logs.
+                FailureKind::ScriptFailed | FailureKind::Timeout | FailureKind::FuelExhausted => {
+                    tracing::debug!(
+                        success = false,
+                        failure_kind = ?failure_kind,
+                        "session execution completed"
+                    );
+                }
+                // The client stopped the run (it disconnected, or a callback
+                // asked to suspend): expected control flow, with no script
+                // output in `error`.
+                FailureKind::Cancelled | FailureKind::Suspended => {
+                    tracing::debug!(
+                        success = false,
+                        error = %e,
+                        failure_kind = ?failure_kind,
+                        "session execution completed"
+                    );
+                }
+                // The sandbox itself failed: the operator's to look at.
+                // (`classify_failure` never returns Unspecified for an error.)
+                FailureKind::SandboxError | FailureKind::Unspecified => {
+                    tracing::warn!(
+                        success = false,
+                        error = %e,
+                        failure_kind = ?failure_kind,
+                        "session execution completed"
+                    );
+                }
+            }
             metrics::histogram!("eryx_execution_duration_seconds").record(duration.as_secs_f64());
             // For a script exception the traceback is already in `stderr`
             // (CPython-style); `error` is reserved for sandbox failures, so leave
