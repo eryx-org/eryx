@@ -298,7 +298,7 @@ Each path comes once, with its strongest use (`path` is relative to `mount`, as 
 | `KIND_READ` | Read the file's contents, or part of them. |
 | `KIND_LISTED` | Read the directory's entries: their names and kinds. |
 | `KIND_STATED` | Used its metadata: a stat or an existence check, including those an open makes, or a program such as `ls` that stats each entry it lists. |
-| `KIND_MISSING` | Looked it up and didn't find it, and never saw it exist. |
+| `KIND_MISSING` | Looked it up and didn't find it, and never saw it exist, or created it (a file, a directory, a rename's target) where the client had nothing, so a run that only creates still reports what it relied on. |
 
 `version` is the `FsMetadata.version` the client sent for the path, as the code saw it: give each file and directory one, such as a content hash or revision, and refuse the changes if any reported path's version is different now, or a `KIND_MISSING` path exists. A directory listed but not stat'd itself, such as the mount, has no version reported.
 

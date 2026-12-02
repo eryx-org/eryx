@@ -739,7 +739,8 @@ async fn the_shell_reports_what_the_code_used() {
 }
 
 /// On a writable mount, what the code reads back from its own writes isn't
-/// reported, nor is copying a file up to append to it
+/// reported, nor is copying a file up to append to it; what it creates is
+/// missing
 #[tokio::test]
 async fn a_writable_mount_reports_only_the_clients_files() {
     let channel = start_server().await;
@@ -755,7 +756,57 @@ open('/mnt/repo/out/a', 'w').write('a')
 ";
     let (result, accesses) = accessed(channel, mounted(Language::Python, code, true)).await;
     stdout(&result);
-    assert_eq!(accesses, [access("README.md", Stated, "v:README.md")]);
+    assert_eq!(
+        accesses,
+        [
+            access("README.md", Stated, "v:README.md"),
+            access("new.txt", Missing, ""),
+            access("out", Missing, ""),
+            access("out/a", Missing, ""),
+        ]
+    );
+}
+
+/// A path the code creates that the client doesn't have is reported as
+/// missing, as its creation depends on it not being there: a run that only
+/// creates still reports what it relied on. A path inside a directory the
+/// code made is looked up on the client too, so it's missing as well
+#[tokio::test]
+async fn python_reports_the_paths_it_creates() {
+    let channel = start_server().await;
+    let code = r"
+import os
+open('/mnt/repo/new.md', 'w').write('x')
+os.mkdir('/mnt/repo/d')
+open('/mnt/repo/d/inner', 'w').write('y')
+";
+    let (result, accesses) = accessed(channel, mounted(Language::Python, code, true)).await;
+    stdout(&result);
+    assert_eq!(
+        accesses,
+        [
+            access("d", Missing, ""),
+            access("d/inner", Missing, ""),
+            access("new.md", Missing, ""),
+        ]
+    );
+}
+
+#[cfg(feature = "shell")]
+#[tokio::test]
+async fn the_shell_reports_the_paths_it_creates() {
+    let channel = start_server().await;
+    let code = "date > /mnt/repo/new.md; mkdir /mnt/repo/d; echo y > /mnt/repo/d/inner";
+    let (result, accesses) = accessed(channel, mounted(Language::Shell, code, true)).await;
+    stdout(&result);
+    assert_eq!(
+        accesses,
+        [
+            access("d", Missing, ""),
+            access("d/inner", Missing, ""),
+            access("new.md", Missing, ""),
+        ]
+    );
 }
 
 /// A failed run reports what it used, as its changes come; a suspended one
