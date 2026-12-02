@@ -33,11 +33,12 @@ pub(crate) const CALLBACK_OUTCOMES: [&str; 5] =
 /// (it timed out, ran out of fuel, ...).
 const EXIT_CLASSES: [&str; 8] = ["0", "1", "2", "126", "127", "signal", "other", "none"];
 
-/// Every eryx histogram's native histogram: buckets a factor of 1.1 apart
-/// (schema 3, as the Prometheus Go client's `NativeHistogramBucketFactor`
-/// of 1.1 gives), at most 160 of them (a range of about a million to one at
-/// full resolution; past that the exporter halves the resolution), and a
-/// zero bucket below 1µs or one byte, instruction or request.
+/// Every eryx histogram's native histogram: a bucket factor of 1.1, which
+/// the exporter rounds to schema 3 (buckets about 9% apart), as the
+/// Prometheus Go client's `NativeHistogramBucketFactor` of 1.1 does; at most
+/// 160 buckets, a range of about a million to one, past which the exporter
+/// halves that series' resolution; and a zero bucket for values below 1e-6
+/// (under a microsecond, or a zero count).
 const NATIVE_FACTOR: f64 = 1.1;
 const NATIVE_MAX_BUCKETS: u32 = 160;
 const NATIVE_ZERO_THRESHOLD: f64 = 1e-6;
@@ -138,7 +139,7 @@ pub(crate) fn exit_class(code: i32) -> &'static str {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -277,12 +278,18 @@ mod tests {
             metrics::histogram!("eryx_execution_duration_seconds").record(0.2);
         });
         let get = |accept: &'static str| async move {
-            let mut stream = loop {
-                match tokio::net::TcpStream::connect(addr).await {
-                    Ok(stream) => break stream,
-                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            // Bounded, so a listener that never came up fails the test.
+            let connect = async {
+                loop {
+                    match tokio::net::TcpStream::connect(addr).await {
+                        Ok(stream) => break stream,
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    }
                 }
             };
+            let mut stream = tokio::time::timeout(std::time::Duration::from_secs(10), connect)
+                .await
+                .expect("the metrics listener didn't come up");
             let request = format!(
                 "GET /metrics HTTP/1.1\r\nHost: x\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
             );

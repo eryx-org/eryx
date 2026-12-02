@@ -112,7 +112,10 @@ FROM rust:1.100-bookworm AS builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
+# libprotobuf-dev: the well-known types (google/protobuf/timestamp.proto)
+# the Prometheus exporter's protobuf format imports.
 RUN apt-get update && apt-get install -y --no-install-recommends \
+  libprotobuf-dev \
   protobuf-compiler \
   zstd \
   && rm -rf /var/lib/apt/lists/*
