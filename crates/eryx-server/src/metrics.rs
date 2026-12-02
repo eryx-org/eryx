@@ -181,8 +181,9 @@ mod tests {
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
             register_zero(&["query".to_owned()]);
-            eryx::register_command_metrics(["rg"]);
             metrics::histogram!("eryx_execution_duration_seconds").record(0.2);
+            metrics::histogram!("eryx_command_duration_seconds", "command" => "rg", "outcome" => "ok")
+                .record(0.002);
         });
         let rendered = handle.render();
         for series in [
@@ -201,6 +202,7 @@ mod tests {
             r#"eryx_net_proxy_requests_total{result="refused"} 0"#,
             r#"eryx_execution_duration_seconds_bucket{le="0.25"} 1"#,
             r#"eryx_command_duration_seconds_bucket{command="rg",outcome="ok",le="0.001"} 0"#,
+            r#"eryx_command_duration_seconds_bucket{command="rg",outcome="ok",le="0.0025"} 1"#,
         ] {
             assert!(
                 rendered.contains(series),

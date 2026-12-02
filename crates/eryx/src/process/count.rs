@@ -176,23 +176,17 @@ impl Drop for Run {
 }
 
 /// Register `eryx_commands_total` at zero for each of `names` (registered
-/// commands) and every outcome, and for unregistered names, and
-/// `eryx_command_duration_seconds` with no samples for the outcomes a run
-/// can end with, so a dashboard can tell zero from absent and `increase()`
-/// sees the first of each.
+/// commands) and every outcome, and for unregistered names, so a dashboard
+/// can tell zero from absent and `increase()` sees the first of each.
+/// `eryx_command_duration_seconds` has no zero series: a pair's ~21 series
+/// appear only once one has run, and the counter already shows the first.
 pub fn register_command_metrics<'a>(names: impl IntoIterator<Item = &'a str>) {
     for name in names {
         for outcome in Outcome::ALL {
             if outcome == Outcome::NotFound {
                 continue;
             }
-            let labels = labels(name, outcome);
-            metrics::counter!(COMMANDS_TOTAL, &labels).increment(0);
-            // Refused before it ran, it has no duration. Registering a
-            // histogram renders its series, with zero counts.
-            if outcome != Outcome::SpawnDenied {
-                let _ = metrics::histogram!(COMMAND_DURATION_SECONDS, &labels);
-            }
+            metrics::counter!(COMMANDS_TOTAL, &labels(name, outcome)).increment(0);
         }
     }
     metrics::counter!(COMMANDS_TOTAL, &labels(NOT_FOUND, Outcome::NotFound)).increment(0);
@@ -250,20 +244,11 @@ mod tests {
                 "missing {series} in:\n{rendered}"
             );
         }
+        // The histogram has no zero series.
         assert!(
-            rendered
-                .contains(r#"eryx_command_duration_seconds_count{command="rg",outcome="trap"} 0"#),
+            !rendered.contains("eryx_command_duration_seconds"),
             "{rendered}"
         );
-        // Refused before they ran: no durations
-        for refused in [r#"outcome="spawn_denied""#, r#"command="not_found""#] {
-            assert!(
-                !rendered
-                    .lines()
-                    .any(|l| l.starts_with("eryx_command_duration_seconds") && l.contains(refused)),
-                "{rendered}"
-            );
-        }
         assert!(!rendered.contains(r#"command="rg",outcome="not_found""#));
     }
 }
