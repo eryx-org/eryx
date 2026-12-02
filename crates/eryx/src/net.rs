@@ -278,7 +278,8 @@ impl NetConfig {
     /// its child processes' together (see
     /// [`ConnectionManager::child_network`]). A child's connection past it
     /// waits for one to close, up to the connect timeout, and then gets a
-    /// `503`.
+    /// `503`, as it does at once when as many are already waiting. The
+    /// guest's own connections fail at once.
     #[must_use]
     pub fn with_max_connections(mut self, max: u32) -> Self {
         self.max_connections = max;
@@ -1528,14 +1529,18 @@ impl Chunked {
 #[derive(Clone, Debug)]
 pub(crate) struct NetBudget {
     connections: Option<Arc<tokio::sync::Semaphore>>,
+    /// Places for children's connections waiting for one of `connections`,
+    /// as many as it has, so waiting ones can't grow without bound.
+    queue: Option<Arc<tokio::sync::Semaphore>>,
     bytes: Arc<ByteMeter>,
 }
 
 impl NetBudget {
     pub(crate) fn new(max_connections: u32, max_bytes: Option<u64>) -> Self {
+        let limit = || Arc::new(tokio::sync::Semaphore::new(max_connections as usize));
         Self {
-            connections: (max_connections > 0)
-                .then(|| Arc::new(tokio::sync::Semaphore::new(max_connections as usize))),
+            connections: (max_connections > 0).then(limit),
+            queue: (max_connections > 0).then(limit),
             bytes: Arc::new(ByteMeter {
                 max: max_bytes,
                 ..ByteMeter::default()
@@ -1551,6 +1556,17 @@ impl NetBudget {
         self.connections
             .as_ref()
             .map(|budget| Arc::clone(budget).try_acquire_owned())
+            .transpose()
+    }
+
+    /// A place to wait for a connection's share in (`None` if connections
+    /// are unlimited, so none waits), or an error when they're all taken.
+    pub(crate) fn try_queue(
+        &self,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, tokio::sync::TryAcquireError> {
+        self.queue
+            .as_ref()
+            .map(|queue| Arc::clone(queue).try_acquire_owned())
             .transpose()
     }
 

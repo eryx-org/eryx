@@ -640,25 +640,44 @@ impl ProxyError {
     }
 }
 
+/// A connection's shares of every budget, to hold while it's open, or
+/// `None` when it's refused.
+///
+/// Children open connections in bursts (a CLI fanning out requests, each
+/// its own CONNECT), so one past a limit waits for another to close, as
+/// connecting would, up to the connect timeout. Only as many may wait as
+/// each budget allows connections: past that, or once the wait is up,
+/// it's refused, so waiting ones (which needn't still be open, or even be
+/// a child's) stay bounded. Budgets are taken narrowest first, the same
+/// order for every connection, so none waits on another in a cycle.
+async fn admit(shared: &Shared) -> Option<Vec<Option<tokio::sync::OwnedSemaphorePermit>>> {
+    if let Ok(permits) = shared.budgets.iter().map(NetBudget::try_acquire).collect() {
+        return Some(permits);
+    }
+    let _places: Vec<_> = shared
+        .budgets
+        .iter()
+        .map(NetBudget::try_queue)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    tokio::time::timeout(shared.connect_timeout, async {
+        let mut permits = Vec::with_capacity(shared.budgets.len());
+        for budget in &shared.budgets {
+            permits.push(budget.acquire().await.ok()?);
+        }
+        Some(permits)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Serve one connection from a child, replying with the error if it's
 /// refused before any response has started.
 async fn serve(shared: &Shared, mut client: TcpStream) -> Result<(), ProxyError> {
-    // All held for as long as the connection is open. Children open them in
-    // bursts (a CLI fanning out requests, each its own CONNECT), so one past
-    // the limit waits for another to close, as connecting would, up to the
-    // connect timeout, before it's refused. A waiting one is a child socket,
-    // so the children's socket limits bound how many wait.
-    let permits = tokio::time::timeout(shared.connect_timeout, async {
-        let mut permits = Vec::with_capacity(shared.budgets.len());
-        for budget in &shared.budgets {
-            permits.push(budget.acquire().await?);
-        }
-        Ok::<_, tokio::sync::AcquireError>(permits)
-    })
-    .await;
-    let result = match permits {
-        Ok(Ok(_permits)) => route(shared, &mut client).await,
-        Ok(Err(_)) | Err(_) => Err(ProxyError::Busy),
+    let result = match admit(shared).await {
+        Some(_permits) => route(shared, &mut client).await,
+        None => Err(ProxyError::Busy),
     };
     if let Err(e) = &result
         && let Some(response) = e.response(&shared.policy)
@@ -1159,7 +1178,7 @@ mod tests {
     /// [`config`] with a short connect timeout, which is also how long a
     /// child's connection past the connection limit waits for a slot.
     fn quick(cert: &[u8]) -> NetConfig {
-        config(cert).with_connect_timeout(Duration::from_millis(300))
+        config(cert).with_connect_timeout(Duration::from_secs(1))
     }
 
     fn secrets() -> HashMap<String, SecretConfig> {
@@ -2029,9 +2048,10 @@ mod tests {
     }
 
     /// A burst of a child's connections past the limit waits for slots
-    /// instead of failing: with a limit of 2, 6 at once each get through as
+    /// instead of failing: with a limit of 2, 4 at once each get through as
     /// earlier ones close. One still waiting at the connect timeout is
-    /// refused.
+    /// refused, and one past as many waiting as the limit is refused at
+    /// once.
     #[tokio::test]
     async fn connections_past_the_limit_wait_for_a_slot() {
         let (port, cert, _) = upstream(true).await;
@@ -2043,7 +2063,8 @@ mod tests {
             ChildNetwork::Inherit,
             true,
         ));
-        let tries = (0..6).map(|_| {
+        // Two connect and two wait: as many as the limit may wait.
+        let tries = (0..4).map(|_| {
             let (proxy, target) = (Arc::clone(&shared), target.clone());
             tokio::spawn(async move {
                 let (held, status) = connect_to(&proxy, &target).await;
@@ -2065,10 +2086,20 @@ mod tests {
         );
         let (_held, status) = connect_to(&limited, &target).await;
         assert!(status.contains(" 200 "), "{status}");
+        let limited = Arc::new(limited);
         let started = std::time::Instant::now();
+        let waiting = {
+            let (limited, target) = (Arc::clone(&limited), target.clone());
+            tokio::spawn(async move { connect_to(&limited, &target).await.1 })
+        };
+        // Let it take the one place to wait in; the next has none.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let (_, status) = connect_to(&limited, &target).await;
         assert!(status.contains(" 503 "), "{status}");
-        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(started.elapsed() < Duration::from_millis(900));
+        let status = waiting.await.unwrap();
+        assert!(status.contains(" 503 "), "{status}");
+        assert!(started.elapsed() >= Duration::from_millis(900));
     }
 
     /// A narrowed limit holds across both of the children's proxies, below
