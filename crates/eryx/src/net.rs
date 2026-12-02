@@ -279,9 +279,10 @@ impl NetConfig {
     /// Set the maximum number of concurrent connections, the execution's and
     /// its child processes' together (see
     /// [`ConnectionManager::child_network`]). A child's connection past it
-    /// waits for one to close, up to the connect timeout, and then gets a
-    /// `503`, as it does at once when as many are already waiting. The
-    /// guest's own connections fail at once.
+    /// waits up to the connect timeout for one to close (and then connects
+    /// under a timeout of its own), and then gets a `503`, as it does at once
+    /// when as many are already waiting. The guest's own connections fail at
+    /// once.
     #[must_use]
     pub fn with_max_connections(mut self, max: u32) -> Self {
         self.max_connections = max;

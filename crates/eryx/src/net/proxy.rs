@@ -680,13 +680,19 @@ impl Entry {
     /// The connection's shares. A queued one waits for them, once its
     /// request has been checked: children open connections in bursts (a CLI
     /// fanning out requests, each its own CONNECT), so one past a limit
-    /// waits for another to close, as connecting would, up to the connect
-    /// timeout, and gives up its place if the child hangs up first. Budgets
+    /// waits for another to close, up to the connect timeout (and then
+    /// connects under a timeout of its own), and gives up its place if the
+    /// child hangs up first (see [`hung_up`]). Budgets
     /// are taken narrowest first, the same order for every connection, so
     /// none waits on another in a cycle; one already taken is held while
     /// the next is waited for, so a command's limit counts its waiting
     /// connections too.
-    async fn admit(self, shared: &Shared, client: &TcpStream) -> Result<Permits, ProxyError> {
+    async fn admit(
+        self,
+        shared: &Shared,
+        client: &TcpStream,
+        gone_on_eof: bool,
+    ) -> Result<Permits, ProxyError> {
         let places = match self {
             Self::Admitted(permits) => return Ok(permits),
             Self::Queued(places) => places,
@@ -703,20 +709,22 @@ impl Entry {
                 count::deny(Denial::ConnectionLimit);
                 ProxyError::Busy
             }),
-            () = hung_up(client) => Err(ProxyError::Io(std::io::ErrorKind::ConnectionAborted.into())),
+            () = hung_up(client, gone_on_eof) => Err(ProxyError::Io(std::io::ErrorKind::ConnectionAborted.into())),
         };
         drop(places);
         admitted
     }
 }
 
-/// Resolves once `client` has closed its end of the connection. Its request
-/// head has been read, so until it's answered it sends nothing more unless
-/// it pipelines, and then this never resolves.
-async fn hung_up(client: &TcpStream) {
+/// Resolves once `client` is gone: its connection reset, or, with
+/// `gone_on_eof`, its end closed. Its request head has been read, so until
+/// it's answered it sends nothing more unless it pipelines, and then this
+/// never resolves.
+async fn hung_up(client: &TcpStream, gone_on_eof: bool) {
     let mut byte = [0u8; 1];
     match client.peek(&mut byte).await {
-        Ok(0) | Err(_) => {}
+        Err(_) => {}
+        Ok(0) if gone_on_eof => {}
         Ok(_) => std::future::pending().await,
     }
 }
@@ -777,10 +785,6 @@ async fn route(shared: &Shared, client: &mut TcpStream, entry: Entry) -> Result<
     if shared.read_cap() == 0 {
         return Err(shared.over_limit());
     }
-    // Only a request that passed those waits for a slot, so one that
-    // shouldn't get one is answered at once.
-    let _permits = entry.admit(shared, client).await?;
-
     if method == "CONNECT" {
         let (host, port) = split_authority(target)
             .ok_or_else(|| ProxyError::BadRequest("bad CONNECT target".into()))?;
@@ -789,6 +793,9 @@ async fn route(shared: &Shared, client: &mut TcpStream, entry: Entry) -> Result<
                 "data sent before the CONNECT response".into(),
             ));
         }
+        // A CONNECT client sends nothing more until it's answered, so its
+        // hanging up means it's gone.
+        let _permits = admitted(shared, client, entry, true).await?;
         return connect(shared, client, host, port).await;
     }
 
@@ -805,6 +812,10 @@ async fn route(shared: &Shared, client: &mut TcpStream, entry: Entry) -> Result<
             return Err(ProxyError::BadRequest("bad request target".into()));
         }
     };
+    // A plain HTTP client may half-close once it's sent its request, and
+    // still wait for the response, so its end closing doesn't mean it's
+    // gone.
+    let _permits = admitted(shared, client, entry, false).await?;
     let upstream = shared
         .policy
         .connect(host, port, shared.connect_timeout)
@@ -818,6 +829,23 @@ async fn route(shared: &Shared, client: &mut TcpStream, entry: Entry) -> Result<
     let mut first = head;
     first.extend_from_slice(&rest);
     pump(shared, client, upstream, framer, first).await
+}
+
+/// `entry`'s shares, once the request has passed the checks that need no
+/// dial, so one that shouldn't get a slot is answered at once (a host the
+/// policy refuses is found only when dialling, so that one waits); and its
+/// byte limit again, which other connections may have spent meanwhile.
+async fn admitted(
+    shared: &Shared,
+    client: &TcpStream,
+    entry: Entry,
+    gone_on_eof: bool,
+) -> Result<Permits, ProxyError> {
+    let permits = entry.admit(shared, client, gone_on_eof).await?;
+    if shared.read_cap() == 0 {
+        return Err(shared.over_limit());
+    }
+    Ok(permits)
 }
 
 /// Handle `CONNECT host:port`: a checked upstream, then either a blind
@@ -2192,7 +2220,7 @@ mod tests {
             ChildNetwork::Inherit,
             true,
         );
-        let (_held, status) = connect_to(&limited, &target).await;
+        let (held, status) = connect_to(&limited, &target).await;
         assert!(status.contains(" 200 "), "{status}");
         let limited = Arc::new(limited);
         let started = std::time::Instant::now();
@@ -2223,13 +2251,44 @@ mod tests {
             tokio::spawn(async move { connect_to(&limited, &target).await })
         };
         tokio::time::sleep(Duration::from_millis(300)).await;
-        drop(_held);
+        drop(held);
         let (_next, status) = next.await.unwrap();
         assert!(status.contains(" 200 "), "{status}");
     }
 
+    /// A queued plain HTTP request whose client half-closes after sending
+    /// it still waits, and gets its response once a slot frees.
+    #[tokio::test]
+    async fn a_half_closed_request_keeps_its_place() {
+        let (port, cert, _) = upstream(false).await;
+        let target = format!("api.test:{port}");
+        let limited = proxy(
+            quick(&cert).with_max_connections(1),
+            ChildNetwork::Inherit,
+            true,
+        );
+        let (held, status) = connect_to(&limited, &target).await;
+        assert!(status.contains(" 200 "), "{status}");
+        let mut request = TcpStream::connect(limited.addr()).await.unwrap();
+        request
+            .write_all(
+                format!("GET http://{target}/other HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        request.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(held);
+        let mut response = Vec::new();
+        request.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.contains(" 200 OK"), "{response}");
+    }
+
     /// A request is checked before it waits for a slot: one without the
-    /// proxy's password gets its 407 at once, even with the limit reached.
+    /// proxy's password gets its 407, and a bad target its 400, at once, even
+    /// with the limit reached.
     #[tokio::test]
     async fn requests_are_checked_before_they_wait() {
         let (port, cert, _) = upstream(true).await;
@@ -2246,6 +2305,8 @@ mod tests {
         let started = std::time::Instant::now();
         let (_, status) = connect_to(&proxy, &target).await;
         assert!(status.contains(" 407 "), "{status}");
+        let (_, status) = connect_authorized(&proxy, "no-port").await;
+        assert!(status.contains(" 400 "), "{status}");
         assert!(started.elapsed() < Duration::from_millis(1500));
     }
 

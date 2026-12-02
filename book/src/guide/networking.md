@@ -61,7 +61,7 @@ The default `NetConfig` has sensible security defaults:
 
 | Setting | Default Value | Description |
 |---------|---------------|-------------|
-| `max_connections` | 10 | Maximum simultaneous connections, the guest's and its commands' together. A command's connection past it waits for one to close, up to `connect_timeout_ms`, then gets a `503` from the proxy; at most as many wait as the limit, and one past those gets the `503` at once. The guest's own connections fail at once |
+| `max_connections` | 10 | Maximum simultaneous connections, the guest's and its commands' together. A command's connection past it waits up to `connect_timeout_ms` for one to close (and then connects under its own `connect_timeout_ms`), then gets a `503` from the proxy; at most as many wait as the limit, and one past those gets the `503` at once. A request the proxy refuses for another reason (no password, a bad target) is answered at once. The guest's own connections fail at once |
 | `connect_timeout_ms` | 30,000 | Connection timeout (30 seconds) |
 | `io_timeout_ms` | 60,000 | Read/write timeout (60 seconds) |
 | `allow_all_hosts` | `false` | When true, all non-blocked hosts are allowed |
