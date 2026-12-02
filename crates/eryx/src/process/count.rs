@@ -6,8 +6,12 @@
 //! name, or `not_found` for a name that isn't one (logged at debug, never a
 //! label, as a script can make up any number of them).
 
+use std::time::Instant;
+
 /// The counter's name.
 const COMMANDS_TOTAL: &str = "eryx_commands_total";
+/// Each run's wall time, from its spawn to its end, by the same labels.
+const COMMAND_DURATION_SECONDS: &str = "eryx_command_duration_seconds";
 
 /// The `command` label of a spawn whose name isn't registered.
 const NOT_FOUND: &str = "not_found";
@@ -116,7 +120,7 @@ impl Outcome {
 /// Count a spawn of `name` refused before it ran; `registered` if a
 /// command is registered under it. An unregistered name is never a label,
 /// whatever refused it (a limit can, before the name is looked up).
-pub(super) fn refused(name: &str, registered: bool, error: &super::ProcessError) {
+pub(super) fn refused(name: &str, registered: bool, error: &super::ProcessError, spawned: Instant) {
     use super::ProcessError;
     let outcome = match error {
         ProcessError::CommandNotFound => Outcome::NotFound,
@@ -130,29 +134,34 @@ pub(super) fn refused(name: &str, registered: bool, error: &super::ProcessError)
         tracing::debug!(command = %name, ?outcome, "spawn of an unregistered command");
         NOT_FOUND
     };
-    count(command, outcome);
+    count(command, outcome, spawned);
 }
 
-fn count(command: &str, outcome: Outcome) {
-    metrics::counter!(
-        COMMANDS_TOTAL,
-        "command" => command.to_owned(),
-        "outcome" => outcome.label(),
-    )
-    .increment(1);
+/// Count a run of `command` that ended with `outcome`, and how long it took
+/// since it was `spawned`.
+fn count(command: &str, outcome: Outcome, spawned: Instant) {
+    let labels = [
+        ("command", command.to_owned()),
+        ("outcome", outcome.label().to_owned()),
+    ];
+    metrics::counter!(COMMANDS_TOTAL, &labels).increment(1);
+    metrics::histogram!(COMMAND_DURATION_SECONDS, &labels).record(spawned.elapsed().as_secs_f64());
 }
 
 /// Counts a run of the registered command `command` when dropped, as
 /// [`Killed`](Outcome::Killed) unless its outcome was set.
 pub(super) struct Run {
     command: String,
+    spawned: Instant,
     pub(super) outcome: Outcome,
 }
 
 impl Run {
-    pub(super) fn new(command: &str) -> Self {
+    /// The run of `command`, which was `spawned` then.
+    pub(super) fn new(command: &str, spawned: Instant) -> Self {
         Self {
             command: command.to_owned(),
+            spawned,
             outcome: Outcome::Killed,
         }
     }
@@ -160,32 +169,32 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        count(&self.command, self.outcome);
+        count(&self.command, self.outcome, self.spawned);
     }
 }
 
-/// Register `eryx_commands_total` at zero for each of `names` (registered
-/// commands) and every outcome, and for unregistered names, so a dashboard
-/// can tell zero from absent and `increase()` sees the first of each.
+/// Register `eryx_commands_total` at zero, and `eryx_command_duration_seconds`
+/// with no samples, for each of `names` (registered commands) and every
+/// outcome, and for unregistered names, so a dashboard can tell zero from
+/// absent and `increase()` sees the first of each.
 pub fn register_command_metrics<'a>(names: impl IntoIterator<Item = &'a str>) {
+    let register = |command: &str, outcome: Outcome| {
+        let labels = [
+            ("command", command.to_owned()),
+            ("outcome", outcome.label().to_owned()),
+        ];
+        metrics::counter!(COMMANDS_TOTAL, &labels).increment(0);
+        // Registering a histogram renders its series, with zero counts.
+        let _ = metrics::histogram!(COMMAND_DURATION_SECONDS, &labels);
+    };
     for name in names {
         for outcome in Outcome::ALL {
             if outcome != Outcome::NotFound {
-                metrics::counter!(
-                    COMMANDS_TOTAL,
-                    "command" => name.to_owned(),
-                    "outcome" => outcome.label(),
-                )
-                .increment(0);
+                register(name, outcome);
             }
         }
     }
-    metrics::counter!(
-        COMMANDS_TOTAL,
-        "command" => NOT_FOUND,
-        "outcome" => Outcome::NotFound.label(),
-    )
-    .increment(0);
+    register(NOT_FOUND, Outcome::NotFound);
 }
 
 #[cfg(test)]
@@ -203,8 +212,14 @@ mod tests {
                 "made-up-123",
                 false,
                 &super::super::ProcessError::LimitExceeded,
+                Instant::now(),
             );
-            refused("rg", true, &super::super::ProcessError::LimitExceeded);
+            refused(
+                "rg",
+                true,
+                &super::super::ProcessError::LimitExceeded,
+                Instant::now(),
+            );
         });
         let rendered = handle.render();
         assert!(!rendered.contains("made-up-123"), "{rendered}");
@@ -237,6 +252,15 @@ mod tests {
             );
             assert!(
                 rendered.contains(&series),
+                "missing {series} in:\n{rendered}"
+            );
+        }
+        for series in [
+            r#"eryx_command_duration_seconds_count{command="rg",outcome="trap"} 0"#,
+            r#"eryx_command_duration_seconds_count{command="not_found",outcome="not_found"} 0"#,
+        ] {
+            assert!(
+                rendered.contains(series),
                 "missing {series} in:\n{rendered}"
             );
         }
