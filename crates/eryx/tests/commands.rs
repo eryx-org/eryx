@@ -1357,6 +1357,75 @@ async fn p3_children_stream_through_pipes() {
     );
 }
 
+/// A command built with cooperative threads, against wasi-libc's
+/// coop-threads sysroot (tests/fixtures/threads-cmd, prebuilt: CI has no
+/// WASI SDK).
+fn threads_cmd() -> Command {
+    Command::from_bytes(include_bytes!("fixtures/threads-cmd/threads.wasm")).unwrap()
+}
+
+/// A command's threads run, and share the child's limits: its fuel, its
+/// timeout, cancellation, and the fibers one child may hold at once, past
+/// which the command fails and the script goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn cooperative_threads_share_the_childs_limits() {
+    let sandbox = shell()
+        .with_command("threads", threads_cmd())
+        .build()
+        .unwrap();
+    // More threads than the fiber limit, but they end as they go.
+    let out = sandbox.execute("threads sum 100").await.unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), "5050\n");
+
+    // 60 live at once fit; 70 don't, and the shell carries on.
+    let handle = sandbox.execute_cancellable("threads spin 60");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    handle.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(3), handle.wait())
+        .await
+        .expect("cancellation stops every thread")
+        .unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::Cancelled), "{err:?}");
+    let out = sandbox
+        .execute("threads spin 70; echo status $?")
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), "status 134\n");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("eryx: threads: failed"),
+        "{out:?}"
+    );
+
+    // Switching threads is host time, not fuel: spinning through yields
+    // burns 100M in about 15 s, so this budget is smaller than other tests'.
+    let sandbox = shell()
+        .with_command("threads", threads_cmd())
+        .with_resource_limits(ResourceLimits::default().with_max_fuel(5_000_000))
+        .build()
+        .unwrap();
+    let err = sandbox.execute("threads spin 8").await.unwrap_err();
+    assert!(
+        matches!(err.kind(), ErrorKind::FuelExhausted { .. }),
+        "{err:?}"
+    );
+
+    let sandbox = shell()
+        .with_command("threads", threads_cmd())
+        .with_resource_limits(
+            ResourceLimits::default().with_execution_timeout(Duration::from_millis(300)),
+        )
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let err = sandbox.execute("threads spin 8").await.unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::Timeout(_)), "{err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 /// A WASI 0.3 child burns the parent's fuel, stops at its timeout and
 /// cancellation, and draws on the children's memory pool.
 #[tokio::test(flavor = "multi_thread")]
