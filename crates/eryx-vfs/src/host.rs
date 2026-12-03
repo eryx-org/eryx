@@ -436,11 +436,20 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for VfsState<'_, S> 
 
     async fn readlink_at(
         &mut self,
-        _fd: Resource<VfsDescriptor>,
-        _path: String,
+        fd: Resource<VfsDescriptor>,
+        path: String,
     ) -> VfsFsResult<String> {
-        // Symlinks not supported in VFS
-        Err(crate::VfsError::PermissionDenied("symlinks not supported".to_string()).into())
+        // Storage has no symlinks, so this fails as reading a link at any
+        // other kind of entry does: `Invalid` (`EINVAL`) for a path that
+        // exists, which is how `realpath` learns a component isn't a link,
+        // and `NoEntry` for one that doesn't.
+        let descriptor = self.table.get(&fd)?;
+        if !descriptor.is_dir {
+            return Err(crate::VfsError::NotDirectory(descriptor.path.clone()).into());
+        }
+        let full_path = descriptor.resolve_path(&path)?;
+        self.ctx.storage.stat(&full_path).await?;
+        Err(crate::VfsError::InvalidPath(full_path).into())
     }
 
     async fn remove_directory_at(
