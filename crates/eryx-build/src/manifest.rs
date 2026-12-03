@@ -254,7 +254,8 @@ pub struct Build {
     /// at wasi-sdk 34 or later, and the `wasm32-wasip3` Rust target; C
     /// dependencies are compiled with the SDK's clang against the same
     /// sysroot. The host must enable the component model's threading
-    /// builtins to run the result.
+    /// builtins to run the result, and so must `wasmtime compile` for a
+    /// `[cwasm]`: put `-W component-model-threading` in its `flags`.
     #[serde(default)]
     pub threads: bool,
     /// Extra environment variables for the build command (e.g.
@@ -360,8 +361,18 @@ impl Manifest {
         manifest
             .resolve_source(base)
             .and_then(|()| manifest.check_std_tool())
+            .and_then(|()| manifest.check_threads())
             .with_context(|| format!("in manifest {}", path.display()))?;
         Ok(manifest)
+    }
+
+    /// Only the Rust lane builds with threads; another would ignore it.
+    fn check_threads(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.build.threads || self.lang == Lang::Rust,
+            "`[build] threads` is for the Rust lane"
+        );
+        Ok(())
     }
 
     /// A `std_tool` build is the Go fork itself, at the toolchain's commit,
@@ -616,6 +627,12 @@ mod tests {
         assert!(m.build.threads);
         let m: Manifest = toml::from_str(&toml("")).expect("should parse");
         assert!(!m.build.threads);
+        assert!(m.check_threads().is_ok());
+
+        // Another lane would build without them, so it's refused.
+        let c = toml("threads = true").replace(r#"lang = "rust""#, r#"lang = "c""#);
+        let m: Manifest = toml::from_str(&c).expect("should parse");
+        assert!(m.check_threads().is_err());
     }
 
     /// A coreutils-style Rust manifest parses `[build.env]` (used to set

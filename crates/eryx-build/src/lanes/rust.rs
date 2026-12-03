@@ -35,6 +35,11 @@ use crate::manifest::Manifest;
 /// What a build with threads targets (see the module docs).
 const WASIP3: &str = "wasm32-wasip3";
 
+/// The clang of the wasi-sdk at `sdk` that links for a build with threads.
+fn linker(sdk: &Path) -> PathBuf {
+    sdk.join("bin/wasm32-wasip3-clang")
+}
+
 /// The wasi-sdk at `WASI_SDK_PATH` and its cooperative-threads sysroot, for a
 /// build with threads.
 fn threads_sdk() -> Result<(PathBuf, PathBuf)> {
@@ -43,12 +48,13 @@ fn threads_sdk() -> Result<(PathBuf, PathBuf)> {
             .context("`[build] threads` needs WASI_SDK_PATH, pointing at wasi-sdk 34 or later")?,
     );
     let sysroot = sdk.join("share/wasi-sysroot/experimental-coop-threads");
-    if !sysroot.is_dir() {
+    if !sysroot.is_dir() || !linker(&sdk).is_file() {
         bail!(
-            "`[build] threads` needs wasi-sdk 34 or later: {} has no cooperative-threads \
-             sysroot ({})",
+            "`[build] threads` needs wasi-sdk 34 or later: {} lacks the cooperative-threads \
+             sysroot ({}) or {}",
             sdk.display(),
-            sysroot.display()
+            sysroot.display(),
+            linker(&sdk).display()
         );
     }
     Ok((sdk, sysroot))
@@ -63,6 +69,9 @@ pub fn build(manifest: &Manifest) -> Result<()> {
             manifest.name
         )
     })?;
+
+    // Before anything is patched: a build with threads can't start without it.
+    let threads = manifest.build.threads.then(threads_sdk).transpose()?;
 
     let source_dir = repo_root.join(&manifest.source.dir);
     let output_dir = repo_root.join(&manifest.output.dir);
@@ -80,7 +89,6 @@ pub fn build(manifest: &Manifest) -> Result<()> {
         run("bash", &[&patch_s], &source_dir, &[])?;
     }
 
-    let threads = manifest.build.threads.then(threads_sdk).transpose()?;
     let target = if threads.is_some() { WASIP3 } else { WASIP2 };
     let cwd_obj = super::cwd_from_pwd_obj(&output_dir, target)?;
     let exit_obj = rust_obj(
@@ -116,6 +124,29 @@ pub fn build(manifest: &Manifest) -> Result<()> {
         args.push("--locked".into());
     }
     args.extend(manifest.build.cargo_flags.iter().cloned());
+    // A build with threads adds rustflags for every link (see
+    // `threads_rustflags`), where cargo would take the build's own: after
+    // the `RUSTFLAGS` it's given, which cargo prefers to any in its config,
+    // or else as config, which cargo adds to the source tree's.
+    let inherited = inherited_rustflags(manifest);
+    let mut encoded_rustflags = None;
+    if let Some((_, sysroot)) = &threads {
+        let flags = threads_rustflags(sysroot)?;
+        match inherited {
+            Some(mut all) => {
+                all.extend(flags);
+                // Encoded, so a sysroot path with a space in it stays one flag.
+                encoded_rustflags = Some(all.join("\x1f"));
+            }
+            None => args.extend([
+                "--config".into(),
+                format!(
+                    "target.{WASIP3}.rustflags={}",
+                    serde_json::to_string(&flags).context("encoding rustflags")?
+                ),
+            ]),
+        }
+    }
     args.extend(["--".into()]);
     args.extend(link_args(&cwd_obj, &exit_obj, threads.is_some()));
     let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -132,18 +163,17 @@ pub fn build(manifest: &Manifest) -> Result<()> {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str())),
     );
-    // After the manifest's env: these carry its `RUSTFLAGS` (or the
-    // caller's), and cargo prefers the encoded form to that variable.
-    let rustflags = match manifest.build.env.get("RUSTFLAGS") {
-        Some(flags) => flags.clone(),
-        None => std::env::var("RUSTFLAGS").unwrap_or_default(),
-    };
+    // After the manifest's env: the SDK's clang as cargo's linker and the
+    // `cc` crate's compiler, and the rustflags when they go by env.
     let threads_env = threads
         .as_ref()
-        .map(|(sdk, sysroot)| threads_env(sdk, sysroot, &rustflags))
+        .map(|(sdk, sysroot)| threads_env(sdk, sysroot))
         .transpose()?
         .unwrap_or_default();
     envs.extend(threads_env.iter().map(|(k, v)| (*k, v.as_str())));
+    if let Some(flags) = &encoded_rustflags {
+        envs.push(("CARGO_ENCODED_RUSTFLAGS", flags));
+    }
     run("cargo", &args_ref, &source_dir, &envs)?;
 
     let artifact = target_dir
@@ -195,27 +225,32 @@ fn threads_rustflags(sysroot: &Path) -> Result<Vec<String>> {
     ])
 }
 
+/// The rustflags a build is given by environment, which cargo takes in
+/// place of any in its config: the manifest's `RUSTFLAGS`, else the caller's
+/// `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS`. Split as cargo splits them.
+fn inherited_rustflags(manifest: &Manifest) -> Option<Vec<String>> {
+    let spaced = |flags: &str| flags.split_whitespace().map(str::to_owned).collect();
+    if let Some(flags) = manifest.build.env.get("RUSTFLAGS") {
+        return Some(spaced(flags));
+    }
+    if let Ok(flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+        return Some(flags.split('\x1f').map(str::to_owned).collect());
+    }
+    std::env::var("RUSTFLAGS").ok().map(|flags| spaced(&flags))
+}
+
 /// The environment of a build with threads: the SDK's clang as cargo's
-/// linker and as the `cc` crate's compiler, against `sysroot`, and
-/// [`threads_rustflags`] after `rustflags` (the build's own `RUSTFLAGS`,
-/// which cargo would otherwise take instead of them).
-fn threads_env(sdk: &Path, sysroot: &Path, rustflags: &str) -> Result<Vec<(&'static str, String)>> {
+/// linker and as the `cc` crate's compiler, against `sysroot`.
+fn threads_env(sdk: &Path, sysroot: &Path) -> Result<Vec<(&'static str, String)>> {
     let bin = |name: &str| path_str(&sdk.join("bin").join(name));
-    let mut flags: Vec<String> = rustflags.split_whitespace().map(str::to_owned).collect();
-    flags.extend(threads_rustflags(sysroot)?);
     Ok(vec![
-        (
-            "CARGO_TARGET_WASM32_WASIP3_LINKER",
-            bin("wasm32-wasip3-clang")?,
-        ),
+        ("CARGO_TARGET_WASM32_WASIP3_LINKER", path_str(&linker(sdk))?),
         ("CC_wasm32_wasip3", bin("clang")?),
         ("AR_wasm32_wasip3", bin("llvm-ar")?),
         (
             "CFLAGS_wasm32_wasip3",
             format!("--target={WASIP3} --sysroot={}", path_str(sysroot)?),
         ),
-        // Encoded, so a sysroot path with a space in it stays one flag.
-        ("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f")),
     ])
 }
 
@@ -307,8 +342,8 @@ mod tests {
         Ok(())
     }
 
-    /// A build with threads spells the linker's flag for clang, and puts
-    /// the sysroot's flags after the build's own for every link.
+    /// A build with threads spells the linker's flag for clang, and its
+    /// rustflags name the sysroot as one flag whatever its path.
     #[test]
     fn threads_link_through_clang() -> Result<()> {
         assert_eq!(
@@ -319,16 +354,9 @@ mod tests {
             link_args("cwd.o", "exit.o", true).join(" "),
             "-C link-arg=cwd.o -C link-arg=exit.o -C link-arg=-Wl,--wrap=__main_void"
         );
-        let env = threads_env(Path::new("/sdk"), Path::new("/sdk/my root"), "--cfg  x")?;
-        let encoded = env.last().map(|(_, flags)| flags.as_str());
         assert_eq!(
-            encoded
-                .unwrap_or_default()
-                .split('\x1f')
-                .collect::<Vec<_>>(),
+            threads_rustflags(Path::new("/sdk/my root"))?,
             [
-                "--cfg",
-                "x",
                 "-Clink-self-contained=n",
                 "-Clink-arg=--sysroot=/sdk/my root",
                 "-Clink-arg=-Wl,--export=cabi_realloc"
@@ -368,7 +396,7 @@ mod tests {
             .arg(&component)
             .arg(dir.join("t.rs"))
             .arg("-C")
-            .arg(format!("linker={}", threads_env(&sdk, &sysroot, "")?[0].1))
+            .arg(format!("linker={}", linker(&sdk).display()))
             .args(threads_rustflags(&sysroot)?)
             .args(link_args(&cwd_obj, &exit_obj, true))
             .status()?;
