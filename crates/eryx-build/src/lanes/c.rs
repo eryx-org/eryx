@@ -99,7 +99,7 @@ pub fn build(manifest: &Manifest) -> Result<()> {
 
     // The main build's own glue: the start-in-$PWD constructor, the exit
     // status shim, WIT bindings, then shims.
-    shim_objs.push(super::cwd_from_pwd_obj(&output_dir)?);
+    shim_objs.push(super::cwd_from_pwd_obj(&output_dir, super::WASIP2)?);
     shim_objs.extend(exit_code_objs(manifest, &clang, &output_dir)?);
     if let Some(wit) = &manifest.build.wit {
         shim_objs.extend(build_wit(manifest, wit, &clang, &output_dir, &repo_root)?);

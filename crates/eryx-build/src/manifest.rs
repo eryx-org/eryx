@@ -246,6 +246,18 @@ pub struct Build {
     /// `--features foo`).
     #[serde(default)]
     pub cargo_flags: Vec<String>,
+    /// Rust lane: build for `wasm32-wasip3` against wasi-sdk's
+    /// cooperative-threads sysroot instead of `wasm32-wasip2`, so
+    /// `std::thread` works: for tools built around a thread pool or a
+    /// multi-thread async runtime. The threads take turns (one runs until it
+    /// blocks or yields), so nothing runs in parallel. Needs `WASI_SDK_PATH`
+    /// at wasi-sdk 34 or later, and the `wasm32-wasip3` Rust target; C
+    /// dependencies are compiled with the SDK's clang against the same
+    /// sysroot. The host must enable the component model's threading
+    /// builtins to run the result, and so must `wasmtime compile` for a
+    /// `[cwasm]`: put `-W component-model-threading` in its `flags`.
+    #[serde(default)]
+    pub threads: bool,
     /// Extra environment variables for the build command (e.g.
     /// `RUSTC_BOOTSTRAP = "1"` to let a stable toolchain use an unstable std
     /// feature). Currently honored by the Rust lane.
@@ -349,8 +361,18 @@ impl Manifest {
         manifest
             .resolve_source(base)
             .and_then(|()| manifest.check_std_tool())
+            .and_then(|()| manifest.check_threads())
             .with_context(|| format!("in manifest {}", path.display()))?;
         Ok(manifest)
+    }
+
+    /// Only the Rust lane builds with threads; another would ignore it.
+    fn check_threads(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.build.threads || self.lang == Lang::Rust,
+            "`[build] threads` is for the Rust lane"
+        );
+        Ok(())
     }
 
     /// A `std_tool` build is the Go fork itself, at the toolchain's commit,
@@ -577,6 +599,40 @@ mod tests {
         assert_eq!(m.build.bin.as_deref(), Some("rg"));
         assert_eq!(m.build.cargo_flags, ["--no-default-features"]);
         assert!(m.build.env.is_empty());
+    }
+
+    /// `[build] threads` selects the Rust lane's cooperative-threads build,
+    /// and is off unless set.
+    #[test]
+    fn parses_threads() {
+        let toml = |threads: &str| {
+            format!(
+                r#"
+                name = "pnpm"
+                license = "MIT"
+                lang = "rust"
+                [source]
+                repo = "https://github.com/pnpm/pnpm.git"
+                ref = "v12.26.0"
+                dir = "scratch/pnpm"
+                [build]
+                bin = "pnpm"
+                {threads}
+                [output]
+                dir = "scratch/pnpm-component"
+            "#
+            )
+        };
+        let m: Manifest = toml::from_str(&toml("threads = true")).expect("should parse");
+        assert!(m.build.threads);
+        let m: Manifest = toml::from_str(&toml("")).expect("should parse");
+        assert!(!m.build.threads);
+        assert!(m.check_threads().is_ok());
+
+        // Another lane would build without them, so it's refused.
+        let c = toml("threads = true").replace(r#"lang = "rust""#, r#"lang = "c""#);
+        let m: Manifest = toml::from_str(&c).expect("should parse");
+        assert!(m.check_threads().is_err());
     }
 
     /// A coreutils-style Rust manifest parses `[build.env]` (used to set

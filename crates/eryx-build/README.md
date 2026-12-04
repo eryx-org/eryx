@@ -30,7 +30,7 @@ relative to that root, and sources are fetched into its `scratch/` dir.
 
 | `lang` | Builds with | Needs on the build machine |
 |---|---|---|
-| `rust` | `cargo build --release --target wasm32-wasip2` | `cargo` and the `wasm32-wasip2` target |
+| `rust` | `cargo build --release --target wasm32-wasip2`, or `wasm32-wasip3` with cooperative threads for `[build] threads = true` | `cargo` and the `wasm32-wasip2` target; with threads, the `wasm32-wasip3` target and `WASI_SDK_PATH` pointing at wasi-sdk 34 or later |
 | `c` | wasi-sdk's clang: plain, CMake, autotools or make | `WASI_SDK_PATH` pointing at wasi-sdk, `wit-bindgen`, and `rustc` with the `wasm32-wasip2` target |
 | `go` | the wasip3 Go fork, componentized with `wasm-tools` | the fork, built by `eryx-build toolchain go` (see below) |
 
