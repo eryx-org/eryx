@@ -41,19 +41,24 @@ and an edit uploads a few chunks.
 | `eryx-volume` | host | A volume: chunks by index, kept in an object store under their hash. Versions, a local cache, read-ahead, S3 access. No Wasmtime, no paths. |
 | `eryx-volfs` | sandbox | The filesystem kept on a volume. Plain Rust, no `unsafe`; tested natively. |
 | `eryx-guest-fs` | sandbox | `eryx-volfs` as a component that imports a volume and a clock and exports the filesystem. |
-| `eryx-vfs` (feature `volume`) | host | `VolumeStorage`: runs the guest under Wasmtime and serves it as a `VfsStorage`. |
+| `eryx-vfs` (feature `guest-fs`) | host | `GuestFsStorage`: runs a filesystem guest under Wasmtime and serves it as a `VfsStorage`. It knows nothing of chunks: what the guest keeps its files in is a `GuestFsBacking`. |
+| `eryx-vfs` (feature `volume`) | host | A volume's `Device` as a `GuestFsBacking`: the guest's `eryx:volume/device` import. |
 | `eryx-server` (`volumes.rs`) | host | Volumes for a request: opened before its code runs, stored after, with their objects behind URLs the client signs, in S3, or on the server's disk. |
 
 ```text
  the sandbox's program          the filesystem guest            the host
        |  wasi:filesystem              |                           |
        +----> HybridVfsCtx ---path---> | paths, inodes, layout     |
-              VolumeStorage            | ---- get/put(index) ----> | eryx-volume: chunks by index,
+              GuestFsStorage           | ---- get/put(index) ----> | eryx-volume: chunks by index,
                                        |                           | stored under their hash
 ```
 
-The interface between the two guests' worlds and the host is
-[`crates/eryx-vfs/wit-volume/volume.wit`](../crates/eryx-vfs/wit-volume/volume.wit).
+The interfaces are two packages, as the two halves are two things. What a
+filesystem guest is, whatever it is kept in, is
+[`eryx:guest-fs`](../crates/eryx-vfs/wit-guest-fs/guest-fs.wit): it exports
+`filesystem` and may import `clock`. What a volume is to a guest is
+[`eryx:volume`](../crates/eryx-vfs/wit-volume/volume.wit): `device`, chunks
+by index. `eryx-guest-fs` is the guest that puts the first on the second.
 
 ## Over gRPC
 
@@ -107,11 +112,11 @@ one, and whether to move it.
 
 ```rust
 use std::sync::Arc;
-use eryx_vfs::{VolumeFs, VolumeMountOptions, VolumeStorage};
+use eryx_vfs::{GuestFs, GuestFsOptions, GuestFsStorage};
 use eryx_volume::{DirObjects, Geometry, Volume, VolumeOptions};
 
 // Once per process: the filesystem guest, from `mise run build-fs-guest`.
-let fs = VolumeFs::new(&std::fs::read("crates/eryx-runtime/volume-fs.wasm")?)?;
+let fs = GuestFs::new(&std::fs::read("crates/eryx-runtime/volume-fs.wasm")?)?;
 
 // For each run: the version of the volume the run starts from.
 let objects = Arc::new(DirObjects::new("/var/lib/volumes/tenant-1/home")?);
@@ -124,8 +129,8 @@ let volume = match current_root {
         VolumeOptions::default(),
     ),
 };
-let options = VolumeMountOptions { format: current_root.is_none(), ..Default::default() };
-let storage = Arc::new(VolumeStorage::mount(&fs, volume, "/workspace", options).await?);
+let options = GuestFsOptions { format: current_root.is_none(), ..Default::default() };
+let storage = Arc::new(GuestFsStorage::mount(&fs, volume, "/workspace", options).await?);
 
 let sandbox = eryx::Sandbox::embedded()
     .with_volume(eryx::VolumeMount::storage("/workspace", storage.clone()))
@@ -136,7 +141,7 @@ drop(sandbox);
 // Land what the run left. `root` is `None` if nothing changed.
 let unmounted = storage.unmount().await?;
 unmounted.synced?;
-let outcome = unmounted.device.finish().await?;
+let outcome = unmounted.backing.finish().await?;
 if let Some(root) = outcome.root {
     // Compare-and-swap `current_root` (outcome.base -> root) wherever it is kept.
 }
@@ -265,16 +270,25 @@ volume. Nothing is ordered or journalled: the volume makes it atomic.
 to inodes of the kind they say, link counts, directories know their parent,
 extents lie in packs, the packs' counts of live bytes add up).
 
-## The storage (`eryx_vfs::VolumeStorage`)
+## The storage (`eryx_vfs::GuestFsStorage`)
 
-`VolumeStorage` implements `VfsStorage` by calling the guest. The mount point
-is taken off the front of a path and the rest is passed on as a string.
+`GuestFsStorage` implements `VfsStorage` by calling a filesystem guest. The
+mount point is taken off the front of a path and the rest is passed on as a
+string. It is the same for any guest that exports `eryx:guest-fs/filesystem`,
+and knows nothing of chunks or volumes.
 
-- The guest imports `eryx:volume/device` and `eryx:volume/clock` and nothing
-  else, which `VolumeFs::new` checks. It has no WASI and no host directory.
+- What the guest keeps its files in is its **backing** (`GuestFsBacking`):
+  the host's side of the guest's other imports. A backing defines them in
+  the guest's linker, and gets itself back when the filesystem is
+  unmounted. Any `eryx_volume::Device` is one (feature `volume`), offering
+  `eryx:volume/device`; a filesystem kept in something else brings its own.
+- The guest is offered the time and what its backing defines, and nothing
+  else: no WASI and no host directory. One that imports more is not
+  started. `GuestFs::runs_on` checks that before there is anything to
+  mount, as the server does when it starts.
 - It gets a memory limit and a time limit for each call. A guest that traps
   or runs out of time is not called again: every operation after that fails,
-  and the device still has every state flushed before.
+  and the backing still has every state synced before.
 - Operations run one at a time, in the order they began. One that has begun
   is finished whatever becomes of its caller: where it was first polled if
   it can finish there, and otherwise on a task of its own. So a caller that
@@ -288,7 +302,7 @@ is taken off the front of a path and the rest is passed on as a string.
 
 ### What the host still does with a path
 
-`VolumeStorage` sits under the hybrid VFS, which still handles the sandbox's
+`GuestFsStorage` sits under the hybrid VFS, which still handles the sandbox's
 paths for it as for every storage: it normalizes them (`.` and `..`, by
 text), keeps a descriptor's path, tracks files unlinked while open by path,
 and hashes a path into the inode number the guest sees. None of that names
@@ -305,7 +319,7 @@ directory's inode and a path relative to it).
 ## What was measured
 
 The working tree of a large repository: 84,541 files in 17,389 directories,
-776 MiB, loaded through `VolumeStorage` with the filesystem guest under
+776 MiB, loaded through `GuestFsStorage` with the filesystem guest under
 Wasmtime 51, on a store with 20 ms added to every `GET` and 30 ms to every
 `PUT` (`cargo run --release -p eryx-vfs --features volume --example
 volume_tree`, on an 8-core arm64 VM).
@@ -351,7 +365,7 @@ twice is fetched twice.
   interface doesn't.
 - **Giving back the space of overwritten file data.** A pack is freed when
   nothing refers to any of it. One that is partly dead keeps its dead bytes;
-  nothing rewrites it yet. `VolumeStorage::usage` reports them.
+  nothing rewrites it yet. `GuestFsStorage::usage` reports them.
 - **Compacting the database.** Space freed in it is reused, not returned.
 - **Merging two runs that overlapped.** Versions are per volume; a caller
   that loses the compare-and-swap has the run's root and nothing to merge it
@@ -360,7 +374,7 @@ twice is fetched twice.
   as a storage volume, as above; the bindings have none.
 - **A guest embedded in `eryx`.** The server embeds the filesystem guest
   (its build script, from `mise run build-fs-guest` or
-  `ERYX_VOLUME_FS_WASM`); `VolumeFs::new` is handed the component's bytes.
+  `ERYX_VOLUME_FS_WASM`); `GuestFs::new` is handed the component's bytes.
 - **Garbage collection** of objects no version names: the client's, from
   the [manifests](#manifests).
 - **A limit on what a run may store.** A volume's size bounds what a version

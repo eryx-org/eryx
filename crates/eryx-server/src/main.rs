@@ -1075,7 +1075,7 @@ async fn volume_service(args: &Args) -> Result<Option<VolumeService>, Box<dyn st
     } else {
         "the one built in"
     };
-    let fs = tokio::task::spawn_blocking(move || eryx_vfs::VolumeFs::new(&component))
+    let fs = tokio::task::spawn_blocking(move || eryx_vfs::GuestFs::new(&component))
         .await?
         .map_err(|e| format!("the volume filesystem ({source}) can't be used: {e:#}"))?;
     let limits = VolumeLimits {

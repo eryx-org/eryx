@@ -19,7 +19,8 @@ async-trait.workspace = true
 bitflags = "2"
 bytes.workspace = true
 cap-primitives = "4"
-# A volume's chunks: what `VolumeStorage` gives its filesystem guest.
+# A volume's device: what the `volume` feature lets a filesystem guest be
+# kept on.
 eryx-volume = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 # /dev/urandom.
@@ -39,9 +40,13 @@ rustix = { workspace = true, features = ["fs", "process"] } #unified
 ## Derive serde `Serialize`/`Deserialize` on the snapshot types, enabling
 ## persistence of an `InMemoryStorage` snapshot to bytes.
 serde = ["dep:serde"]
-## `VolumeStorage`: storage in a volume of opaque chunks (`eryx-volume`),
-## with the filesystem run in the sandbox as a guest of its own.
-volume = ["dep:eryx-volume", "dep:futures", "tokio/rt", "tokio/time"]
+## `GuestFsStorage`: a storage whose filesystem runs in the sandbox, as a
+## WebAssembly guest of its own. What the guest keeps its files in is a
+## `GuestFsBacking`.
+guest-fs = ["dep:futures", "tokio/rt", "tokio/time"]
+## A volume of opaque chunks (`eryx-volume`) as a `GuestFsBacking`: any
+## `eryx_volume::Device` is one.
+volume = ["guest-fs", "dep:eryx-volume"]
 
 # The repo's feature-combinations CI runs `cargo check-all-features -- -p eryx`,
 # which pins `-p eryx` while enumerating every workspace crate's features —
@@ -49,7 +54,7 @@ volume = ["dep:eryx-volume", "dep:futures", "tokio/rt", "tokio/time"]
 # and errors ("package 'eryx' does not contain this feature"). Exclude it from
 # the powerset; it's exercised directly by eryx-vfs's own tests + downstream.
 [package.metadata.cargo-all-features]
-denylist = ["serde", "volume"]
+denylist = ["serde", "guest-fs", "volume"]
 
 [dev-dependencies]
 serde_json.workspace = true

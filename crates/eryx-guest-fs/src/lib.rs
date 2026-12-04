@@ -1,9 +1,9 @@
-//! The filesystem guest: [`eryx_volfs`] behind the `eryx:volume/filesystem`
-//! interface.
+//! The filesystem guest: [`eryx_volfs`] behind the `eryx:guest-fs/filesystem`
+//! interface, kept on the volume it is given as `eryx:volume/device`.
 //!
-//! It imports a volume (numbered chunks of bytes) and a clock, and nothing
-//! else: no WASI, no host directory. Everything that knows what a path or a
-//! chunk means is in here, inside the sandbox.
+//! It imports that volume (numbered chunks of bytes) and a clock, and
+//! nothing else: no WASI, no host directory. Everything that knows what a
+//! path or a chunk means is in here, inside the sandbox.
 
 #![deny(unsafe_code)]
 
@@ -16,16 +16,19 @@ mod bindings {
     #![allow(unsafe_code, missing_docs, clippy::all)]
 
     wit_bindgen::generate!({
-        world: "filesystem-guest",
-        path: "../eryx-vfs/wit-volume",
+        world: "eryx:volume-fs-guest/guest",
+        path: ["../eryx-vfs/wit-guest-fs", "../eryx-vfs/wit-volume", "wit"],
+        // The interfaces are other packages' than the world's.
+        generate_all,
     });
 }
 
-use bindings::eryx::volume::{clock, device};
-use bindings::exports::eryx::volume::filesystem as wit;
+use bindings::eryx::guest_fs::clock;
+use bindings::eryx::volume::device;
+use bindings::exports::eryx::guest_fs::filesystem as wit;
 
-/// The volume the host attached under a number.
-struct Device(u32);
+/// The volume this guest was given.
+struct Device;
 
 fn chunk_error(e: device::Error) -> ChunkError {
     match e {
@@ -39,34 +42,27 @@ fn chunk_error(e: device::Error) -> ChunkError {
 
 impl Chunks for Device {
     fn geometry(&self) -> Geometry {
-        // A device that isn't there has no chunks, which no filesystem
-        // mounts on.
-        device::get_geometry(self.0).map_or(
-            Geometry {
-                chunk_max: 0,
-                chunk_count: 0,
-            },
-            |g| Geometry {
-                chunk_max: g.chunk_max,
-                chunk_count: g.chunk_count,
-            },
-        )
+        let geometry = device::get_geometry();
+        Geometry {
+            chunk_max: geometry.chunk_max,
+            chunk_count: geometry.chunk_count,
+        }
     }
 
     fn get(&mut self, index: u32) -> Result<Option<Vec<u8>>, ChunkError> {
-        device::get(self.0, index).map_err(chunk_error)
+        device::get(index).map_err(chunk_error)
     }
 
     fn put(&mut self, index: u32, data: &[u8]) -> Result<(), ChunkError> {
-        device::put(self.0, index, data).map_err(chunk_error)
+        device::put(index, data).map_err(chunk_error)
     }
 
     fn discard(&mut self, first: u32, count: u32) -> Result<(), ChunkError> {
-        device::discard(self.0, first, count).map_err(chunk_error)
+        device::discard(first, count).map_err(chunk_error)
     }
 
     fn flush(&mut self) -> Result<(), ChunkError> {
-        device::flush(self.0).map_err(chunk_error)
+        device::flush().map_err(chunk_error)
     }
 }
 
@@ -97,7 +93,7 @@ fn errno(e: Errno) -> wit::Errno {
         Errno::ReadOnly => wit::Errno::ReadOnly,
         Errno::Io => wit::Errno::Io,
         Errno::NotFormatted => wit::Errno::NotFormatted,
-        Errno::BadVolume => wit::Errno::BadVolume,
+        Errno::BadVolume => wit::Errno::UnknownFormat,
     }
 }
 
@@ -129,7 +125,7 @@ fn text(bytes: Vec<u8>) -> String {
 struct Guest;
 
 impl wit::Guest for Guest {
-    fn mount(device: u32, read_only: bool, format: bool) -> Result<(), wit::Errno> {
+    fn mount(read_only: bool, format: bool) -> Result<(), wit::Errno> {
         let mut mounted = MOUNTED.lock().unwrap_or_else(|e| e.into_inner());
         if mounted.is_some() {
             return Err(wit::Errno::NotMounted);
@@ -139,7 +135,7 @@ impl wit::Guest for Guest {
             format,
             ..Options::default()
         };
-        *mounted = Some(Fs::mount(Device(device), options, clock::now).map_err(errno)?);
+        *mounted = Some(Fs::mount(Device, options, clock::now).map_err(errno)?);
         Ok(())
     }
 
@@ -255,15 +251,14 @@ impl wit::Guest for Guest {
     }
 
     fn get_usage() -> Result<wit::Usage, wit::Errno> {
+        // The interface counts in bytes; this filesystem, in chunks.
         with(Fs::usage).map(|u| wit::Usage {
-            chunk_bytes: u.chunk_bytes,
-            chunks: u.chunks,
-            meta_chunks: u.meta_chunks,
-            pack_chunks: u.pack_chunks,
-            free_chunks: u.free_chunks,
-            nodes: u.inodes,
-            live_bytes: u.live_bytes,
+            total_bytes: u.chunks.saturating_mul(u.chunk_bytes),
+            free_bytes: u.free_chunks.saturating_mul(u.chunk_bytes),
+            meta_bytes: u.meta_chunks.saturating_mul(u.chunk_bytes),
+            used_bytes: u.live_bytes,
             dead_bytes: u.dead_bytes,
+            nodes: u.inodes,
         })
     }
 

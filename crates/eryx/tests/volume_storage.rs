@@ -1,6 +1,6 @@
 //! Sandboxed programs with their files in a volume: numbered chunks of bytes
 //! that the host stores and never reads, with the filesystem a WebAssembly
-//! guest of its own (`eryx_vfs::VolumeStorage`).
+//! guest of its own (`eryx_vfs::GuestFsStorage`).
 //!
 //! The filesystem guest (crates/eryx-guest-fs) is built on first use, which
 //! needs `rustup target add wasm32-unknown-unknown`.
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use eryx::{Sandbox, VolumeMount};
-use eryx_vfs::{VfsStorage, VolumeFs, VolumeMountOptions, VolumeStorage};
+use eryx_vfs::{GuestFs, GuestFsOptions, GuestFsStorage, VfsStorage};
 use eryx_volume::{Geometry, Hash, MemoryObjects, Volume, VolumeOptions};
 
 /// A gibibyte of megabyte chunks.
@@ -24,8 +24,8 @@ const GEOMETRY: Geometry = Geometry {
     chunk_count: 1024,
 };
 
-fn guest() -> &'static VolumeFs {
-    static GUEST: OnceLock<VolumeFs> = OnceLock::new();
+fn guest() -> &'static GuestFs {
+    static GUEST: OnceLock<GuestFs> = OnceLock::new();
     GUEST.get_or_init(|| {
         let manifest =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eryx-guest-fs/Cargo.toml");
@@ -52,36 +52,36 @@ fn guest() -> &'static VolumeFs {
             .validate(true)
             .encode()
             .unwrap();
-        VolumeFs::new(&component).unwrap()
+        GuestFs::new(&component).unwrap()
     })
 }
 
 /// A version of a volume (a new one for `None`), mounted at `/workspace`.
-async fn mount(objects: &Arc<MemoryObjects>, root: Option<Hash>) -> Arc<VolumeStorage<Volume>> {
+async fn mount(objects: &Arc<MemoryObjects>, root: Option<Hash>) -> Arc<GuestFsStorage<Volume>> {
     let options = VolumeOptions::default();
     let volume = match root {
         Some(root) => Volume::open(objects.clone(), root, options).await.unwrap(),
         None => Volume::create(objects.clone(), GEOMETRY, options),
     };
-    let mount = VolumeMountOptions {
+    let mount = GuestFsOptions {
         format: root.is_none(),
-        ..VolumeMountOptions::default()
+        ..GuestFsOptions::default()
     };
-    let storage = VolumeStorage::mount(guest(), volume, "/workspace", mount)
+    let storage = GuestFsStorage::mount(guest(), volume, "/workspace", mount)
         .await
         .unwrap();
     Arc::new(storage)
 }
 
 /// Unmount, and land what the run left as the volume's next version.
-async fn finish(storage: &VolumeStorage<Volume>) -> Option<Hash> {
+async fn finish(storage: &GuestFsStorage<Volume>) -> Option<Hash> {
     let unmounted = storage.unmount().await.unwrap();
     unmounted.synced.unwrap();
     eprintln!(
         "the filesystem had {} MiB of memory at most",
         unmounted.memory_peak >> 20
     );
-    unmounted.device.finish().await.unwrap().root
+    unmounted.backing.finish().await.unwrap().root
 }
 
 /// Python reads and writes files on a volume, and the next run finds them.

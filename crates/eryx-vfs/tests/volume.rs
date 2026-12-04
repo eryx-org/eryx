@@ -1,5 +1,5 @@
-//! `VolumeStorage`: files in a volume of opaque chunks, with the filesystem
-//! a WebAssembly guest of its own.
+//! `GuestFsStorage` on a volume: files in a volume of opaque chunks, with
+//! the filesystem a WebAssembly guest of its own.
 //!
 //! The filesystem guest (crates/eryx-guest-fs) is built on first use, which
 //! needs the `wasm32-unknown-unknown` target; the tests that run a program
@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use eryx_vfs::{
-    ArcStorage, DirPerms, FilePerms, HybridVfsCtx, HybridVfsState, HybridVfsView, VfsError,
-    VfsStorage, VolumeFs, VolumeMountOptions, VolumeStorage, add_hybrid_vfs_to_linker_p3,
+    ArcStorage, DirPerms, FilePerms, GuestFs, GuestFsBacking, GuestFsOptions, GuestFsState,
+    GuestFsStorage, HybridVfsCtx, HybridVfsState, HybridVfsView, VfsError, VfsStorage,
+    add_hybrid_vfs_to_linker_p3,
 };
 use eryx_volume::{
     Device, DeviceError, Geometry, Hash, MemoryDevice, MemoryObjects, Volume, VolumeOptions,
@@ -73,46 +74,46 @@ fn guest_component() -> &'static Vec<u8> {
     })
 }
 
-fn guest() -> &'static VolumeFs {
-    static GUEST: OnceLock<VolumeFs> = OnceLock::new();
-    GUEST.get_or_init(|| VolumeFs::new(guest_component()).unwrap())
+fn guest() -> &'static GuestFs {
+    static GUEST: OnceLock<GuestFs> = OnceLock::new();
+    GUEST.get_or_init(|| GuestFs::new(guest_component()).unwrap())
 }
 
-fn formatting() -> VolumeMountOptions {
-    VolumeMountOptions {
+fn formatting() -> GuestFsOptions {
+    GuestFsOptions {
         format: true,
-        ..VolumeMountOptions::default()
+        ..GuestFsOptions::default()
     }
 }
 
 /// A new volume in `objects`, mounted at `/data`.
-async fn new_volume(objects: &Arc<MemoryObjects>) -> Arc<VolumeStorage<Volume>> {
+async fn new_volume(objects: &Arc<MemoryObjects>) -> Arc<GuestFsStorage<Volume>> {
     let volume = Volume::create(objects.clone(), GEOMETRY, VolumeOptions::default());
     Arc::new(
-        VolumeStorage::mount(guest(), volume, "/data", formatting())
+        GuestFsStorage::mount(guest(), volume, "/data", formatting())
             .await
             .unwrap(),
     )
 }
 
 /// The version `root` of a volume in `objects`, mounted at `/data`.
-async fn open_volume(objects: &Arc<MemoryObjects>, root: Hash) -> Arc<VolumeStorage<Volume>> {
+async fn open_volume(objects: &Arc<MemoryObjects>, root: Hash) -> Arc<GuestFsStorage<Volume>> {
     let volume = Volume::open(objects.clone(), root, VolumeOptions::default())
         .await
         .unwrap();
-    let options = VolumeMountOptions::default();
+    let options = GuestFsOptions::default();
     Arc::new(
-        VolumeStorage::mount(guest(), volume, "/data", options)
+        GuestFsStorage::mount(guest(), volume, "/data", options)
             .await
             .unwrap(),
     )
 }
 
 /// Unmount, and land what the run flushed as the volume's next version.
-async fn finish(storage: &VolumeStorage<Volume>) -> Option<Hash> {
+async fn finish(storage: &GuestFsStorage<Volume>) -> Option<Hash> {
     let unmounted = storage.unmount().await.unwrap();
     unmounted.synced.unwrap();
-    unmounted.device.finish().await.unwrap().root
+    unmounted.backing.finish().await.unwrap().root
 }
 
 #[track_caller]
@@ -133,10 +134,103 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// A backing that offers a guest nothing.
+struct Nothing;
+
+impl GuestFsBacking for Nothing {
+    fn add_to_linker(_: &mut Linker<GuestFsState<Self>>) -> wasmtime::Result<()> {
+        Ok(())
+    }
+}
+
+/// A backing that isn't a [`Device`]: it serves the guest's imports itself,
+/// from chunks it keeps in memory, and counts what it is asked.
+#[derive(Default)]
+struct Counted {
+    chunks: std::collections::HashMap<u32, Vec<u8>>,
+    gets: usize,
+    puts: usize,
+    flushes: usize,
+}
+
+mod on_volume {
+    wasmtime::component::bindgen!({
+        path: "wit-volume",
+        world: "on-volume",
+        imports: { default: async },
+    });
+}
+
+use on_volume::eryx::volume::device as wit_device;
+
+impl wit_device::Host for Counted {
+    async fn get_geometry(&mut self) -> wit_device::Geometry {
+        wit_device::Geometry {
+            chunk_max: GEOMETRY.chunk_max,
+            chunk_count: GEOMETRY.chunk_count,
+        }
+    }
+
+    async fn get(&mut self, index: u32) -> Result<Option<Vec<u8>>, wit_device::Error> {
+        self.gets += 1;
+        Ok(self.chunks.get(&index).cloned())
+    }
+
+    async fn put(&mut self, index: u32, data: Vec<u8>) -> Result<(), wit_device::Error> {
+        self.puts += 1;
+        self.chunks.insert(index, data);
+        Ok(())
+    }
+
+    async fn discard(&mut self, first: u32, count: u32) -> Result<(), wit_device::Error> {
+        for index in first..first.saturating_add(count) {
+            self.chunks.remove(&index);
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), wit_device::Error> {
+        self.flushes += 1;
+        Ok(())
+    }
+}
+
+impl GuestFsBacking for Counted {
+    fn add_to_linker(linker: &mut Linker<GuestFsState<Self>>) -> wasmtime::Result<()> {
+        wit_device::add_to_linker::<_, wasmtime::component::HasSelf<Self>>(linker, |state| {
+            state.backing()
+        })
+    }
+}
+
+/// What a guest is kept in is its backing's business, not the storage's: a
+/// backing defines the guest's imports, and gets itself back at the end.
+#[tokio::test]
+async fn a_backing_of_ones_own_serves_the_guest() {
+    guest().runs_on::<Counted>().unwrap();
+    let storage = GuestFsStorage::mount(guest(), Counted::default(), "/data", formatting())
+        .await
+        .unwrap();
+    storage.write("/data/a.txt", b"kept").await.unwrap();
+    let unmounted = storage.unmount().await.unwrap();
+    unmounted.synced.unwrap();
+    let backing = unmounted.backing;
+    assert!(
+        backing.puts > 0 && backing.flushes > 0,
+        "nothing was stored"
+    );
+
+    // The same chunks, mounted again, hold the file.
+    let storage = GuestFsStorage::mount(guest(), backing, "/data", GuestFsOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(storage.read("/data/a.txt").await.unwrap(), b"kept");
+    assert!(storage.abandon().await.unwrap().gets > 0);
+}
+
 #[tokio::test]
 async fn the_guest_is_given_a_volume_and_a_clock_and_nothing_else() {
-    // What the guest asks for is what it is given: checked when it is
-    // compiled, so a guest that grew a WASI import would not mount at all.
+    // What the guest asks for: chunks and the time. No WASI, no directory.
     let engine = Engine::default();
     let component = Component::new(&engine, guest_component()).unwrap();
     let mut imports: Vec<String> = component
@@ -147,14 +241,28 @@ async fn the_guest_is_given_a_volume_and_a_clock_and_nothing_else() {
     imports.sort();
     assert_eq!(
         imports,
-        ["eryx:volume/clock@0.1.0", "eryx:volume/device@0.1.0"]
+        ["eryx:guest-fs/clock@0.1.0", "eryx:volume/device@0.1.0"]
     );
-    guest();
 
-    // A guest that wants more is refused.
-    let greedy = r#"(component (import "wasi:cli/environment@0.2.0" (instance)))"#;
-    let error = VolumeFs::new(greedy.as_bytes()).unwrap_err().to_string();
-    assert!(error.contains("wasi:cli/environment"), "{error}");
+    // And what it is given is what its backing offers, with the time: a
+    // device offers itself, so the guest runs on one.
+    guest().runs_on::<MemoryDevice>().unwrap();
+    guest().runs_on::<Volume>().unwrap();
+    // On a backing that offers nothing, its import is one nobody answers:
+    // it is not started, here or when it is mounted. A guest that grew a
+    // WASI import would fare the same on a device.
+    let error = format!("{:#}", guest().runs_on::<Nothing>().unwrap_err());
+    assert!(error.contains("eryx:volume/device"), "{error}");
+    let refused = GuestFsStorage::mount(guest(), Nothing, "/data", formatting()).await;
+    assert!(
+        matches!(&refused, Err(VfsError::Storage(why)) if why.contains("did not start")),
+        "{refused:?}"
+    );
+
+    // Something that serves no filesystem is not a filesystem guest.
+    let other = r#"(component (import "wasi:cli/environment@0.2.0" (instance)))"#;
+    let error = GuestFs::new(other.as_bytes()).unwrap_err().to_string();
+    assert!(error.contains("eryx:guest-fs/filesystem"), "{error}");
 }
 
 #[tokio::test]
@@ -302,8 +410,8 @@ async fn a_volume_serves_files_as_any_storage_does() {
     storage.rmdir("/data/sub").await.unwrap();
     sound(storage.check(true).await.unwrap());
     let usage = storage.usage().await.unwrap();
-    assert_eq!((usage.entries, usage.live_bytes), (4, 4));
-    assert_eq!(usage.chunks, 4096);
+    assert_eq!((usage.entries, usage.used_bytes), (4, 4));
+    assert_eq!(usage.total_bytes, 4096 * 64 * 1024);
 }
 
 #[tokio::test]
@@ -397,11 +505,11 @@ async fn a_read_only_volume_refuses_changes() {
     )
     .await
     .unwrap();
-    let options = VolumeMountOptions {
+    let options = GuestFsOptions {
         read_only: true,
-        ..VolumeMountOptions::default()
+        ..GuestFsOptions::default()
     };
-    let storage = VolumeStorage::mount(guest(), volume, "/data", options)
+    let storage = GuestFsStorage::mount(guest(), volume, "/data", options)
         .await
         .unwrap();
     assert_eq!(storage.read("/data/f").await.unwrap(), b"data");
@@ -422,16 +530,15 @@ async fn a_read_only_volume_refuses_changes() {
 
     // An empty volume is not formatted by a mount that may not write.
     let empty = MemoryDevice::new(GEOMETRY);
-    let options = VolumeMountOptions {
+    let options = GuestFsOptions {
         read_only: true,
         format: true,
-        ..VolumeMountOptions::default()
+        ..GuestFsOptions::default()
     };
-    let refused = VolumeStorage::mount(guest(), empty, "/data", options).await;
+    let refused = GuestFsStorage::mount(guest(), empty, "/data", options).await;
     assert!(matches!(refused, Err(VfsError::Storage(_))));
     let empty = MemoryDevice::new(GEOMETRY);
-    let refused =
-        VolumeStorage::mount(guest(), empty, "/data", VolumeMountOptions::default()).await;
+    let refused = GuestFsStorage::mount(guest(), empty, "/data", GuestFsOptions::default()).await;
     assert!(matches!(refused, Err(VfsError::Storage(_))));
 }
 
@@ -486,7 +593,7 @@ async fn storage_that_fails_stops_the_filesystem_and_nothing_else() {
         hang: Arc::default(),
         gate: None,
     };
-    let storage = VolumeStorage::mount(guest(), device, "/data", formatting())
+    let storage = GuestFsStorage::mount(guest(), device, "/data", formatting())
         .await
         .unwrap();
     storage.write("/data/kept", b"synced").await.unwrap();
@@ -507,8 +614,8 @@ async fn storage_that_fails_stops_the_filesystem_and_nothing_else() {
     // What was flushed before is what the device has.
     let unmounted = storage.unmount().await.unwrap();
     assert!(unmounted.synced.is_err());
-    let device = unmounted.device.inner;
-    let storage = VolumeStorage::mount(guest(), device, "/data", VolumeMountOptions::default())
+    let device = unmounted.backing.inner;
+    let storage = GuestFsStorage::mount(guest(), device, "/data", GuestFsOptions::default())
         .await
         .unwrap();
     assert_eq!(storage.read("/data/kept").await.unwrap(), b"synced");
@@ -523,11 +630,11 @@ async fn a_call_that_does_not_return_is_given_up_on() {
     // A volume with a file on it, mounted by a guest that has none of it in
     // memory.
     {
-        let storage = VolumeStorage::mount(guest(), inner, "/data", formatting())
+        let storage = GuestFsStorage::mount(guest(), inner, "/data", formatting())
             .await
             .unwrap();
         storage.write("/data/f", &noise(2, 200_000)).await.unwrap();
-        inner = storage.unmount().await.unwrap().device;
+        inner = storage.unmount().await.unwrap().backing;
     }
     let device = Unreliable {
         inner,
@@ -535,11 +642,11 @@ async fn a_call_that_does_not_return_is_given_up_on() {
         hang: hang.clone(),
         gate: None,
     };
-    let options = VolumeMountOptions {
+    let options = GuestFsOptions {
         call_timeout: Duration::from_millis(200),
-        ..VolumeMountOptions::default()
+        ..GuestFsOptions::default()
     };
-    let storage = VolumeStorage::mount(guest(), device, "/data", options)
+    let storage = GuestFsStorage::mount(guest(), device, "/data", options)
         .await
         .unwrap();
     hang.store(true, Ordering::Relaxed);
@@ -564,7 +671,7 @@ async fn a_call_that_does_not_return_is_given_up_on() {
 #[tokio::test]
 async fn a_volume_that_was_tampered_with_fails_in_the_guest() {
     let device = MemoryDevice::new(GEOMETRY);
-    let storage = VolumeStorage::mount(guest(), device, "/data", formatting())
+    let storage = GuestFsStorage::mount(guest(), device, "/data", formatting())
         .await
         .unwrap();
     storage.mkdir("/data/dir").await.unwrap();
@@ -575,7 +682,7 @@ async fn a_volume_that_was_tampered_with_fails_in_the_guest() {
             .await
             .unwrap();
     }
-    let mut good = storage.unmount().await.unwrap().device;
+    let mut good = storage.unmount().await.unwrap().backing;
     let live: Vec<u32> = {
         let mut live = Vec::new();
         for index in 0..GEOMETRY.chunk_count {
@@ -608,12 +715,12 @@ async fn a_volume_that_was_tampered_with_fails_in_the_guest() {
         };
         device.put(*index, damaged).await.unwrap();
 
-        let options = VolumeMountOptions {
+        let options = GuestFsOptions {
             call_timeout: Duration::from_secs(20),
-            ..VolumeMountOptions::default()
+            ..GuestFsOptions::default()
         };
         // Whatever it does, it comes back: with an answer, or an error.
-        let Ok(storage) = VolumeStorage::mount(guest(), device, "/data", options).await else {
+        let Ok(storage) = GuestFsStorage::mount(guest(), device, "/data", options).await else {
             refused += 1;
             continue;
         };
@@ -652,7 +759,7 @@ async fn an_operation_is_finished_even_if_nobody_waits_for_it() {
         hang: Arc::default(),
         gate: Some(gate.clone()),
     };
-    let storage = VolumeStorage::mount(guest(), device, "/data", formatting())
+    let storage = GuestFsStorage::mount(guest(), device, "/data", formatting())
         .await
         .unwrap();
     storage.write("/data/f", b"written").await.unwrap();
@@ -673,14 +780,9 @@ async fn an_operation_is_finished_even_if_nobody_waits_for_it() {
     assert_eq!(storage.read("/data/f").await.unwrap(), b"written");
     storage.write("/data/g", b"not synced").await.unwrap();
     let device = storage.abandon().await.unwrap();
-    let storage = VolumeStorage::mount(
-        guest(),
-        device.inner,
-        "/data",
-        VolumeMountOptions::default(),
-    )
-    .await
-    .unwrap();
+    let storage = GuestFsStorage::mount(guest(), device.inner, "/data", GuestFsOptions::default())
+        .await
+        .unwrap();
     assert_eq!(storage.read("/data/f").await.unwrap(), b"written");
     assert!(!storage.exists("/data/never").await.unwrap());
     assert!(!storage.exists("/data/g").await.unwrap());
@@ -702,7 +804,7 @@ async fn an_operation_left_unpolled_holds_up_nothing() {
         hang: Arc::default(),
         gate: Some(gate.clone()),
     };
-    let storage = VolumeStorage::mount(guest(), device, "/data", formatting())
+    let storage = GuestFsStorage::mount(guest(), device, "/data", formatting())
         .await
         .unwrap();
     let storage = Arc::new(storage);
@@ -751,11 +853,11 @@ async fn an_operation_left_unpolled_holds_up_nothing() {
 /// the file claims.
 #[tokio::test]
 async fn a_read_returns_no_more_than_it_may() {
-    let options = VolumeMountOptions {
+    let options = GuestFsOptions {
         max_read: 1 << 20,
         ..formatting()
     };
-    let storage = VolumeStorage::mount(guest(), MemoryDevice::new(GEOMETRY), "/data", options)
+    let storage = GuestFsStorage::mount(guest(), MemoryDevice::new(GEOMETRY), "/data", options)
         .await
         .unwrap();
     let too_large = |result: Result<Vec<u8>, VfsError>| {
@@ -802,7 +904,7 @@ async fn a_write_a_full_volume_has_no_room_for_changes_nothing() {
         chunk_max: 64 * 1024 + 1,
         chunk_count: 32,
     };
-    let storage = VolumeStorage::mount(guest(), MemoryDevice::new(small), "/data", formatting())
+    let storage = GuestFsStorage::mount(guest(), MemoryDevice::new(small), "/data", formatting())
         .await
         .unwrap();
     let full = |result: Result<(), VfsError>| {
@@ -829,7 +931,7 @@ async fn a_write_a_full_volume_has_no_room_for_changes_nothing() {
         filled += 65536;
     }
     assert!(filled > 1 << 20, "{filled}");
-    assert_eq!(storage.usage().await.unwrap().free_chunks, 0);
+    assert_eq!(storage.usage().await.unwrap().free_bytes, 0);
 
     // Nothing more fits: not over what a file holds, not in place of it,
     // and not in place of a file that isn't there, which is not made.
@@ -853,12 +955,12 @@ async fn a_write_a_full_volume_has_no_room_for_changes_nothing() {
 #[tokio::test]
 async fn a_guest_is_held_to_its_memory() {
     let device = MemoryDevice::new(GEOMETRY);
-    let options = VolumeMountOptions {
+    let options = GuestFsOptions {
         // Less than the guest needs to hold a megabyte of file data.
         max_memory: 4 << 20,
         ..formatting()
     };
-    let mounted = VolumeStorage::mount(guest(), device, "/data", options).await;
+    let mounted = GuestFsStorage::mount(guest(), device, "/data", options).await;
     let failed = match mounted {
         Err(_) => true,
         Ok(storage) => storage.write("/data/f", &noise(3, 8 << 20)).await.is_err(),
@@ -867,11 +969,11 @@ async fn a_guest_is_held_to_its_memory() {
 
     // One with room says how much it took: more than what it was written,
     // and no more than it was allowed.
-    let options = VolumeMountOptions {
+    let options = GuestFsOptions {
         max_memory: 64 << 20,
         ..formatting()
     };
-    let storage = VolumeStorage::mount(guest(), MemoryDevice::new(GEOMETRY), "/data", options)
+    let storage = GuestFsStorage::mount(guest(), MemoryDevice::new(GEOMETRY), "/data", options)
         .await
         .unwrap();
     storage.write("/data/f", &noise(3, 8 << 20)).await.unwrap();
@@ -981,7 +1083,7 @@ fn probe() -> &'static Component {
 
 /// Run the probe (see tests/fixtures/p3-fs-probe) with the volume as its
 /// `/data`, returning its exit code and what it printed.
-async fn run(storage: &Arc<VolumeStorage<Volume>>, args: &[&str]) -> (i32, String) {
+async fn run(storage: &Arc<GuestFsStorage<Volume>>, args: &[&str]) -> (i32, String) {
     let engine = probe_engine();
     let mut linker = Linker::<State>::new(engine);
     wasmtime_wasi::p3::add_to_linker(&mut linker).unwrap();

@@ -19,7 +19,7 @@ use eryx_server::proto::eryx::v1::{
 };
 use eryx_server::service::{EryxService, PoolFactory};
 use eryx_server::volumes::VolumeService;
-use eryx_vfs::VolumeFs;
+use eryx_vfs::GuestFs;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -64,9 +64,9 @@ pub fn fs_component() -> &'static [u8] {
 }
 
 /// The volume filesystem guest, compiled once per process.
-pub fn fs() -> VolumeFs {
-    static FS: OnceLock<VolumeFs> = OnceLock::new();
-    FS.get_or_init(|| VolumeFs::new(fs_component()).unwrap())
+pub fn fs() -> GuestFs {
+    static FS: OnceLock<GuestFs> = OnceLock::new();
+    FS.get_or_init(|| GuestFs::new(fs_component()).unwrap())
         .clone()
 }
 

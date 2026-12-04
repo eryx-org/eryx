@@ -1186,7 +1186,7 @@ except OSError as e:
     let left = &run.result.volumes[0];
     assert_eq!(
         left.error,
-        "the volume's changes could not be stored: the volume's filesystem has stopped"
+        "the volume's changes could not be stored: the filesystem has stopped"
     );
     assert!(!left.changed && left.root == root);
     // The next run has a filesystem of its own.

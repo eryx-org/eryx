@@ -2,7 +2,7 @@
 //!
 //! A volume is a numbered array of chunks of bytes, each kept in an object
 //! store under its hash ([`eryx_volume`]). The filesystem that makes files of
-//! them is a WebAssembly guest of its own ([`VolumeStorage`]), so nothing
+//! them is a WebAssembly guest of its own ([`GuestFsStorage`]), so nothing
 //! here sees a path or a file name from a volume: what this module handles
 //! is what the *client* sent (where to mount, which version, where the
 //! objects are) and hashes the server computed itself.
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use eryx::vfs::{VfsError, VfsStorage};
 use eryx::{CancellationToken, VolumeMount};
-use eryx_vfs::{VolumeFs, VolumeMountOptions, VolumeStorage, VolumeUsage};
+use eryx_vfs::{GuestFs, GuestFsOptions, GuestFsStorage, GuestFsUsage};
 use eryx_volume::{
     Access, Cache, Device as _, DirObjects, Geometry, Hash, HttpObjects, ObjectError, ObjectRef,
     ObjectStore, Outcome, S3Config, S3Signer, SignedRequest, UrlSigner, VolumeOptions,
@@ -129,7 +129,7 @@ impl Default for VolumeLimits {
 /// reaches their stores.
 #[derive(Debug)]
 pub struct VolumeService {
-    fs: VolumeFs,
+    fs: GuestFs,
     client: reqwest::Client,
     cache: Option<Cache>,
     store_dir: Option<PathBuf>,
@@ -142,8 +142,13 @@ impl VolumeService {
     ///
     /// # Errors
     ///
-    /// If the HTTP client the stores are reached with can't be made.
-    pub fn new(fs: VolumeFs) -> Result<Self, String> {
+    /// If `fs` asks for more than a volume and the time, or the HTTP client
+    /// the stores are reached with can't be made.
+    pub fn new(fs: GuestFs) -> Result<Self, String> {
+        // A volume's chunks are all a filesystem gets here. One that wants
+        // more (WASI, say) would fail every mount: better to say so now.
+        fs.runs_on::<Chunks>()
+            .map_err(|e| format!("the filesystem guest can't run on a volume: {e:#}"))?;
         // reqwest is built without a TLS provider and makes no client until
         // the process has one.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -639,7 +644,7 @@ impl UrlSigner for ClientSigner {
 enum State {
     /// Not opened, or given up on.
     Closed,
-    Mounted(Arc<VolumeStorage<Chunks>>),
+    Mounted(Arc<GuestFsStorage<Chunks>>),
     /// It could not be opened, and why.
     Failed(String),
 }
@@ -808,7 +813,7 @@ async fn open(
     service: &VolumeService,
     urls: &Arc<UrlRequests>,
     spec: &VolumeSpec,
-) -> Result<Arc<VolumeStorage<Chunks>>, String> {
+) -> Result<Arc<GuestFsStorage<Chunks>>, String> {
     let limits = &service.limits;
     let http = |signer: Arc<dyn UrlSigner>| -> Arc<dyn ObjectStore> {
         Arc::new(
@@ -867,16 +872,16 @@ async fn open(
             geometry.chunk_max.saturating_sub(1)
         ));
     }
-    let mount = VolumeMountOptions {
+    let mount = GuestFsOptions {
         read_only: spec.read_only,
         format: spec.root.is_none(),
         max_memory: limits.max_memory_bytes,
         // Storing a run's changes is one call, which waits for every
         // upload: it may take as long as the volume may.
         call_timeout: limits.timeout + CALL_SLACK,
-        ..VolumeMountOptions::default()
+        ..GuestFsOptions::default()
     };
-    VolumeStorage::mount(&service.fs, chunks, spec.path.clone(), mount)
+    GuestFsStorage::mount(&service.fs, chunks, spec.path.clone(), mount)
         .await
         .map(Arc::new)
         .map_err(vfs_reason)
@@ -893,7 +898,7 @@ async fn finish(
     let label = spec.store.label();
     let (path, base) = (spec.path, spec.root);
     // The volume as the run found it: nothing of the run's is in it.
-    let unchanged = |error: String, outcome: Option<Outcome>, usage: Option<VolumeUsage>| {
+    let unchanged = |error: String, outcome: Option<Outcome>, usage: Option<GuestFsUsage>| {
         let (hot, stats) = match outcome {
             Some(outcome) => {
                 let stats = stats(&outcome, usage);
@@ -939,11 +944,11 @@ async fn finish(
             // What the filesystem held never all reached the volume, so
             // there is no state to make a version of. The filesystem only
             // knows that the volume failed it; the volume knows how.
-            let outcome = unmounted.device.abandon();
+            let outcome = unmounted.backing.abandon();
             let reason = outcome.failure.clone().unwrap_or_else(|| vfs_reason(e));
             return (Some(outcome), usage, Some(reason));
         }
-        match unmounted.device.finish().await {
+        match unmounted.backing.finish().await {
             Ok(outcome) => (Some(outcome), usage, None),
             Err(e) => (None, usage, Some(e.to_string())),
         }
@@ -993,7 +998,7 @@ async fn finish(
 }
 
 /// What a run did with a volume, for the client.
-fn stats(outcome: &Outcome, usage: Option<VolumeUsage>) -> VolumeStats {
+fn stats(outcome: &Outcome, usage: Option<GuestFsUsage>) -> VolumeStats {
     let stats = &outcome.stats;
     VolumeStats {
         objects_fetched: stats.object_gets,
@@ -1002,8 +1007,8 @@ fn stats(outcome: &Outcome, usage: Option<VolumeUsage>) -> VolumeStats {
         bytes_stored: stats.object_put_bytes,
         cache_hits: stats.cache_hits,
         chunks: stats.live_chunks,
-        used_bytes: usage.map_or(0, |u| u.live_bytes),
-        free_bytes: usage.map_or(0, |u| u.free_chunks.saturating_mul(u.chunk_bytes)),
+        used_bytes: usage.map_or(0, |u| u.used_bytes),
+        free_bytes: usage.map_or(0, |u| u.free_bytes),
         entries: usage.map_or(0, |u| u.entries),
     }
 }

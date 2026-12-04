@@ -1,10 +1,7 @@
-// A filesystem that runs in the sandbox, on a volume the host stores.
+// A volume: what a filesystem that runs in the sandbox keeps its data in.
 //
-// The host never reads what the sandbox writes. So the filesystem (paths,
-// directories, inodes, the layout on the volume) is a guest of its own, and
-// what it keeps its data in is the `device` interface: numbered chunks of
-// opaque bytes. `device` and `clock` are everything the filesystem guest
-// imports.
+// The host stores a volume and never reads it. `device` is all a guest gets
+// of one: numbered chunks of opaque bytes.
 package eryx:volume@0.1.0;
 
 /// A volume: a numbered array of opaque chunks. Every argument is an index or
@@ -13,7 +10,7 @@ package eryx:volume@0.1.0;
 interface device {
   /// Why a call was refused. Nothing of what was stored is in it.
   enum error {
-    /// The device or chunk index does not exist.
+    /// The chunk index does not exist.
     out-of-range,
     /// More bytes than a chunk may hold.
     too-large,
@@ -32,168 +29,24 @@ interface device {
     chunk-count: u32,
   }
 
-  /// `device` is a small number the host gave the volume when it attached it.
-  get-geometry: func(device: u32) -> result<geometry, error>;
+  /// How large the volume is. It doesn't change.
+  get-geometry: func() -> geometry;
 
   /// The chunk at `index`; none if it was never written or was discarded.
-  get: func(device: u32, index: u32) -> result<option<list<u8>>, error>;
+  get: func(index: u32) -> result<option<list<u8>>, error>;
 
   /// Replace the chunk at `index`.
-  put: func(device: u32, index: u32, data: list<u8>) -> result<_, error>;
+  put: func(index: u32, data: list<u8>) -> result<_, error>;
 
   /// Nothing in chunks `first` to `first + count` is used any more.
-  discard: func(device: u32, first: u32, count: u32) -> result<_, error>;
+  discard: func(first: u32, count: u32) -> result<_, error>;
 
   /// The chunks written so far are a consistent state: one that may become
   /// the volume's next version.
-  flush: func(device: u32) -> result<_, error>;
+  flush: func() -> result<_, error>;
 }
 
-interface clock {
-  /// Nanoseconds since the Unix epoch.
-  now: func() -> u64;
-}
-
-/// The filesystem on one volume.
-///
-/// A path is relative to the directory `base`, an inode number (1 is the
-/// volume's root). The guest resolves it: `.`, `..` and symbolic links are
-/// its business. To the host a path is a string to pass on.
-interface filesystem {
-  /// Why an operation failed.
-  enum errno {
-    not-found,
-    exists,
-    not-directory,
-    is-directory,
-    not-empty,
-    invalid,
-    not-permitted,
-    name-too-long,
-    loop,
-    no-space,
-    too-big,
-    read-only,
-    io,
-    /// The volume holds no filesystem.
-    not-formatted,
-    /// The volume holds something else, or a newer version of this.
-    bad-volume,
-    /// `mount` was not called, or was called twice.
-    not-mounted,
-  }
-
-  enum kind {
-    file,
-    directory,
-    symlink,
-  }
-
-  /// What is at a path. Times are nanoseconds since the Unix epoch.
-  record attr {
-    /// The inode number.
-    node: u64,
-    kind: kind,
-    /// Permission bits.
-    mode: u32,
-    links: u32,
-    size: u64,
-    accessed: u64,
-    modified: u64,
-    changed: u64,
-    created: u64,
-  }
-
-  record entry {
-    name: string,
-    attr: attr,
-  }
-
-  /// How full the volume is.
-  record usage {
-    /// Bytes of file data one chunk holds.
-    chunk-bytes: u64,
-    chunks: u64,
-    /// Chunks that hold names and inodes.
-    meta-chunks: u64,
-    /// Chunks that hold file data.
-    pack-chunks: u64,
-    free-chunks: u64,
-    nodes: u64,
-    /// Bytes of file data in use.
-    live-bytes: u64,
-    /// Bytes of file data nothing refers to any more.
-    dead-bytes: u64,
-  }
-
-  /// Mount the filesystem on `device`. With `format`, an empty volume gets
-  /// an empty filesystem. Called once, before anything else.
-  mount: func(device: u32, read-only: bool, format: bool) -> result<_, errno>;
-
-  stat: func(base: u64, path: string, follow: bool) -> result<attr, errno>;
-
-  /// Up to `len` bytes of a file from `offset`: fewer at its end.
-  read: func(base: u64, path: string, offset: u64, len: u32) -> result<list<u8>, errno>;
-
-  /// Write at `offset`, making the file if `create`: all of `data` or none
-  /// of it (`no-space`, with the file as it was). Returns how many bytes
-  /// that was.
-  write: func(base: u64, path: string, offset: u64, data: list<u8>, create: bool) -> result<u32, errno>;
-
-  /// Write at the end, all of `data` or none of it. Returns the new size.
-  append: func(base: u64, path: string, data: list<u8>, create: bool) -> result<u64, errno>;
-
-  /// Make an empty file unless something is there (an error if
-  /// `exclusive`), emptying a file that is if `truncate`. Returns what is
-  /// there, and whether it was made.
-  create: func(base: u64, path: string, mode: u32, exclusive: bool, truncate: bool) -> result<tuple<attr, bool>, errno>;
-
-  /// Empty the file, making it if it isn't there, once `room` more bytes
-  /// of file data are known to fit beside what it holds: the first step of
-  /// writing its contents anew, all of them or none. `no-space`, with
-  /// nothing changed, if they don't fit.
-  replace: func(base: u64, path: string, room: u64) -> result<_, errno>;
-
-  set-size: func(base: u64, path: string, size: u64) -> result<_, errno>;
-
-  /// Set the times given; none leaves one as it is.
-  set-times: func(base: u64, path: string, follow: bool, accessed: option<u64>, modified: option<u64>) -> result<_, errno>;
-
-  set-mode: func(base: u64, path: string, mode: u32) -> result<_, errno>;
-
-  make-directory: func(base: u64, path: string, mode: u32) -> result<attr, errno>;
-
-  /// Make a symbolic link at `path` that points at `target`.
-  make-symlink: func(target: string, base: u64, path: string) -> result<attr, errno>;
-
-  read-symlink: func(base: u64, path: string) -> result<string, errno>;
-
-  /// Give the file at `path` a second name.
-  link: func(base: u64, path: string, follow: bool, to-base: u64, to-path: string) -> result<_, errno>;
-
-  remove-file: func(base: u64, path: string) -> result<_, errno>;
-
-  remove-directory: func(base: u64, path: string) -> result<_, errno>;
-
-  rename: func(base: u64, path: string, to-base: u64, to-path: string) -> result<_, errno>;
-
-  /// Up to `limit` entries of a directory in name order, starting after the
-  /// name `after`. Fewer than `limit` means the end.
-  entries: func(base: u64, path: string, after: option<string>, limit: u32) -> result<list<entry>, errno>;
-
-  /// Store everything on the volume and flush it.
-  sync: func() -> result<_, errno>;
-
-  get-usage: func() -> result<usage, errno>;
-
-  /// Check the filesystem against everything that must hold of it, reading
-  /// every chunk of file data too if `data`. Returns what is wrong, a line
-  /// for each problem.
-  check: func(data: bool) -> result<list<string>, errno>;
-}
-
-world filesystem-guest {
+/// What is given a volume and nothing else.
+world on-volume {
   import device;
-  import clock;
-  export filesystem;
 }

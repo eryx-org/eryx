@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use eryx_vfs::{VfsStorage, VolumeFs, VolumeMountOptions, VolumeStorage};
+use eryx_vfs::{GuestFs, GuestFsOptions, GuestFsStorage, VfsStorage};
 use eryx_volume::{
     Access, Cache, Geometry, Hash, MemoryObjects, ObjectError, ObjectRef, ObjectStore, Outcome,
     Volume, VolumeOptions,
@@ -72,12 +72,12 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 struct Run {
-    storage: Arc<VolumeStorage<Volume>>,
+    storage: Arc<GuestFsStorage<Volume>>,
     started: Instant,
 }
 
 async fn open(
-    fs: &VolumeFs,
+    fs: &GuestFs,
     objects: &Arc<MemoryObjects>,
     root: Option<Hash>,
     options: VolumeOptions,
@@ -88,11 +88,13 @@ async fn open(
         Some(root) => Volume::open(store, root, options).await.unwrap(),
         None => Volume::create(store, GEOMETRY, options),
     };
-    let mount = VolumeMountOptions {
+    let mount = GuestFsOptions {
         format: root.is_none(),
-        ..VolumeMountOptions::default()
+        ..GuestFsOptions::default()
     };
-    let storage = VolumeStorage::mount(fs, volume, "/w", mount).await.unwrap();
+    let storage = GuestFsStorage::mount(fs, volume, "/w", mount)
+        .await
+        .unwrap();
     Run {
         storage: Arc::new(storage),
         started,
@@ -103,7 +105,7 @@ async fn open(
 async fn finish(what: &str, run: Run) -> Outcome {
     let unmounted = run.storage.unmount().await.unwrap();
     unmounted.synced.unwrap();
-    let outcome = unmounted.device.finish().await.unwrap();
+    let outcome = unmounted.backing.finish().await.unwrap();
     let s = &outcome.stats;
     println!(
         "{what}: {:.2} s; {} GETs ({:.1} MiB), {} PUTs ({:.1} MiB), {} from the cache; {}",
@@ -121,7 +123,7 @@ async fn finish(what: &str, run: Run) -> Outcome {
     outcome
 }
 
-async fn stat_everything(storage: &VolumeStorage<Volume>) -> usize {
+async fn stat_everything(storage: &GuestFsStorage<Volume>) -> usize {
     let mut seen = 0;
     let mut todo = vec!["/w".to_string()];
     while let Some(dir) = todo.pop() {
@@ -153,7 +155,7 @@ async fn main() {
         guest
     };
     let started = Instant::now();
-    let fs = VolumeFs::new(&guest).unwrap();
+    let fs = GuestFs::new(&guest).unwrap();
     println!(
         "filesystem guest: {} KiB, compiled in {:.2} s",
         guest.len() / 1024,
@@ -192,9 +194,9 @@ async fn main() {
     let loaded = finish("load", run).await;
     let root = loaded.root.unwrap();
     println!(
-        "volume: {} chunks of names and metadata, {} of file data; {} objects in the store",
-        usage.meta_chunks,
-        usage.data_chunks,
+        "volume: {:.0} MiB of names and metadata, {:.0} MiB of file data; {} objects in the store",
+        usage.meta_bytes as f64 / 1048576.0,
+        usage.used_bytes as f64 / 1048576.0,
         objects.len()
     );
 

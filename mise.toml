@@ -513,6 +513,8 @@ sources = [
   "{{config_root}}/crates/eryx-guest-fs/Cargo.lock",
   "{{config_root}}/crates/eryx-volfs/src/**/*",
   "{{config_root}}/crates/eryx-volfs/Cargo.toml",
+  "{{config_root}}/crates/eryx-guest-fs/wit/**/*.wit",
+  "{{config_root}}/crates/eryx-vfs/wit-guest-fs/**/*.wit",
   "{{config_root}}/crates/eryx-vfs/wit-volume/**/*.wit",
 ]
 outputs = ["{{config_root}}/crates/eryx-runtime/volume-fs.wasm"]
