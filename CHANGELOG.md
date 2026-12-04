@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `eryx-precompile` - [0.17.0](https://github.com/eryx-org/eryx/compare/eryx-precompile-v0.16.6...eryx-precompile-v0.17.0) - 2026-12-04
+
+### Other
+- update Cargo.lock dependencies
+
+## `eryx-build` - [0.17.0](https://github.com/eryx-org/eryx/compare/eryx-build-v0.16.6...eryx-build-v0.17.0) - 2026-12-04
+
+### Added
+- *(eryx-build)* record the component-model features a command needs ([#1301](https://github.com/eryx-org/eryx/pull/1301))
+- *(eryx-build)* build Rust commands with cooperative threads ([#1299](https://github.com/eryx-org/eryx/pull/1299))
+
+## `eryx` - [0.17.0](https://github.com/eryx-org/eryx/compare/eryx-v0.16.6...eryx-v0.17.0) - 2026-12-04
+
+### Added
+- *(eryx)* run commands that use cooperative threads ([#1298](https://github.com/eryx-org/eryx/pull/1298))
+
+### Other
+- [**breaking**] wasi-sdk-34 for the guest runtimes ([#1300](https://github.com/eryx-org/eryx/pull/1300))
+
+## `eryx-vfs` - [0.14.7](https://github.com/eryx-org/eryx/compare/eryx-vfs-v0.14.6...eryx-vfs-v0.14.7) - 2026-12-04
+
+### Fixed
+- *(vfs)* readlink of a path in storage fails with EINVAL, not EPERM ([#1297](https://github.com/eryx-org/eryx/pull/1297))
+
+### Other
+- release ([#1296](https://github.com/eryx-org/eryx/pull/1296))
+
+## `eryx-runtime` - [0.17.0](https://github.com/eryx-org/eryx/compare/eryx-runtime-v0.16.6...eryx-runtime-v0.17.0) - 2026-12-04
+
+### Other
+- [**breaking**] wasi-sdk-34 for the guest runtimes ([#1300](https://github.com/eryx-org/eryx/pull/1300))
+
 ## `eryx-build` - [0.17.0](https://github.com/eryx-org/eryx/compare/eryx-build-v0.16.6...eryx-build-v0.17.0) - 2026-12-04
 
 ### Added
