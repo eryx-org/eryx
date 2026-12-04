@@ -7,10 +7,14 @@ Python WASM runtime component for the eryx sandbox.
 This runtime uses **CPython 3.14** compiled for WASI (WebAssembly System Interface).
 
 The WASI-compiled CPython and supporting libraries are built via the
-[componentize-py](https://github.com/bytecodealliance/componentize-py) `main` branch's own
-`cargo build` pipeline (`WASI_SDK_VERSION=33`, matching its CI), which downloads and compiles
-CPython 3.14 from `dicej/cpython`'s `v3.14.0-wasi-sdk-30` source tarball against wasi-sdk-33
-tools. All of `libpython3.14.so` and the generic WASI sysroot libs (`libc.so`, `libc++.so`,
+[componentize-py](https://github.com/bytecodealliance/componentize-py)'s own
+`cargo build` pipeline at commit `4866501` ("Update to wasi-sdk-34", the last on CPython 3.14;
+later ones moved to 3.15), which downloads and compiles CPython 3.14 from `dicej/cpython`'s
+`v3.14.0-wasi-sdk-30` source tarball against wasi-sdk-34 tools. The sysroot libs are the
+SDK's own `wasm32-wasip2` ones (`libc++`/`libc++abi` from its `noeh` directory), and every
+`.so` is stripped as componentize-py strips it (`wasm-tools strip`'s defaults) before
+`zstd -19`; stripping wasi-sdk-33's libs this way reproduced the previous vendored ones
+byte for byte. All of `libpython3.14.so` and the generic WASI sysroot libs (`libc.so`, `libc++.so`,
 `libc++abi.so`, `libwasi-emulated-*.so`) come from this single build's `OUT_DIR`, so they're
 guaranteed to be built consistently against the same wasi-sdk/wasi-libc revision — mixing a
 freshly-built libc with an old libpython (or vice versa) silently breaks CPython's

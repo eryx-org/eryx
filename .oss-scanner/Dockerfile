@@ -25,7 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Keep in sync with `wasi_sdk_version` in mise.toml.
-ARG WASI_SDK=33
+ARG WASI_SDK=34
 RUN mkdir -p "$WASI_SDK_PATH" \
     && curl -fsSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK}/wasi-sdk-${WASI_SDK}.0-x86_64-linux.tar.gz" \
       | tar -xz -C "$WASI_SDK_PATH" --strip-components=1
