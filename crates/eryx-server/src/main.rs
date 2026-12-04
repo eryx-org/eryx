@@ -65,6 +65,22 @@ struct Args {
     #[arg(long, default_value_t = 20, env = "ERYX_HTTP2_KEEPALIVE_TIMEOUT_SECS")]
     http2_keepalive_timeout_secs: u64,
 
+    /// Seconds a client connection may stay open before the server asks the
+    /// client to reconnect (an HTTP/2 GOAWAY); 0 never does. Clients that
+    /// balance across servers (gRPC's round_robin over a headless Service)
+    /// then pick up servers started since they connected, after a scale-up
+    /// or a rollout. Calls in flight finish first, within
+    /// --max-connection-age-grace-secs.
+    #[arg(long, default_value_t = 300, env = "ERYX_MAX_CONNECTION_AGE_SECS")]
+    max_connection_age_secs: u64,
+
+    /// Seconds a connection past --max-connection-age-secs may stay open for
+    /// its calls in flight before it's closed. Defaults to the longest
+    /// execution the server allows (--max-execution-timeout-ms) plus 30, so
+    /// none is cut off; a shorter one fails startup.
+    #[arg(long, env = "ERYX_MAX_CONNECTION_AGE_GRACE_SECS")]
+    max_connection_age_grace_secs: Option<u64>,
+
     /// Address for the Prometheus metrics endpoint.
     #[arg(long, default_value = "0.0.0.0:9090", env = "ERYX_METRICS_ADDR")]
     metrics_addr: SocketAddr,
@@ -581,6 +597,34 @@ fn load_shell_commands(
         }
     }
     Ok(loaded)
+}
+
+/// How long a connection may live, and then how long its calls in flight
+/// get (see `Args::max_connection_age_secs`); `None` for no limit. A grace
+/// shorter than the longest execution the server allows would cut one off,
+/// so it's refused.
+fn connection_age(
+    age_secs: u64,
+    grace_secs: Option<u64>,
+    max_execution_timeout_ms: u64,
+) -> Result<Option<(Duration, Duration)>, String> {
+    if age_secs == 0 {
+        return Ok(None);
+    }
+    let longest = Duration::from_millis(max_execution_timeout_ms);
+    let grace = match grace_secs {
+        Some(secs) => Duration::from_secs(secs),
+        None => longest + Duration::from_secs(30),
+    };
+    if grace < longest {
+        return Err(format!(
+            "--max-connection-age-grace-secs {} is shorter than --max-execution-timeout-ms {}: \
+             a connection past its age could close on an execution still running",
+            grace.as_secs(),
+            max_execution_timeout_ms
+        ));
+    }
+    Ok(Some((Duration::from_secs(age_secs), grace)))
 }
 
 /// Build a [`ServerTlsConfig`] from the configured cert/key/CA paths.
@@ -1225,6 +1269,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .then(|| Duration::from_secs(args.http2_keepalive_interval_secs)),
         )
         .http2_keepalive_timeout(Some(Duration::from_secs(args.http2_keepalive_timeout_secs)));
+    if let Some((age, grace)) = connection_age(
+        args.max_connection_age_secs,
+        args.max_connection_age_grace_secs,
+        args.max_execution_timeout_ms,
+    )? {
+        server = server
+            .max_connection_age(age)
+            .max_connection_age_grace(grace);
+    }
     match build_tls_config(&args)? {
         Some(tls) => {
             let mtls = args.tls_client_ca.is_some();
@@ -1675,6 +1728,32 @@ mod tests {
             err.starts_with("--shell-command rg=/nonexistent/rg.wasm: "),
             "{err}"
         );
+    }
+
+    /// Connections live --max-connection-age-secs (none at 0), then get a
+    /// grace that by default outlasts the longest execution, and a shorter
+    /// one is refused.
+    #[test]
+    fn connection_age_outlasts_the_longest_execution() {
+        let secs = Duration::from_secs;
+        assert_eq!(connection_age(0, Some(1), 300_000), Ok(None));
+        assert_eq!(
+            connection_age(300, None, 300_000),
+            Ok(Some((secs(300), secs(330))))
+        );
+        assert_eq!(
+            connection_age(60, Some(600), 300_000),
+            Ok(Some((secs(60), secs(600))))
+        );
+        let err = connection_age(60, Some(10), 300_000).unwrap_err();
+        assert!(
+            err.contains("shorter than --max-execution-timeout-ms"),
+            "{err}"
+        );
+
+        let args = Args::try_parse_from(["eryx-server"]).unwrap();
+        assert_eq!(args.max_connection_age_secs, 300);
+        assert_eq!(args.max_connection_age_grace_secs, None);
     }
 
     /// An empty ERYX_SHELL_COMMANDS, and empty `;` entries, mean no commands
