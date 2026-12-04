@@ -4340,8 +4340,10 @@ pub struct ResourceLimits {
     /// Commands started in the background (`&`, `xargs -P`) beyond either
     /// limit then wait for others to finish, rather than failing at once. A
     /// running command that asks for more memory never waits, it fails as
-    /// before. At most 256 commands wait at once per execution; past that a
-    /// command is refused at once. Only applies to shell sandboxes with
+    /// before. At most 256 commands wait at once per execution for a place or
+    /// their instance metadata (besides the running ones waiting for their
+    /// initial memory); past that a command is refused at once. Only the
+    /// shell's own commands wait, not those a command or nested shell starts. Only applies to shell sandboxes with
     /// commands. `None` uses the default of 30 seconds, and zero refuses at
     /// once, as before this limit.
     pub max_child_spawn_wait: Option<Duration>,

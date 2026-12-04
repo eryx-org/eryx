@@ -111,9 +111,11 @@ const MAX_LIVE_CHILDREN: usize = 64;
 /// how long a spawn waits for a live slot or room in the child memory pool
 /// before it's refused.
 pub(crate) const DEFAULT_CHILD_SPAWN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Spawns waiting for a live slot or memory at once, at most, per
-/// execution. Past it a spawn is refused at once, so a fan-out of thousands
-/// can't queue without bound: each waiting spawn holds its pipes.
+/// Spawns waiting for a live slot or their instance metadata at once, at
+/// most, per execution. Past it a spawn is refused at once, so a fan-out of
+/// thousands can't queue without bound: each waiting spawn holds its pipes.
+/// A child waiting for its initial memory as it's instantiated isn't counted:
+/// it already holds a live slot, so at most [`MAX_LIVE_CHILDREN`] do.
 const MAX_SPAWN_WAITERS: usize = 256;
 /// Bytes of argv and env one spawn may pass, at most (like `ARG_MAX`),
 /// counting each string's header as well as its text.
@@ -1584,9 +1586,9 @@ impl Spawner {
     }
 
     /// Set up a child running `cmd` (see [`Self::prepare_uncounted`]),
-    /// counting a spawn refused before it runs. With `may_wait`, a spawn
-    /// over the live-child limit or the memory pool waits for room when it
-    /// runs, rather than being refused now.
+    /// counting a spawn refused before it runs. With `may_wait`, a spawn of
+    /// the execution's shell over the live-child limit or the memory pool
+    /// waits for room when it runs, rather than being refused now.
     fn prepare(
         &self,
         may_wait: bool,
@@ -1717,6 +1719,10 @@ impl Spawner {
             ));
             return Err(ProcessError::LimitExceeded);
         }
+        // Only the execution's own shell's children wait (depth 1). A nested
+        // or piped command's spawner holds a live slot and memory itself,
+        // which may be what the spawn would wait for, so it's refused at once.
+        let may_wait = may_wait && self.depth == 1 && !self.budget.spawn_wait.is_zero();
         let pool = &self.budget.memory;
         let live = LiveSlot::take(&self.budget.live, pool);
         let memory = live.as_ref().and_then(|_| {
@@ -1727,12 +1733,7 @@ impl Spawner {
         let waiting = match (&live, &memory) {
             (Some(_), Some(_)) => None,
             // One the pool can't fit even alone never will.
-            _ if !may_wait
-                || self.budget.spawn_wait.is_zero()
-                || command.vmctx > self.budget.memory_limit =>
-            {
-                None
-            }
+            _ if !may_wait || command.vmctx > self.budget.memory_limit => None,
             _ => {
                 let joined = Waiting::join(pool, live.is_none(), command.vmctx);
                 if joined.is_none() {
@@ -1790,6 +1791,7 @@ impl Spawner {
             memory,
             _live: live,
             waiting,
+            may_wait,
             _args: args,
             network,
             offline,
@@ -2764,6 +2766,9 @@ struct ChildRun {
     /// What it still waits for before it starts, if it was spawned over the
     /// live-child limit or the memory pool.
     waiting: Option<Waiting>,
+    /// Whether it may wait for room at all, its initial memory included
+    /// (see [`Spawner::prepare`]).
+    may_wait: bool,
     /// Its argv and env, charged to the execution's budget for as long as
     /// the run (which holds copies of them) lasts.
     _args: Held,
@@ -3028,7 +3033,7 @@ impl ChildRun {
         );
         // Its initial memories and tables may wait for room as it's
         // instantiated (cleared by `Pre::run` once it is).
-        if !self._args.budget.spawn_wait.is_zero() {
+        if self.may_wait {
             store.data_mut().limits.instantiating(Some(until));
         }
         store.limiter_async(|s| &mut s.limits);
@@ -4477,6 +4482,7 @@ pub(crate) mod tests {
                 .unwrap(),
             _live: LiveSlot::take(&Arc::default(), &Arc::default()),
             waiting: None,
+            may_wait: false,
             _args: Held {
                 budget: ChildBudget::default(),
                 bytes: 0,

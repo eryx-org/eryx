@@ -323,7 +323,12 @@ waits up to `max_child_spawn_wait` (default 30 seconds) for others to finish,
 then is refused with the messages above. Only starting waits: a running command
 whose memory grows past the pool fails at once, as it can't wait on memory it
 might be the one to give back. A command bigger than the whole pool is refused
-at once, and so is one started while 256 others already wait. A pipeline's
+at once, and so is one started while 256 others already wait for a place or
+their instance metadata (the up to 64 running ones waiting for their initial
+memory don't count). Commands that run in a guest runtime, such as `python3`,
+wait only for a place and their metadata, not their initial memory. Only the
+shell's own commands wait: one a command or nested shell starts is refused at
+once, as its spawner may hold the room it would wait for. A pipeline's
 later stages can wait on its earlier ones, so a pipeline too big for the pool
 now fails after the wait rather than at once. Set `max_child_spawn_wait` to
 zero to refuse at once.
