@@ -1,6 +1,6 @@
 //! One run's view of a volume.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -293,57 +293,91 @@ impl ObjectStore for Store {
     }
 }
 
-/// The newest bytes of chunks the run wrote and the host has not hashed or
-/// sent yet: a write-back cache. A chunk written again before it is sent
-/// costs no upload. Past `limit` bytes the oldest go to the store, so it can
-/// always be emptied by uploading.
+/// Chunks held in memory by index, and the order they were put there in. An
+/// index put again, or taken away and put anew, is as new as its last put:
+/// it has one place in the order.
 #[derive(Default)]
-struct Stage {
-    chunks: HashMap<u32, Bytes>,
-    order: VecDeque<u32>,
+struct Held {
+    /// Each chunk, and when it was put.
+    chunks: HashMap<u32, (Bytes, u64)>,
+    /// The indexes by when they were put, oldest first.
+    order: BTreeMap<u64, u32>,
+    clock: u64,
     bytes: usize,
-    limit: usize,
 }
 
-impl Stage {
+impl Held {
+    fn get(&self, index: u32) -> Option<&Bytes> {
+        self.chunks.get(&index).map(|(data, _)| data)
+    }
+
+    fn contains(&self, index: u32) -> bool {
+        self.chunks.contains_key(&index)
+    }
+
     fn insert(&mut self, index: u32, data: Bytes) {
+        self.remove(index);
+        self.clock += 1;
         self.bytes += data.len();
-        match self.chunks.insert(index, data) {
-            Some(old) => self.bytes -= old.len(),
-            None => self.order.push_back(index),
-        }
+        self.order.insert(self.clock, index);
+        self.chunks.insert(index, (data, self.clock));
     }
 
     fn remove(&mut self, index: u32) -> Option<Bytes> {
-        let data = self.chunks.remove(&index)?;
+        let (data, put) = self.chunks.remove(&index)?;
+        self.order.remove(&put);
         self.bytes -= data.len();
         Some(data)
     }
 
-    /// The oldest chunks, if the stage is over its limit: enough of them to
-    /// leave an eighth of it free, so they go to the store as one batch.
-    fn overflow(&mut self) -> Vec<(u32, Bytes)> {
-        let mut out = Vec::new();
-        if self.bytes <= self.limit {
-            return out;
-        }
-        let target = self.limit - self.limit / 8;
-        while self.bytes > target {
-            let Some(index) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(data) = self.remove(index) {
-                out.push((index, data));
-            }
-        }
-        out
+    /// Take away the chunk that was put longest ago.
+    fn pop_oldest(&mut self) -> Option<(u32, Bytes)> {
+        let (_, index) = self.order.pop_first()?;
+        let (data, _) = self.chunks.remove(&index)?;
+        self.bytes -= data.len();
+        Some((index, data))
     }
 
+    /// Take away every chunk, in index order.
     fn drain(&mut self) -> Vec<(u32, Bytes)> {
         self.order.clear();
         self.bytes = 0;
-        let mut out: Vec<(u32, Bytes)> = self.chunks.drain().collect();
+        let mut out: Vec<(u32, Bytes)> = self
+            .chunks
+            .drain()
+            .map(|(index, (data, _))| (index, data))
+            .collect();
         out.sort_unstable_by_key(|(index, _)| *index);
+        out
+    }
+}
+
+/// The newest bytes of chunks the run wrote and the host has not hashed or
+/// sent yet: a write-back cache. A chunk written again before it is sent
+/// costs no upload. Past `limit` bytes the chunks written longest ago go to
+/// the store, so it can always be emptied by uploading.
+#[derive(Default)]
+struct Stage {
+    held: Held,
+    limit: usize,
+}
+
+impl Stage {
+    /// The chunks written longest ago, if the stage is over its limit:
+    /// enough of them to leave an eighth of it free, so they go to the
+    /// store as one batch.
+    fn overflow(&mut self) -> Vec<(u32, Bytes)> {
+        let mut out = Vec::new();
+        if self.held.bytes <= self.limit {
+            return out;
+        }
+        let target = self.limit - self.limit / 8;
+        while self.held.bytes > target {
+            let Some(oldest) = self.held.pop_oldest() else {
+                break;
+            };
+            out.push(oldest);
+        }
         out
     }
 }
@@ -448,33 +482,20 @@ impl Uploads {
 }
 
 /// Chunks fetched ahead of the sandbox asking for them, when there is no
-/// local cache to hold them.
+/// local cache to hold them: the ones fetched last, up to [`AHEAD_BYTES`].
 #[derive(Default)]
 struct Ahead {
-    chunks: HashMap<u32, Bytes>,
-    order: VecDeque<u32>,
-    bytes: usize,
+    held: Held,
 }
 
 impl Ahead {
     fn insert(&mut self, index: u32, data: Bytes) {
-        self.bytes += data.len();
-        match self.chunks.insert(index, data) {
-            Some(old) => self.bytes -= old.len(),
-            None => self.order.push_back(index),
-        }
-        while self.bytes > AHEAD_BYTES {
-            let Some(oldest) = self.order.pop_front() else {
+        self.held.insert(index, data);
+        while self.held.bytes > AHEAD_BYTES {
+            if self.held.pop_oldest().is_none() {
                 break;
-            };
-            self.remove(oldest);
+            }
         }
-    }
-
-    fn remove(&mut self, index: u32) -> Option<Bytes> {
-        let data = self.chunks.remove(&index)?;
-        self.bytes -= data.len();
-        Some(data)
     }
 }
 
@@ -785,7 +806,7 @@ impl Device for Volume {
         if self.read.insert(index) && self.hot.len() < HOT {
             self.hot.push(index);
         }
-        if let Some(data) = self.stage.chunks.get(&index).cloned() {
+        if let Some(data) = self.stage.held.get(index).cloned() {
             self.call(|| format!("get {index} -> {}", data.len()));
             return Ok(Some(data));
         }
@@ -798,7 +819,7 @@ impl Device for Volume {
         if let Some(data) = self.uploads.state.in_flight(&wanted) {
             return Ok(Some(data));
         }
-        if let Some(data) = self.ahead.remove(index) {
+        if let Some(data) = self.ahead.held.remove(index) {
             return Ok(Some(data));
         }
         if let Some(data) = self.store.cached(&wanted).await {
@@ -826,8 +847,8 @@ impl Device for Volume {
                 continue;
             };
             if self.read.contains(&next)
-                || self.stage.chunks.contains_key(&next)
-                || self.ahead.chunks.contains_key(&next)
+                || self.stage.held.contains(next)
+                || self.ahead.held.contains(next)
                 || self.uploads.state.in_flight(&h).is_some()
                 || self.store.cache.as_ref().is_some_and(|c| c.contains(&h))
             {
@@ -867,8 +888,8 @@ impl Device for Volume {
         self.stats.puts += 1;
         self.stats.put_bytes += data.len() as u64;
         self.call(|| format!("put {index} {}", data.len()));
-        self.ahead.remove(index);
-        self.stage.insert(index, data);
+        self.ahead.held.remove(index);
+        self.stage.held.insert(index, data);
         let evicted = self.stage.overflow();
         self.stats.stage_evictions += evicted.len() as u64;
         self.upload(evicted).await;
@@ -883,8 +904,8 @@ impl Device for Volume {
         self.stats.discards += u64::from(count);
         self.call(|| format!("discard {first} {count}"));
         for index in range {
-            self.stage.remove(index);
-            self.ahead.remove(index);
+            self.stage.held.remove(index);
+            self.ahead.held.remove(index);
             self.current.set(index, None);
         }
         Ok(())
@@ -896,7 +917,7 @@ impl Device for Volume {
         if self.read_only {
             return Ok(());
         }
-        let staged = self.stage.drain();
+        let staged = self.stage.held.drain();
         self.upload(staged).await;
         self.uploads.wait().await.map_err(|_| DeviceError::Failed)?;
         self.flushed = Some(self.current.clone());
@@ -1207,6 +1228,50 @@ mod tests {
         assert!(objects.contains(&hash(&chunk(10, 64))));
         // Three chunks, one page, the root.
         assert_eq!(outcome.stats.object_puts, 5);
+    }
+
+    /// What the stage lets go of first is what was written longest ago: a
+    /// chunk written again, or discarded and written anew, is as new as its
+    /// last write.
+    #[test]
+    fn the_stage_lets_go_of_what_was_written_longest_ago() {
+        let mut stage = Stage {
+            limit: 160,
+            ..Stage::default()
+        };
+        let indexes = |chunks: Vec<(u32, Bytes)>| -> Vec<u32> {
+            chunks.into_iter().map(|(index, _)| index).collect()
+        };
+        stage.held.insert(1, chunk(1, 50));
+        stage.held.insert(2, chunk(2, 50));
+        stage.held.insert(3, chunk(3, 50));
+        assert!(stage.overflow().is_empty());
+        // Written again, the first chunk is the newest but one: the two
+        // after it go, down to an eighth under the limit.
+        stage.held.insert(1, chunk(11, 50));
+        stage.held.insert(4, chunk(4, 50));
+        assert_eq!(indexes(stage.overflow()), [2, 3]);
+        assert_eq!(stage.held.bytes, 100);
+
+        // Discarded and written anew, a chunk has one place, its last:
+        // the one written before that goes first.
+        stage.held.remove(1);
+        stage.held.insert(1, chunk(111, 50));
+        stage.held.insert(5, chunk(5, 50));
+        assert!(stage.overflow().is_empty());
+        stage.held.insert(6, chunk(6, 50));
+        assert_eq!(indexes(stage.overflow()), [4, 1]);
+        assert_eq!(stage.held.get(5), Some(&chunk(5, 50)));
+        assert_eq!(
+            (
+                stage.held.bytes,
+                stage.held.order.len(),
+                stage.held.chunks.len()
+            ),
+            (100, 2, 2)
+        );
+        assert_eq!(indexes(stage.held.drain()), [5, 6]);
+        assert_eq!((stage.held.bytes, stage.held.order.len()), (0, 0));
     }
 
     #[tokio::test]
