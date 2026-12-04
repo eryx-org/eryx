@@ -11,8 +11,8 @@
 //! - [`InMemoryStorage`] - An in-memory implementation for testing
 //! - [`OverlayStorage`] - A copy-on-write overlay of a read-only storage
 //! - `GuestFsStorage` (feature `guest-fs`) - files served by a filesystem
-//!   that runs in the sandbox, as a guest of its own. With the `volume`
-//!   feature it can be kept on a volume of opaque chunks
+//!   that runs in the sandbox, as a guest of its own. With the `disk`
+//!   feature it can be kept on a disk of opaque chunks
 //! - WASI host implementations that bridge storage to the component model
 //!
 //! ## Usage
@@ -35,6 +35,8 @@
 #![deny(unsafe_code)]
 
 mod bindings;
+#[cfg(feature = "disk")]
+mod disk;
 mod error;
 mod file_io;
 mod fork_local;
@@ -51,8 +53,6 @@ mod perms;
 pub mod scrubbing;
 mod storage;
 mod streams;
-#[cfg(feature = "volume")]
-mod volume;
 mod wasi_impl;
 
 pub use error::{VfsError, VfsResult};

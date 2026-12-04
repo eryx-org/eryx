@@ -3,7 +3,7 @@ name = "eryx-guest-fs"
 version = "0.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "The filesystem guest of the eryx sandbox: eryx-volfs as a WebAssembly component that imports a volume and a clock"
+description = "The filesystem guest of the eryx sandbox: eryx-diskfs as a WebAssembly component that imports a disk and a clock"
 publish = false
 
 # A standalone workspace, like eryx-guest-shell: it only builds for wasm, and
@@ -15,7 +15,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-eryx-volfs = { path = "../eryx-volfs" }
+eryx-diskfs = { path = "../eryx-diskfs" }
 wit-bindgen = "0.63"
 
 [profile.release]

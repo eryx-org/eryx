@@ -497,7 +497,7 @@ sources = [
 outputs = ["{{config_root}}/crates/eryx-runtime/runtime-shell-p2.wasm"]
 
 [tasks.build-fs-guest]
-description = "Build the volume filesystem guest (eryx-guest-fs) into volume-fs.wasm, the component eryx-server embeds and --volume-fs takes"
+description = "Build the disk filesystem guest (eryx-guest-fs) into disk-fs.wasm, the component eryx-server embeds and --disk-fs takes"
 # A module for wasm32-unknown-unknown, so that it imports what its WIT world
 # says and nothing of WASI, made a component by wasm-tools. eryx-server's
 # build script embeds it from crates/eryx-runtime/, where this leaves it.
@@ -505,19 +505,19 @@ dir = "crates/eryx-guest-fs"
 run = """
 rustup target add wasm32-unknown-unknown
 CARGO_TARGET_DIR=target cargo build --locked --target wasm32-unknown-unknown --release
-wasm-tools component new target/wasm32-unknown-unknown/release/eryx_guest_fs.wasm -o ../eryx-runtime/volume-fs.wasm
+wasm-tools component new target/wasm32-unknown-unknown/release/eryx_guest_fs.wasm -o ../eryx-runtime/disk-fs.wasm
 """
 sources = [
   "{{config_root}}/crates/eryx-guest-fs/src/**/*",
   "{{config_root}}/crates/eryx-guest-fs/Cargo.toml",
   "{{config_root}}/crates/eryx-guest-fs/Cargo.lock",
-  "{{config_root}}/crates/eryx-volfs/src/**/*",
-  "{{config_root}}/crates/eryx-volfs/Cargo.toml",
+  "{{config_root}}/crates/eryx-diskfs/src/**/*",
+  "{{config_root}}/crates/eryx-diskfs/Cargo.toml",
   "{{config_root}}/crates/eryx-guest-fs/wit/**/*.wit",
   "{{config_root}}/crates/eryx-vfs/wit-guest-fs/**/*.wit",
-  "{{config_root}}/crates/eryx-vfs/wit-volume/**/*.wit",
+  "{{config_root}}/crates/eryx-vfs/wit-disk/**/*.wit",
 ]
-outputs = ["{{config_root}}/crates/eryx-runtime/volume-fs.wasm"]
+outputs = ["{{config_root}}/crates/eryx-runtime/disk-fs.wasm"]
 
 [tasks.precompile-runtime-javascript]
 description = "Pre-initialize and pre-compile runtime-javascript.wasm to runtime-javascript.cwasm"

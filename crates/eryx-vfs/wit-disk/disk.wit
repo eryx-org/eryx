@@ -1,0 +1,52 @@
+// A disk: what a filesystem that runs in the sandbox keeps its data in.
+//
+// The host stores a disk and never reads it. `device` is all a guest gets
+// of one: numbered chunks of opaque bytes.
+package eryx:disk@0.1.0;
+
+/// A disk: a numbered array of opaque chunks. Every argument is an index or
+/// a count, which the host checks, or bytes, which it stores and never looks
+/// into.
+interface device {
+  /// Why a call was refused. Nothing of what was stored is in it.
+  enum error {
+    /// The chunk index does not exist.
+    out-of-range,
+    /// More bytes than a chunk may hold.
+    too-large,
+    /// The disk was attached read-only.
+    read-only,
+    /// The disk may not hold more.
+    no-space,
+    /// The storage behind the disk failed.
+    failed,
+  }
+
+  record geometry {
+    /// Most bytes one chunk may hold.
+    chunk-max: u32,
+    /// Chunks in the disk: indexes run from 0 to one less.
+    chunk-count: u32,
+  }
+
+  /// How large the disk is. It doesn't change.
+  get-geometry: func() -> geometry;
+
+  /// The chunk at `index`; none if it was never written or was discarded.
+  get: func(index: u32) -> result<option<list<u8>>, error>;
+
+  /// Replace the chunk at `index`.
+  put: func(index: u32, data: list<u8>) -> result<_, error>;
+
+  /// Nothing in chunks `first` to `first + count` is used any more.
+  discard: func(first: u32, count: u32) -> result<_, error>;
+
+  /// The chunks written so far are a consistent state: one that may become
+  /// the disk's next version.
+  flush: func() -> result<_, error>;
+}
+
+/// What is given a disk and nothing else.
+world on-disk {
+  import device;
+}

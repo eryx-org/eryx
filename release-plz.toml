@@ -25,7 +25,7 @@ git_release_enable = true
 # (crates/eryx-guest-fs, a workspace of its own). Its version stays as it is,
 # since that guest's Cargo.lock records it.
 [[package]]
-name = "eryx-volfs"
+name = "eryx-diskfs"
 release = false
 
 [changelog]

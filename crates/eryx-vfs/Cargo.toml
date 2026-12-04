@@ -19,9 +19,9 @@ async-trait.workspace = true
 bitflags = "2"
 bytes.workspace = true
 cap-primitives = "4"
-# A volume's device: what the `volume` feature lets a filesystem guest be
+# A disk's device: what the `disk` feature lets a filesystem guest be
 # kept on.
-eryx-volume = { workspace = true, optional = true }
+eryx-disk = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 # /dev/urandom.
 rand.workspace = true
@@ -44,9 +44,9 @@ serde = ["dep:serde"]
 ## WebAssembly guest of its own. What the guest keeps its files in is a
 ## `GuestFsBacking`.
 guest-fs = ["dep:futures", "tokio/rt", "tokio/time"]
-## A volume of opaque chunks (`eryx-volume`) as a `GuestFsBacking`: any
-## `eryx_volume::Device` is one.
-volume = ["guest-fs", "dep:eryx-volume"]
+## A disk of opaque chunks (`eryx-disk`) as a `GuestFsBacking`: any
+## `eryx_disk::Device` is one.
+disk = ["guest-fs", "dep:eryx-disk"]
 
 # The repo's feature-combinations CI runs `cargo check-all-features -- -p eryx`,
 # which pins `-p eryx` while enumerating every workspace crate's features —
@@ -54,22 +54,22 @@ volume = ["guest-fs", "dep:eryx-volume"]
 # and errors ("package 'eryx' does not contain this feature"). Exclude it from
 # the powerset; it's exercised directly by eryx-vfs's own tests + downstream.
 [package.metadata.cargo-all-features]
-denylist = ["serde", "guest-fs", "volume"]
+denylist = ["serde", "guest-fs", "disk"]
 
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-# tests/volume.rs makes a component of the filesystem guest it builds.
+# tests/disk.rs makes a component of the filesystem guest it builds.
 wit-component.workspace = true
 
 [[test]]
-name = "volume"
-required-features = ["volume"]
+name = "disk"
+required-features = ["disk"]
 
 [[example]]
-name = "volume_tree"
-required-features = ["volume"]
+name = "disk_tree"
+required-features = ["disk"]
 
 [lints]
 workspace = true

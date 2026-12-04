@@ -1,4 +1,4 @@
-//! What the volume tests share: a server with the volume filesystem, a
+//! What the disk tests share: a server with the disk filesystem, a
 //! client that signs URLs when asked, and an object store that takes only
 //! requests signed for it.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
@@ -10,15 +10,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use eryx::{PoolConfig, Sandbox, SandboxBuilder, SandboxPool, state};
+use eryx_server::disks::DiskService;
 use eryx_server::proto::eryx::v1::eryx_client::EryxClient;
 use eryx_server::proto::eryx::v1::{
-    CallbackDeclaration, CallbackOutcome, CallbackResponse, ClientMessage, ExecuteRequest,
-    ExecuteResult, HttpHeader, Language, ServerStore, SignedUrlStore, Volume, VolumeUrl,
-    VolumeUrlRequest, VolumeUrlResponse, VolumeUrls, callback_response, client_message,
-    server_message, volume, volume_url_request, volume_url_response,
+    CallbackDeclaration, CallbackOutcome, CallbackResponse, ClientMessage, Disk, DiskUrl,
+    DiskUrlRequest, DiskUrlResponse, DiskUrls, ExecuteRequest, ExecuteResult, HttpHeader, Language,
+    ServerStore, SignedUrlStore, callback_response, client_message, disk, disk_url_request,
+    disk_url_response, server_message,
 };
 use eryx_server::service::{EryxService, PoolFactory};
-use eryx_server::volumes::VolumeService;
 use eryx_vfs::GuestFs;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,9 +31,9 @@ use tonic::transport::{Channel, Server};
 // The server
 // ============================================================================
 
-/// The volume filesystem guest as a component, built from
+/// The disk filesystem guest as a component, built from
 /// crates/eryx-guest-fs and encoded as `wasm-tools component new` does,
-/// once per process: what `--volume-fs` takes.
+/// once per process: what `--disk-fs` takes.
 pub fn fs_component() -> &'static [u8] {
     static COMPONENT: OnceLock<Vec<u8>> = OnceLock::new();
     COMPONENT.get_or_init(|| {
@@ -50,7 +50,7 @@ pub fn fs_component() -> &'static [u8] {
             .expect("running cargo");
         assert!(
             status.success(),
-            "building the volume filesystem failed; is the {target} target installed \
+            "building the disk filesystem failed; is the {target} target installed \
              (`rustup target add {target}`)?"
         );
         let module = target_dir.join(target).join("release/eryx_guest_fs.wasm");
@@ -63,7 +63,7 @@ pub fn fs_component() -> &'static [u8] {
     })
 }
 
-/// The volume filesystem guest, compiled once per process.
+/// The disk filesystem guest, compiled once per process.
 pub fn fs() -> GuestFs {
     static FS: OnceLock<GuestFs> = OnceLock::new();
     FS.get_or_init(|| GuestFs::new(fs_component()).unwrap())
@@ -75,22 +75,22 @@ pub fn fs() -> GuestFs {
 pub struct ServerProcess {
     pub channel: Channel,
     child: tokio::process::Child,
-    /// What `--volume-fs` was given, kept until the server is gone.
+    /// What `--disk-fs` was given, kept until the server is gone.
     _files: tempfile::TempDir,
 }
 
 impl ServerProcess {
     /// Start the server with `args` and connect to it. It is given the
-    /// volume filesystem as `--volume-fs`, unless
-    /// `ERYX_TEST_EMBEDDED_VOLUME_FS` is set: then the server under test was
-    /// built with one (`ERYX_VOLUME_FS_WASM`), and serves volumes with that.
+    /// disk filesystem as `--disk-fs`, unless
+    /// `ERYX_TEST_EMBEDDED_DISK_FS` is set: then the server under test was
+    /// built with one (`ERYX_DISK_FS_WASM`), and serves disks with that.
     pub async fn start(args: &[&str]) -> Self {
         let files = tempfile::tempdir().unwrap();
-        let mut volume_fs = Vec::new();
-        if std::env::var_os("ERYX_TEST_EMBEDDED_VOLUME_FS").is_none() {
-            let path = files.path().join("volume-fs.wasm");
+        let mut disk_fs = Vec::new();
+        if std::env::var_os("ERYX_TEST_EMBEDDED_DISK_FS").is_none() {
+            let path = files.path().join("disk-fs.wasm");
             std::fs::write(&path, fs_component()).unwrap();
-            volume_fs = vec!["--volume-fs".into(), path.into_os_string()];
+            disk_fs = vec!["--disk-fs".into(), path.into_os_string()];
         }
         let addr = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -100,7 +100,7 @@ impl ServerProcess {
             .args(["--listen-addr", &addr.to_string()])
             .args(["--metrics-addr", "127.0.0.1:0"])
             .args(["--pool-max-size", "2", "--pool-min-idle", "1"])
-            .args(&volume_fs)
+            .args(&disk_fs)
             .args(args)
             .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
             .stdout(std::process::Stdio::null())
@@ -135,24 +135,24 @@ impl ServerProcess {
     }
 }
 
-/// What serves volumes, with the default limits, no cache and no store of
+/// What serves disks, with the default limits, no cache and no store of
 /// its own.
-pub fn volumes_service() -> VolumeService {
-    VolumeService::new(fs()).unwrap()
+pub fn disks_service() -> DiskService {
+    DiskService::new(fs()).unwrap()
 }
 
-/// A server that serves volumes.
+/// A server that serves disks.
 pub async fn start() -> Channel {
-    start_with(volumes_service()).await
+    start_with(disks_service()).await
 }
 
-/// A server that serves volumes with `volumes`.
-pub async fn start_with(volumes: VolumeService) -> Channel {
-    serve(service(shell).await.with_volumes(volumes)).await
+/// A server that serves disks with `disks`.
+pub async fn start_with(disks: DiskService) -> Channel {
+    serve(service(shell).await.with_disks(disks)).await
 }
 
-/// A server built without the volume filesystem.
-pub async fn start_without_volumes() -> Channel {
+/// A server built without the disk filesystem.
+pub async fn start_without_disks() -> Channel {
     serve(service(shell).await).await
 }
 
@@ -202,35 +202,35 @@ pub async fn serve(service: EryxService) -> Channel {
 // Requests
 // ============================================================================
 
-/// A request to run Python `code` with `volumes`.
-pub fn python(code: &str, volumes: Vec<Volume>) -> ExecuteRequest {
+/// A request to run Python `code` with `disks`.
+pub fn python(code: &str, disks: Vec<Disk>) -> ExecuteRequest {
     ExecuteRequest {
         code: code.to_string(),
         language: Language::Python.into(),
-        volumes,
+        disks,
         ..Default::default()
     }
 }
 
-/// The version `root` of a volume (a new one for none) at `path`, in
+/// The version `root` of a disk (a new one for none) at `path`, in
 /// `store`.
-pub fn volume(path: &str, root: &[u8], store: Option<volume::Store>) -> Volume {
-    Volume {
+pub fn disk(path: &str, root: &[u8], store: Option<disk::Store>) -> Disk {
+    Disk {
         path: path.to_string(),
         root: root.to_vec(),
         store,
-        ..Volume::default()
+        ..Disk::default()
     }
 }
 
 /// A store the client signs the URLs of.
-pub fn signed_urls() -> Option<volume::Store> {
-    Some(volume::Store::SignedUrls(SignedUrlStore {}))
+pub fn signed_urls() -> Option<disk::Store> {
+    Some(disk::Store::SignedUrls(SignedUrlStore {}))
 }
 
 /// The server's own store of this name.
-pub fn server_store(name: &str) -> Option<volume::Store> {
-    Some(volume::Store::Server(ServerStore {
+pub fn server_store(name: &str) -> Option<disk::Store> {
+    Some(disk::Store::Server(ServerStore {
         name: name.to_string(),
     }))
 }
@@ -263,17 +263,17 @@ pub fn hex_hash(hash: &[u8]) -> String {
 // The client
 // ============================================================================
 
-/// How a client answers a `VolumeUrlRequest`: with a result, or not at all.
-type Answer = dyn Fn(&VolumeUrlRequest) -> Option<volume_url_response::Result> + Send + Sync;
+/// How a client answers a `DiskUrlRequest`: with a result, or not at all.
+type Answer = dyn Fn(&DiskUrlRequest) -> Option<disk_url_response::Result> + Send + Sync;
 
-/// How a client answers a `VolumeUrlRequest`.
+/// How a client answers a `DiskUrlRequest`.
 #[derive(Clone)]
 pub struct Signer(Arc<Answer>);
 
 impl Signer {
     /// Answers with what `answer` returns.
     pub fn answering(
-        answer: impl Fn(&VolumeUrlRequest) -> volume_url_response::Result + Send + Sync + 'static,
+        answer: impl Fn(&DiskUrlRequest) -> disk_url_response::Result + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(move |request| Some(answer(request))))
     }
@@ -285,25 +285,25 @@ impl Signer {
 
     /// Signs nothing.
     pub fn refusing() -> Self {
-        Self::answering(|_| volume_url_response::Result::Error("not today".to_string()))
+        Self::answering(|_| disk_url_response::Result::Error("not today".to_string()))
     }
 
     /// Signs as this one does, but only requests for `method`.
-    pub fn only(self, method: volume_url_request::Method) -> Self {
+    pub fn only(self, method: disk_url_request::Method) -> Self {
         Self(Arc::new(move |request| {
             if request.method() == method {
                 (self.0)(request)
             } else {
-                Some(volume_url_response::Result::Error("not today".to_string()))
+                Some(disk_url_response::Result::Error("not today".to_string()))
             }
         }))
     }
 
     /// Signs as this one does, with `map` applied to every URL.
-    pub fn mapping(self, map: impl Fn(VolumeUrl) -> VolumeUrl + Send + Sync + 'static) -> Self {
+    pub fn mapping(self, map: impl Fn(DiskUrl) -> DiskUrl + Send + Sync + 'static) -> Self {
         Self(Arc::new(move |request| match (self.0)(request) {
-            Some(volume_url_response::Result::Urls(urls)) => {
-                Some(volume_url_response::Result::Urls(VolumeUrls {
+            Some(disk_url_response::Result::Urls(urls)) => {
+                Some(disk_url_response::Result::Urls(DiskUrls {
                     urls: urls.urls.into_iter().map(&map).collect(),
                 }))
             }
@@ -312,7 +312,7 @@ impl Signer {
     }
 
     /// The answer to `request`, or none if the client stays silent.
-    pub fn answer(&self, request: &VolumeUrlRequest) -> Option<volume_url_response::Result> {
+    pub fn answer(&self, request: &DiskUrlRequest) -> Option<disk_url_response::Result> {
         (self.0)(request)
     }
 }
@@ -321,7 +321,7 @@ impl Signer {
 pub struct Run {
     pub result: ExecuteResult,
     /// The URL requests the server made, in order.
-    pub url_requests: Vec<VolumeUrlRequest>,
+    pub url_requests: Vec<DiskUrlRequest>,
     pub stdout_events: Vec<u8>,
 }
 
@@ -346,15 +346,13 @@ pub async fn exchange(channel: Channel, request: ExecuteRequest, signer: &Signer
     let mut stdout_events = Vec::new();
     while let Some(msg) = stream.message().await.unwrap() {
         match msg.message {
-            Some(server_message::Message::VolumeUrlRequest(request)) => {
+            Some(server_message::Message::DiskUrlRequest(request)) => {
                 if let Some(result) = signer.answer(&request) {
                     tx.send(ClientMessage {
-                        message: Some(client_message::Message::VolumeUrlResponse(
-                            VolumeUrlResponse {
-                                op_id: request.op_id.clone(),
-                                result: Some(result),
-                            },
-                        )),
+                        message: Some(client_message::Message::DiskUrlResponse(DiskUrlResponse {
+                            op_id: request.op_id.clone(),
+                            result: Some(result),
+                        })),
                     })
                     .await
                     .unwrap();
@@ -432,15 +430,13 @@ impl Client {
         let mut output = Vec::new();
         while let Some(msg) = stream.message().await.unwrap() {
             match msg.message {
-                Some(server_message::Message::VolumeUrlRequest(request)) => {
+                Some(server_message::Message::DiskUrlRequest(request)) => {
                     let result = signer.answer(&request);
                     tx.send(ClientMessage {
-                        message: Some(client_message::Message::VolumeUrlResponse(
-                            VolumeUrlResponse {
-                                op_id: request.op_id,
-                                result,
-                            },
-                        )),
+                        message: Some(client_message::Message::DiskUrlResponse(DiskUrlResponse {
+                            op_id: request.op_id,
+                            result,
+                        })),
                     })
                     .await
                     .unwrap();
@@ -572,17 +568,17 @@ impl ObjectServer {
         Self { base, state }
     }
 
-    /// A client's signer for the volume whose objects are under `prefix`:
+    /// A client's signer for the disk whose objects are under `prefix`:
     /// each object's key is the prefix and its hash, and a `PUT` is signed
     /// for the object's size and hash.
     pub fn signer(&self, prefix: &str) -> Signer {
         let (base, prefix) = (self.base.clone(), prefix.to_string());
         Signer::answering(move |request| {
             let method = match request.method() {
-                volume_url_request::Method::Get => "GET",
-                volume_url_request::Method::Put => "PUT",
-                volume_url_request::Method::Unspecified => {
-                    return volume_url_response::Result::Error("no method".to_string());
+                disk_url_request::Method::Get => "GET",
+                disk_url_request::Method::Put => "PUT",
+                disk_url_request::Method::Unspecified => {
+                    return disk_url_response::Result::Error("no method".to_string());
                 }
             };
             let urls = request
@@ -593,14 +589,14 @@ impl ObjectServer {
                     let path = format!("/{prefix}/{}", hex::encode(&object.hash));
                     if method == "GET" {
                         let sig = signature(method, &path, "", "");
-                        return VolumeUrl {
+                        return DiskUrl {
                             url: format!("{base}{path}?sig={sig}"),
                             headers: Vec::new(),
                         };
                     }
                     let (size, checksum) = (object.size.to_string(), hex::encode(&object.hash));
                     let sig = signature(method, &path, &size, &checksum);
-                    VolumeUrl {
+                    DiskUrl {
                         url: format!("{base}{path}?size={size}&sig={sig}"),
                         headers: vec![HttpHeader {
                             name: "x-checksum-sha256".to_string(),
@@ -609,7 +605,7 @@ impl ObjectServer {
                     }
                 })
                 .collect();
-            volume_url_response::Result::Urls(VolumeUrls { urls })
+            disk_url_response::Result::Urls(DiskUrls { urls })
         })
     }
 

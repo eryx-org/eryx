@@ -49,8 +49,8 @@ const TICK: Duration = Duration::from_millis(10);
 /// no WASI and no host directory unless a backing hands them over, and one
 /// that imports what its backing doesn't offer is not started.
 ///
-/// A volume's device is a backing (with the `volume` feature): it offers
-/// `eryx:volume/device`, numbered chunks of bytes the host stores and never
+/// A disk's device is a backing (with the `disk` feature): it offers
+/// `eryx:disk/device`, numbered chunks of bytes the host stores and never
 /// reads. A filesystem kept in something else brings a backing of its own.
 pub trait GuestFsBacking: Send + Sized + 'static {
     /// Define what a guest on this backing may import. The functions reach
@@ -509,7 +509,7 @@ pub struct Unmounted<B> {
 /// and a path that reaches this storage is passed to the guest as it is;
 /// what it means is decided inside the sandbox. What the guest keeps its
 /// files in is its [backing](GuestFsBacking): for `eryx-guest-fs`, a
-/// volume's device, numbered chunks of bytes that the host stores without
+/// disk's device, numbered chunks of bytes that the host stores without
 /// reading.
 ///
 /// ```text

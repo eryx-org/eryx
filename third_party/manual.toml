@@ -375,7 +375,7 @@ files = [
     "third_party/licenses/rust-Unicode-3.0.txt",
 ]
 rust_toolchain = "1.100.1"
-artifacts = ["host", "runtime-shell", "eryx-bundler", "coreutils", "volume-fs"]
+artifacts = ["host", "runtime-shell", "eryx-bundler", "coreutils", "disk-fs"]
 
 [[component]]
 name = "The Rust standard library"

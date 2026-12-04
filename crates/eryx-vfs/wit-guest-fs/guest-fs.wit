@@ -7,7 +7,7 @@
 //
 // This package is what every such guest is: it exports `filesystem`, and it
 // may ask the time. What it keeps its files in is not here. That is some
-// other import, which the host offers or doesn't: `eryx:volume/device`, for
+// other import, which the host offers or doesn't: `eryx:disk/device`, for
 // a filesystem on numbered chunks of bytes.
 package eryx:guest-fs@0.1.0;
 

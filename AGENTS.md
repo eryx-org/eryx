@@ -43,17 +43,17 @@ crates/
 ├── eryx-python/           # Python bindings (PyO3/maturin)
 ├── eryx-precompile/       # CLI tool for AOT compilation
 ├── eryx-vfs/              # Virtual filesystem for WASM
-├── eryx-volume/           # Volumes: numbered opaque chunks in an object
+├── eryx-disk/             # Disks: numbered opaque chunks in an object
 │                          # store (S3, a directory). Host side only, and
-│                          # never reads what a sandbox wrote. docs/volumes.md
-├── eryx-volfs/            # The filesystem kept on a volume: paths, inodes,
+│                          # never reads what a sandbox wrote. docs/disks.md
+├── eryx-diskfs/           # The filesystem kept on a disk: paths, inodes,
 │                          # layout. Plain Rust, tested natively. Its version
 │                          # is its own (0.0.0), not the workspace's: the
 │                          # guest's lock records it
-└── eryx-guest-fs/         # eryx-volfs as a guest (wasm32-unknown-unknown):
+└── eryx-guest-fs/         # eryx-diskfs as a guest (wasm32-unknown-unknown):
                            # what eryx-vfs's GuestFsStorage runs, and what
-                           # eryx-server embeds to serve ExecuteRequest.volumes
-                           # (`mise run build-fs-guest`, or ERYX_VOLUME_FS_WASM
+                           # eryx-server embeds to serve ExecuteRequest.disks
+                           # (`mise run build-fs-guest`, or ERYX_DISK_FS_WASM
                            # for its build script). Its own workspace, like
                            # the shell guest; CI lints it in the
                            # `fs-guest-lint` job

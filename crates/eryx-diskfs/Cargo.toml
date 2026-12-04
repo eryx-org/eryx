@@ -1,0 +1,21 @@
+[package]
+name = "eryx-diskfs"
+# Not the workspace's version: the filesystem guest (crates/eryx-guest-fs)
+# depends on this crate by path and records its version in a lock of its
+# own, which a release's version bump would make stale.
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The filesystem an eryx sandbox keeps on a disk of opaque chunks"
+# What ships is the guest built from it (eryx-guest-fs), not the crate.
+publish = false
+
+[dependencies]
+lz4_flex.workspace = true
+redb.workspace = true
+
+[lints]
+workspace = true

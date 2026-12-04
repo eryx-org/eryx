@@ -74,10 +74,10 @@ const NATIVE_ZERO_THRESHOLD: f64 = 1e-6;
 const HISTOGRAMS: [&str; 13] = [
     "eryx_execution_duration_seconds",
     "eryx_mount_request_duration_seconds",
-    "eryx_volume_url_request_duration_seconds",
-    "eryx_volume_open_duration_seconds",
-    "eryx_volume_store_duration_seconds",
-    "eryx_volume_fs_memory_bytes",
+    "eryx_disk_url_request_duration_seconds",
+    "eryx_disk_open_duration_seconds",
+    "eryx_disk_store_duration_seconds",
+    "eryx_disk_fs_memory_bytes",
     "eryx_callback_duration_seconds",
     "eryx_sandbox_pool_acquire_duration_seconds",
     "eryx_command_duration_seconds",
@@ -126,14 +126,11 @@ pub fn builder(native_histograms: bool) -> Result<PrometheusBuilder, String> {
         ("eryx_execution_duration_seconds", EXECUTION_SECONDS),
         ("eryx_command_duration_seconds", COMMAND_SECONDS),
         ("eryx_mount_request_duration_seconds", ROUND_TRIP_SECONDS),
-        (
-            "eryx_volume_url_request_duration_seconds",
-            ROUND_TRIP_SECONDS,
-        ),
-        // A run's volumes opening before its code, and storing its changes
+        ("eryx_disk_url_request_duration_seconds", ROUND_TRIP_SECONDS),
+        // A run's disks opening before its code, and storing its changes
         // after: as long as an execution may take.
-        ("eryx_volume_open_duration_seconds", EXECUTION_SECONDS),
-        ("eryx_volume_store_duration_seconds", EXECUTION_SECONDS),
+        ("eryx_disk_open_duration_seconds", EXECUTION_SECONDS),
+        ("eryx_disk_store_duration_seconds", EXECUTION_SECONDS),
         ("eryx_callback_duration_seconds", ROUND_TRIP_SECONDS),
         (
             "eryx_sandbox_pool_acquire_duration_seconds",
@@ -142,7 +139,7 @@ pub fn builder(native_histograms: bool) -> Result<PrometheusBuilder, String> {
         ("eryx_mount_requests_per_execution", PER_EXECUTION),
         ("eryx_mount_accesses_reported", PER_EXECUTION),
         ("eryx_execution_peak_memory_bytes", &memory_bytes),
-        ("eryx_volume_fs_memory_bytes", &memory_bytes),
+        ("eryx_disk_fs_memory_bytes", &memory_bytes),
         ("eryx_execution_fuel_consumed", &fuel),
     ];
     buckets
@@ -197,7 +194,7 @@ pub fn register_zero(callbacks: &[String]) {
     }
     eryx::register_net_metrics();
     crate::mounts::register_zero();
-    crate::volumes::register_zero();
+    crate::disks::register_zero();
 }
 
 /// Count the bytes an execution's network handler saw, once it's done.
@@ -262,11 +259,11 @@ mod tests {
             r#"eryx_mount_limit_hits_total{limit="ops"} 0"#,
             r#"eryx_mount_nested_listings_rejected_total{reason="bad_name"} 0"#,
             "eryx_mount_access_reports_truncated_total 0",
-            r#"eryx_volume_opens_total{store="signed_urls",result="error"} 0"#,
-            r#"eryx_volume_objects_total{store="s3",op="put"} 0"#,
-            r#"eryx_volume_object_bytes_total{store="server",op="get"} 0"#,
-            r#"eryx_volume_store_failures_total{store="signed_urls"} 0"#,
-            "eryx_volume_cache_hits_total 0",
+            r#"eryx_disk_opens_total{store="signed_urls",result="error"} 0"#,
+            r#"eryx_disk_objects_total{store="s3",op="put"} 0"#,
+            r#"eryx_disk_object_bytes_total{store="server",op="get"} 0"#,
+            r#"eryx_disk_store_failures_total{store="signed_urls"} 0"#,
+            "eryx_disk_cache_hits_total 0",
             "eryx_executions_in_flight 0",
             r#"eryx_net_bytes_total{direction="received"} 0"#,
             r#"eryx_net_denied_total{reason="host_not_allowed"} 0"#,

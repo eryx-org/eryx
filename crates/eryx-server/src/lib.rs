@@ -7,12 +7,12 @@
 #![deny(unsafe_code)]
 
 pub mod callbacks;
+pub mod disks;
 pub mod metrics;
 pub mod mounts;
 pub mod replay;
 pub mod service;
 pub mod telemetry;
-pub mod volumes;
 
 /// Generated protobuf types for the eryx gRPC API.
 // `missing_docs`: prost/tonic-generated types carry no doc comments. The large

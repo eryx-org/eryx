@@ -1244,10 +1244,10 @@ dependencies = [
  "criterion",
  "crossterm",
  "eryx",
+ "eryx-disk",
  "eryx-macros",
  "eryx-runtime",
  "eryx-vfs",
- "eryx-volume",
  "flate2",
  "futures",
  "hex",
@@ -1301,6 +1301,35 @@ dependencies = [
  "toml",
  "wasmparser",
  "wat",
+]
+
+[[package]]
+name = "eryx-disk"
+version = "0.17.0"
+dependencies = [
+ "async-trait",
+ "aws-credential-types",
+ "aws-sigv4",
+ "base64 0.23.1",
+ "bytes",
+ "futures",
+ "hex",
+ "http",
+ "reqwest",
+ "rustls",
+ "sha2 0.11.2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "eryx-diskfs"
+version = "0.0.0"
+dependencies = [
+ "lz4_flex",
+ "redb",
 ]
 
 [[package]]
@@ -1420,8 +1449,8 @@ dependencies = [
  "clap",
  "dashmap",
  "eryx",
+ "eryx-disk",
  "eryx-vfs",
- "eryx-volume",
  "futures",
  "hex",
  "hmac",
@@ -1468,7 +1497,7 @@ dependencies = [
  "bitflags",
  "bytes",
  "cap-primitives",
- "eryx-volume",
+ "eryx-disk",
  "futures",
  "rand 0.10.4",
  "rustix",
@@ -1482,35 +1511,6 @@ dependencies = [
  "wasmtime-wasi",
  "wasmtime-wasi-io",
  "wit-component",
-]
-
-[[package]]
-name = "eryx-volfs"
-version = "0.0.0"
-dependencies = [
- "lz4_flex",
- "redb",
-]
-
-[[package]]
-name = "eryx-volume"
-version = "0.17.0"
-dependencies = [
- "async-trait",
- "aws-credential-types",
- "aws-sigv4",
- "base64 0.23.1",
- "bytes",
- "futures",
- "hex",
- "http",
- "reqwest",
- "rustls",
- "sha2 0.11.2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "url",
 ]
 
 [[package]]

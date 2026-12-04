@@ -1,7 +1,7 @@
-//! The filesystem guest: [`eryx_volfs`] behind the `eryx:guest-fs/filesystem`
-//! interface, kept on the volume it is given as `eryx:volume/device`.
+//! The filesystem guest: [`eryx_diskfs`] behind the `eryx:guest-fs/filesystem`
+//! interface, kept on the disk it is given as `eryx:disk/device`.
 //!
-//! It imports that volume (numbered chunks of bytes) and a clock, and
+//! It imports that disk (numbered chunks of bytes) and a clock, and
 //! nothing else: no WASI, no host directory. Everything that knows what a
 //! path or a chunk means is in here, inside the sandbox.
 
@@ -9,25 +9,25 @@
 
 use std::sync::Mutex;
 
-use eryx_volfs::{ChunkError, Chunks, Errno, Fs, Geometry, Ino, Kind, Options};
+use eryx_diskfs::{ChunkError, Chunks, Errno, Fs, Geometry, Ino, Kind, Options};
 
 mod bindings {
     // The generated glue moves bytes in and out of linear memory.
     #![allow(unsafe_code, missing_docs, clippy::all)]
 
     wit_bindgen::generate!({
-        world: "eryx:volume-fs-guest/guest",
-        path: ["../eryx-vfs/wit-guest-fs", "../eryx-vfs/wit-volume", "wit"],
+        world: "eryx:disk-fs-guest/guest",
+        path: ["../eryx-vfs/wit-guest-fs", "../eryx-vfs/wit-disk", "wit"],
         // The interfaces are other packages' than the world's.
         generate_all,
     });
 }
 
+use bindings::eryx::disk::device;
 use bindings::eryx::guest_fs::clock;
-use bindings::eryx::volume::device;
 use bindings::exports::eryx::guest_fs::filesystem as wit;
 
-/// The volume this guest was given.
+/// The disk this guest was given.
 struct Device;
 
 fn chunk_error(e: device::Error) -> ChunkError {
@@ -93,11 +93,11 @@ fn errno(e: Errno) -> wit::Errno {
         Errno::ReadOnly => wit::Errno::ReadOnly,
         Errno::Io => wit::Errno::Io,
         Errno::NotFormatted => wit::Errno::NotFormatted,
-        Errno::BadVolume => wit::Errno::UnknownFormat,
+        Errno::BadDisk => wit::Errno::UnknownFormat,
     }
 }
 
-fn attr(a: eryx_volfs::Attr) -> wit::Attr {
+fn attr(a: eryx_diskfs::Attr) -> wit::Attr {
     wit::Attr {
         node: a.ino,
         kind: match a.kind {
@@ -115,7 +115,7 @@ fn attr(a: eryx_volfs::Attr) -> wit::Attr {
     }
 }
 
-/// Bytes the volume holds as text for the host. A name that isn't UTF-8
+/// Bytes the disk holds as text for the host. A name that isn't UTF-8
 /// can't have come through this interface; one that got there another way is
 /// shown with its bad bytes replaced.
 fn text(bytes: Vec<u8>) -> String {

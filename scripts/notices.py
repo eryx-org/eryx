@@ -23,7 +23,7 @@ built (`mise run build-coreutils`). Naming it on the command line requires
 that; generating everything leaves an unbuilt one's crates out.
 
 The host artifacts embed every runtime, so host's notices take in theirs in
-full (EMBEDS). volume-fs is the volume filesystem guest, which only
+full (EMBEDS). disk-fs is the disk filesystem guest, which only
 eryx-server embeds (crates/eryx-server/build.rs): its notices go with a
 server built with it, beside host's.
 
@@ -87,9 +87,9 @@ ARTIFACTS = {
     "eryx-bundler": [
         "-m", "crates/eryx-bundler/Cargo.toml", "--target", "wasm32-wasip2",
     ],
-    # The volume filesystem guest, which eryx-server embeds and nothing else
+    # The disk filesystem guest, which eryx-server embeds and nothing else
     # ships: not in host's EMBEDS, which the wheels and binaries share.
-    "volume-fs": [
+    "disk-fs": [
         "-m", "crates/eryx-guest-fs/Cargo.toml", "--target", "wasm32-unknown-unknown",
     ],
     # Built by eryx-build from upstream source: see CLIS.
@@ -128,7 +128,7 @@ STD = {
     "runtime-javascript": (GUEST, ["wasm32-wasip1"]),
     "runtime-shell": (STABLE, ["wasm32-wasip3", "wasm32-wasip2"]),
     "eryx-bundler": (STABLE, ["wasm32-wasip2"]),
-    "volume-fs": (STABLE, ["wasm32-unknown-unknown"]),
+    "disk-fs": (STABLE, ["wasm32-unknown-unknown"]),
     # eryx-build's Rust lane.
     "coreutils": (STABLE, ["wasm32-wasip2"]),
 }

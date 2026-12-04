@@ -969,7 +969,7 @@ mod tests {
         assert_eq!(inner.read("/f").await.unwrap(), b"hello");
     }
 
-    /// A storage that does its work in a task of its own, as a volume's
+    /// A storage that does its work in a task of its own, as a disk's
     /// does: once polled an operation runs to its end, whoever is waiting,
     /// and starting it again does it twice.
     #[derive(Clone)]

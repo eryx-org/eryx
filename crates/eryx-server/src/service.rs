@@ -417,9 +417,9 @@ pub struct EryxService {
     /// The callback names metrics label by name (see
     /// [`Self::with_metrics_callback_names`]).
     metrics_callback_names: Arc<HashSet<String>>,
-    /// What serves `ExecuteRequest.volumes`; `None` on a server without a
-    /// volume filesystem, which refuses them (see [`Self::with_volumes`]).
-    volumes: Option<Arc<crate::volumes::VolumeService>>,
+    /// What serves `ExecuteRequest.disks`; `None` on a server without a
+    /// disk filesystem, which refuses them (see [`Self::with_disks`]).
+    disks: Option<Arc<crate::disks::DiskService>>,
 }
 
 impl EryxService {
@@ -441,7 +441,7 @@ impl EryxService {
             journal_ttl: DEFAULT_JOURNAL_TTL,
             shell_commands: None,
             metrics_callback_names: Arc::default(),
-            volumes: None,
+            disks: None,
         }
     }
 
@@ -518,12 +518,12 @@ impl EryxService {
         self
     }
 
-    /// Serve `ExecuteRequest.volumes` with `volumes`. Without it, a request
-    /// with volumes is refused with `FAILED_PRECONDITION`, and the server
-    /// doesn't report `CAPABILITY_VOLUMES`.
+    /// Serve `ExecuteRequest.disks` with `disks`. Without it, a request
+    /// with disks is refused with `FAILED_PRECONDITION`, and the server
+    /// doesn't report `CAPABILITY_DISKS`.
     #[must_use]
-    pub fn with_volumes(mut self, volumes: crate::volumes::VolumeService) -> Self {
-        self.volumes = Some(Arc::new(volumes));
+    pub fn with_disks(mut self, disks: crate::disks::DiskService) -> Self {
+        self.disks = Some(Arc::new(disks));
         self
     }
 
@@ -532,7 +532,7 @@ impl EryxService {
     fn capabilities(&self) -> Vec<i32> {
         CAPABILITIES
             .into_iter()
-            .filter(|c| *c != Capability::Volumes || self.volumes.is_some())
+            .filter(|c| *c != Capability::Disks || self.disks.is_some())
             .map(|c| c as i32)
             .collect()
     }
@@ -583,7 +583,7 @@ const CAPABILITIES: [Capability; 7] = [
     Capability::HeaderInjections,
     Capability::RedirectRedaction,
     Capability::WorkingDir,
-    Capability::Volumes,
+    Capability::Disks,
 ];
 
 #[tonic::async_trait]
@@ -686,11 +686,11 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             &self.limits.mount_roots,
         )
         .map_err(|e| Status::invalid_argument(format!("mounts: {e}")))?;
-        let volume_specs = crate::volumes::check(
-            &execute_req.volumes,
+        let disk_specs = crate::disks::check(
+            &execute_req.disks,
             &mount_defs,
             &self.limits.mount_roots,
-            self.volumes.as_deref(),
+            self.disks.as_deref(),
         )?;
         let result_variable = execute_req.result_variable;
         let callback_namespace = execute_req.callback_namespace;
@@ -869,7 +869,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             networking = net_config.is_some(),
             secrets = secrets.len(),
             env = env.len(),
-            volumes = volume_specs.len(),
+            disks = disk_specs.len(),
             // Set when the execution fails (see `record_result`)
             otel.status_description = tracing::field::Empty,
         );
@@ -936,18 +936,18 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             })
             .transpose()?;
         let volumes = mounts.as_deref().map(crate::mounts::Mounts::volumes);
-        // The volumes' URL requests share the stream too. `check` let no
-        // volume through on a server that doesn't serve them.
-        let mut run_volumes = match &self.volumes {
-            Some(service) if !volume_specs.is_empty() => Some(crate::volumes::Volumes::new(
-                volume_specs,
+        // The disks' URL requests share the stream too. `check` let no
+        // disk through on a server that doesn't serve them.
+        let mut run_disks = match &self.disks {
+            Some(service) if !disk_specs.is_empty() => Some(crate::disks::Disks::new(
+                disk_specs,
                 Arc::clone(service),
                 server_tx.downgrade(),
                 inbound_closed.clone(),
             )),
             _ => None,
         };
-        let volume_urls = run_volumes.as_ref().map(crate::volumes::Volumes::urls);
+        let disk_urls = run_disks.as_ref().map(crate::disks::Disks::urls);
         // The client still sees the declared names: the wrapper strips the
         // namespace before a call reaches it.
         let cbs = if callback_namespace.is_empty() {
@@ -1030,13 +1030,13 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                             Some(mounts) => mounts.reply(resp),
                             None => tracing::debug!("fs_response for a request without mounts"),
                         }
-                    } else if let Some(client_message::Message::VolumeUrlResponse(resp)) =
+                    } else if let Some(client_message::Message::DiskUrlResponse(resp)) =
                         msg.message
                     {
-                        match &volume_urls {
+                        match &disk_urls {
                             Some(urls) => urls.reply(resp),
                             None => tracing::debug!(
-                                "volume_url_response for a request without volumes"
+                                "disk_url_response for a request without disks"
                             ),
                         }
                     } else if let Some(client_message::Message::CallbackResponse(resp)) =
@@ -1148,12 +1148,12 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                 // If the client is gone, abandon execution and release the
                 // sandbox promptly instead of waiting for timeouts to expire.
                 let execution = AssertUnwindSafe(async {
-                    // The volumes first: the code starts with its files
+                    // The disks first: the code starts with its files
                     // there, or not at all.
-                    if let Some(volumes) = run_volumes.as_mut() {
-                        match volumes.open().await {
+                    if let Some(disks) = run_disks.as_mut() {
+                        match disks.open().await {
                             Ok(opened) => params.volumes.extend(opened),
-                            Err(error) => return volumes_failed(error),
+                            Err(error) => return disks_failed(error),
                         }
                     }
                     execute_with_session(&mut sandbox, &params, &server_tx_result, &cancel_exec)
@@ -1182,19 +1182,19 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                         let skipped = [FailureKind::Cancelled, FailureKind::Suspended]
                             .map(|kind| kind as i32);
                         let skipped = skipped.contains(&result_msg.failure_kind);
-                        // The volumes' changes are stored on the same terms,
+                        // The disks' changes are stored on the same terms,
                         // and their new roots told. A client that has gone
                         // gets nothing, so nothing is stored for it.
-                        if let Some(volumes) = run_volumes.take()
+                        if let Some(disks) = run_disks.take()
                             && !disconnected
                         {
                             let finished = tokio::select! {
-                                results = volumes.finish(!skipped) => Some(results),
+                                results = disks.finish(!skipped) => Some(results),
                                 () = cancel_exec.cancelled() => None,
                                 () = resp_tx_final.closed() => None,
                             };
                             match finished {
-                                Some(results) => volume_results(results, &mut result_msg),
+                                Some(results) => disk_results(results, &mut result_msg),
                                 None => result_msg = cancelled_result(),
                             }
                         }
@@ -1205,7 +1205,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                             send_mount_changes(mounts, &server_tx_result, &mut result_msg).await;
                             send_mount_accesses(mounts, &server_tx_result, &mut result_msg).await;
                         }
-                        // After the volumes' and the mounts' changes, which
+                        // After the disks' and the mounts' changes, which
                         // can fail the run
                         let disconnected = disconnected
                             || result_msg.failure_kind == FailureKind::Cancelled as i32;
@@ -1317,9 +1317,9 @@ async fn send_mount_accesses(
     }
 }
 
-/// The result of a run whose volumes could not be opened, so its code
-/// never started. `error` names the volume and says why.
-fn volumes_failed(error: String) -> ExecuteResult {
+/// The result of a run whose disks could not be opened, so its code
+/// never started. `error` names the disk and says why.
+fn disks_failed(error: String) -> ExecuteResult {
     ExecuteResult {
         success: false,
         error,
@@ -1328,19 +1328,19 @@ fn volumes_failed(error: String) -> ExecuteResult {
     }
 }
 
-/// Report what the run left of its volumes in `result`. If a volume's
+/// Report what the run left of its disks in `result`. If a disk's
 /// changes could not be stored the run fails, so that a client never takes
 /// a run whose files are lost for one that worked.
-fn volume_results(volumes: Vec<crate::proto::eryx::v1::VolumeResult>, result: &mut ExecuteResult) {
-    let failed = volumes.iter().find(|volume| !volume.error.is_empty());
+fn disk_results(disks: Vec<crate::proto::eryx::v1::DiskResult>, result: &mut ExecuteResult) {
+    let failed = disks.iter().find(|disk| !disk.error.is_empty());
     // A run that failed already keeps its own failure
     if let (Some(failed), true) = (failed, result.success) {
         result.success = false;
-        result.error = format!("volume {}: {}", failed.path, failed.error);
+        result.error = format!("disk {}: {}", failed.path, failed.error);
         result.failure_kind = FailureKind::SandboxError as i32;
         result.exit_code = None;
     }
-    result.volumes = volumes;
+    result.disks = disks;
 }
 
 /// Counts the executions running, while it lives.
@@ -2162,7 +2162,7 @@ async fn execute_with_session(
                 fs_accesses_truncated: false,
                 // Set as the result is sent.
                 capabilities: Vec::new(),
-                volumes: Vec::new(),
+                disks: Vec::new(),
             }
         }
         Err(e) => {
@@ -2253,7 +2253,7 @@ async fn execute_with_session(
                 fs_accesses_truncated: false,
                 // Set as the result is sent.
                 capabilities: Vec::new(),
-                volumes: Vec::new(),
+                disks: Vec::new(),
             }
         }
     }

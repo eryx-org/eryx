@@ -1,5 +1,5 @@
 //! Build script for eryx-server: compiles the protobuf definitions, and
-//! embeds the volume filesystem guest if it has been built.
+//! embeds the disk filesystem guest if it has been built.
 
 use std::path::{Path, PathBuf};
 
@@ -22,47 +22,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `ClientMessage` message enum doesn't trip clippy::large_enum_variant.
         .boxed(".eryx.v1.ClientMessage.message.execute_request")
         .compile_protos(&["proto/eryx/v1/eryx.proto"], &["proto"])?;
-    embed_volume_fs()
+    embed_disk_fs()
 }
 
-/// Where `mise run build-fs-guest` leaves the volume filesystem guest.
-const WORKSPACE_VOLUME_FS: &str = "../eryx-runtime/volume-fs.wasm";
+/// Where `mise run build-fs-guest` leaves the disk filesystem guest.
+const WORKSPACE_DISK_FS: &str = "../eryx-runtime/disk-fs.wasm";
 
-/// Write the volume filesystem guest (crates/eryx-guest-fs) to
-/// `$OUT_DIR/volume-fs.wasm` for the server to embed: the file
-/// `ERYX_VOLUME_FS_WASM` names, or the one `mise run build-fs-guest` built.
-/// Without either the file is empty, and the server serves volumes only
-/// when it is started with `--volume-fs`.
+/// Write the disk filesystem guest (crates/eryx-guest-fs) to
+/// `$OUT_DIR/disk-fs.wasm` for the server to embed: the file
+/// `ERYX_DISK_FS_WASM` names, or the one `mise run build-fs-guest` built.
+/// Without either the file is empty, and the server serves disks only
+/// when it is started with `--disk-fs`.
 ///
 /// The file may be the guest's component, or the core module cargo builds
 /// (`eryx_guest_fs.wasm`), which is made into the component here, so that
-/// building the server with volumes needs nothing but cargo.
-fn embed_volume_fs() -> Result<(), Box<dyn std::error::Error>> {
-    println!("cargo::rerun-if-env-changed=ERYX_VOLUME_FS_WASM");
-    println!("cargo::rerun-if-changed={WORKSPACE_VOLUME_FS}");
-    let out = PathBuf::from(std::env::var("OUT_DIR")?).join("volume-fs.wasm");
+/// building the server with disks needs nothing but cargo.
+fn embed_disk_fs() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo::rerun-if-env-changed=ERYX_DISK_FS_WASM");
+    println!("cargo::rerun-if-changed={WORKSPACE_DISK_FS}");
+    let out = PathBuf::from(std::env::var("OUT_DIR")?).join("disk-fs.wasm");
 
     // A path that is set and doesn't exist is a mistake, not a reason to
-    // quietly build a server without volumes.
-    let path = match std::env::var("ERYX_VOLUME_FS_WASM") {
+    // quietly build a server without disks.
+    let path = match std::env::var("ERYX_DISK_FS_WASM") {
         Ok(path) if !path.is_empty() => {
             let path = PathBuf::from(path);
             if !path.is_file() {
                 return Err(format!(
-                    "ERYX_VOLUME_FS_WASM is set to {}, which is not a file",
+                    "ERYX_DISK_FS_WASM is set to {}, which is not a file",
                     path.display()
                 )
                 .into());
             }
             Some(path)
         }
-        _ => Some(PathBuf::from(WORKSPACE_VOLUME_FS)).filter(|path| path.is_file()),
+        _ => Some(PathBuf::from(WORKSPACE_DISK_FS)).filter(|path| path.is_file()),
     };
     let Some(path) = path else {
         println!(
-            "cargo::warning=Not embedding the volume filesystem (volume-fs.wasm): it isn't \
-             built. This server serves volumes only when started with --volume-fs. Build the \
-             guest with `mise run build-fs-guest`, or set ERYX_VOLUME_FS_WASM."
+            "cargo::warning=Not embedding the disk filesystem (disk-fs.wasm): it isn't \
+             built. This server serves disks only when started with --disk-fs. Build the \
+             guest with `mise run build-fs-guest`, or set ERYX_DISK_FS_WASM."
         );
         std::fs::write(out, b"")?;
         return Ok(());
