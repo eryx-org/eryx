@@ -66,20 +66,13 @@ struct Args {
     http2_keepalive_timeout_secs: u64,
 
     /// Seconds a client connection may stay open before the server asks the
-    /// client to reconnect (an HTTP/2 GOAWAY); 0 never does. Clients that
-    /// balance across servers (gRPC's round_robin over a headless Service)
-    /// then pick up servers started since they connected, after a scale-up
-    /// or a rollout. Calls in flight finish first, within
-    /// --max-connection-age-grace-secs.
+    /// client to reconnect with an HTTP/2 GOAWAY; 0 never does. Calls in
+    /// flight on it finish as usual (each within its own timeouts); new ones
+    /// go to a new connection. Clients that balance across servers (gRPC's
+    /// round_robin over a headless Service) then pick up servers started
+    /// since they connected, after a scale-up or a rollout.
     #[arg(long, default_value_t = 300, env = "ERYX_MAX_CONNECTION_AGE_SECS")]
     max_connection_age_secs: u64,
-
-    /// Seconds a connection past --max-connection-age-secs may stay open for
-    /// its calls in flight before it's closed. Defaults to the longest
-    /// execution the server allows (--max-execution-timeout-ms) plus 30, so
-    /// none is cut off; a shorter one fails startup.
-    #[arg(long, env = "ERYX_MAX_CONNECTION_AGE_GRACE_SECS")]
-    max_connection_age_grace_secs: Option<u64>,
 
     /// Address for the Prometheus metrics endpoint.
     #[arg(long, default_value = "0.0.0.0:9090", env = "ERYX_METRICS_ADDR")]
@@ -599,32 +592,22 @@ fn load_shell_commands(
     Ok(loaded)
 }
 
-/// How long a connection may live, and then how long its calls in flight
-/// get (see `Args::max_connection_age_secs`); `None` for no limit. A grace
-/// shorter than the longest execution the server allows would cut one off,
-/// so it's refused.
-fn connection_age(
-    age_secs: u64,
-    grace_secs: Option<u64>,
-    max_execution_timeout_ms: u64,
-) -> Result<Option<(Duration, Duration)>, String> {
-    if age_secs == 0 {
-        return Ok(None);
+/// The gRPC server, before TLS and services: its per-connection limits,
+/// keepalives and connection age.
+fn grpc_server(args: &Args) -> Server {
+    let server = Server::builder()
+        .max_concurrent_streams(args.max_concurrent_streams)
+        .http2_keepalive_interval(
+            (args.http2_keepalive_interval_secs > 0)
+                .then(|| Duration::from_secs(args.http2_keepalive_interval_secs)),
+        )
+        .http2_keepalive_timeout(Some(Duration::from_secs(args.http2_keepalive_timeout_secs)));
+    // Only the age: with a grace as well, tonic 0.14 sends no GOAWAY and
+    // drops the connection at age + grace, calls in flight and all.
+    match args.max_connection_age_secs {
+        0 => server,
+        secs => server.max_connection_age(Duration::from_secs(secs)),
     }
-    let longest = Duration::from_millis(max_execution_timeout_ms);
-    let grace = match grace_secs {
-        Some(secs) => Duration::from_secs(secs),
-        None => longest + Duration::from_secs(30),
-    };
-    if grace < longest {
-        return Err(format!(
-            "--max-connection-age-grace-secs {} is shorter than --max-execution-timeout-ms {}: \
-             a connection past its age could close on an execution still running",
-            grace.as_secs(),
-            max_execution_timeout_ms
-        ));
-    }
-    Ok(Some((Duration::from_secs(age_secs), grace)))
 }
 
 /// Build a [`ServerTlsConfig`] from the configured cert/key/CA paths.
@@ -1262,22 +1245,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .set_serving::<EryxServer<EryxService>>()
         .await;
 
-    let mut server = Server::builder()
-        .max_concurrent_streams(args.max_concurrent_streams)
-        .http2_keepalive_interval(
-            (args.http2_keepalive_interval_secs > 0)
-                .then(|| Duration::from_secs(args.http2_keepalive_interval_secs)),
-        )
-        .http2_keepalive_timeout(Some(Duration::from_secs(args.http2_keepalive_timeout_secs)));
-    if let Some((age, grace)) = connection_age(
-        args.max_connection_age_secs,
-        args.max_connection_age_grace_secs,
-        args.max_execution_timeout_ms,
-    )? {
-        server = server
-            .max_connection_age(age)
-            .max_connection_age_grace(grace);
-    }
+    let mut server = grpc_server(&args);
     match build_tls_config(&args)? {
         Some(tls) => {
             let mtls = args.tls_client_ca.is_some();
@@ -1730,30 +1698,71 @@ mod tests {
         );
     }
 
-    /// Connections live --max-connection-age-secs (none at 0), then get a
-    /// grace that by default outlasts the longest execution, and a shorter
-    /// one is refused.
-    #[test]
-    fn connection_age_outlasts_the_longest_execution() {
-        let secs = Duration::from_secs;
-        assert_eq!(connection_age(0, Some(1), 300_000), Ok(None));
-        assert_eq!(
-            connection_age(300, None, 300_000),
-            Ok(Some((secs(300), secs(330))))
-        );
-        assert_eq!(
-            connection_age(60, Some(600), 300_000),
-            Ok(Some((secs(60), secs(600))))
-        );
-        let err = connection_age(60, Some(10), 300_000).unwrap_err();
-        assert!(
-            err.contains("shorter than --max-execution-timeout-ms"),
-            "{err}"
+    /// Past --max-connection-age-secs a connection gets a GOAWAY: a call
+    /// already in flight on it (a health Watch stream) carries on, and once
+    /// that ends the connection closes, so the next call goes over a new one.
+    #[tokio::test]
+    async fn old_connections_are_rotated_without_cutting_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tonic_health::pb::health_check_response::ServingStatus;
+        use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
+
+        let mut args =
+            Args::try_parse_from(["eryx-server", "--max-connection-age-secs", "1"]).unwrap();
+        args.http2_keepalive_interval_secs = 0;
+        let (reporter, health) = tonic_health::server::health_reporter();
+        reporter
+            .set_service_status("probe", tonic_health::ServingStatus::Serving)
+            .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&accepted);
+        let incoming =
+            tokio_stream::wrappers::TcpListenerStream::new(listener).inspect(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            });
+        tokio::spawn(
+            grpc_server(&args)
+                .add_service(health)
+                .serve_with_incoming(incoming),
         );
 
-        let args = Args::try_parse_from(["eryx-server"]).unwrap();
-        assert_eq!(args.max_connection_age_secs, 300);
-        assert_eq!(args.max_connection_age_grace_secs, None);
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = HealthClient::new(channel);
+        let probe = || HealthCheckRequest {
+            service: "probe".into(),
+        };
+        let mut watch = client.watch(probe()).await.unwrap().into_inner();
+        let status = watch.message().await.unwrap().unwrap().status();
+        assert_eq!(status, ServingStatus::Serving);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // The stream that started before the age still gets updates.
+        reporter
+            .set_service_status("probe", tonic_health::ServingStatus::NotServing)
+            .await;
+        let status = watch.message().await.unwrap().unwrap().status();
+        assert_eq!(status, ServingStatus::NotServing);
+        // Once it ends, the closed connection is gone and the next call goes
+        // over a new one. (A tonic client, unlike grpc-go, won't open a new
+        // connection while a stream is still open on the old one.)
+        drop(watch);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        client.check(probe()).await.unwrap();
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "the old connection wasn't closed"
+        );
+
+        let defaults = Args::try_parse_from(["eryx-server"]).unwrap();
+        assert_eq!(defaults.max_connection_age_secs, 300);
     }
 
     /// An empty ERYX_SHELL_COMMANDS, and empty `;` entries, mean no commands
