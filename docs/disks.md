@@ -94,7 +94,7 @@ can hand the server for that depends on what the store can express:
 
 | | What the server holds | What it can reach | What it costs |
 | --- | --- | --- | --- |
-| **Signed URLs** (`signed_urls`) | URLs for the objects it asked for, each good for one request for a few minutes | Exactly the objects the client signed for | A round trip to the client for each batch of objects: 11 for a clone of 25,000 files |
+| **Signed URLs** (`signed_urls`) | URLs for the objects it asked for, each good for one request for a few minutes | Exactly the objects the client signed for | A round trip to the client for each batch of objects: 12 for a clone of 25,000 files |
 | **Scoped credentials** (`s3`) | Temporary credentials | Whatever their policy allows: the disk's prefix, if the client scoped them | A call to the store's token service for each run or tenant, and a role to assume |
 | **The server's directory** (`server`) | The objects | Its own directory | Storage that outlives the server |
 
@@ -368,13 +368,13 @@ client signs every URL, each `PUT` for its bytes
 
 | | Time | Requests |
 | --- | --- | --- |
-| `git clone`: 25,553 files, 283 MiB | 13.2 s | 365 PUTs, 134 MiB; 11 requests to the client for URLs |
-| `git status`, `grep -r` and `git grep`, on another server | 13.6 s | 362 GETs, 134 MiB; 24 requests to the client |
+| `git clone`: 25,570 files, 283 MiB | 11.5 s | 365 PUTs, 135 MiB; 12 requests to the client for URLs |
+| `git status`, `grep -r` and `git grep`, on another server | 13.4 s | 362 GETs, 135 MiB; 23 requests to the client |
 | `git grep` again on that server, with a `cache_key` | | none |
 
-The filesystem guest had 74 MiB of memory at most during the clone. With
+The filesystem guest had 71 MiB of memory at most during the clone. With
 credentials instead of signed URLs, and no `cache_key`, the same grep
-fetched 631 objects: without a cache on the server, what the code reads
+fetched 620 objects: without a cache on the server, what the code reads
 twice is fetched twice.
 
 ## What is not built
