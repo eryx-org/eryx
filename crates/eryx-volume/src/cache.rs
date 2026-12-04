@@ -72,9 +72,12 @@ impl State {
     }
 
     /// Forget the least recently used objects until what is left fits in
-    /// `max_bytes`, and return them for their files to be removed.
-    fn evict(&mut self, max_bytes: u64) -> Vec<Name> {
-        let mut gone = Vec::new();
+    /// `max_bytes`, and remove their files from `dir`.
+    ///
+    /// The files go while the bookkeeping is held, not after: an object
+    /// that is put back in the meantime must find its old file gone before
+    /// it writes the new one, or the new one is what would be removed.
+    fn evict(&mut self, max_bytes: u64, dir: &std::path::Path) {
         while self.used > max_bytes {
             let Some((_, oldest)) = self.by_age.pop_first() else {
                 break;
@@ -82,9 +85,8 @@ impl State {
             if let Some((size, _)) = self.entries.remove(&oldest) {
                 self.used -= size;
             }
-            gone.push(oldest);
+            let _ = std::fs::remove_file(dir.join(hex::encode(oldest)));
         }
-        gone
     }
 }
 
@@ -114,9 +116,7 @@ impl Cache {
         for (_, name, size) in found {
             state.touch(name, size);
         }
-        for name in state.evict(max_bytes) {
-            let _ = std::fs::remove_file(dir.join(hex::encode(name)));
-        }
+        state.evict(max_bytes, &dir);
         Ok(Self {
             shared: Arc::new(Shared {
                 dir,
@@ -158,13 +158,24 @@ impl Cache {
     pub async fn get(&self, hash: &Hash) -> Option<Bytes> {
         let name = self.name(hash);
         let path = self.shared.dir.join(hex::encode(name));
-        let data = tokio::fs::read(&path).await.ok()?;
+        let Ok(data) = tokio::fs::read(&path).await else {
+            // Gone, or unreadable: not held any more, so that it can be
+            // kept again.
+            self.state().forget(&name);
+            return None;
+        };
         if crate::objects::hash(&data) != *hash {
             self.state().forget(&name);
             let _ = tokio::fs::remove_file(&path).await;
             return None;
         }
-        self.state().touch(name, data.len() as u64);
+        let mut state = self.state();
+        // Unless it was evicted while it was being read: then its file is
+        // gone, and this was the last use of it.
+        if state.entries.contains_key(&name) {
+            state.touch(name, data.len() as u64);
+        }
+        drop(state);
         Some(data.into())
     }
 
@@ -176,20 +187,18 @@ impl Cache {
         if self.state().entries.contains_key(&name) {
             return;
         }
-        if write_atomic(&self.shared.dir.join(hex::encode(name)), data)
-            .await
-            .is_err()
-        {
+        let path = self.shared.dir.join(hex::encode(name));
+        if write_atomic(&path, data).await.is_err() {
             return;
         }
-        let gone = {
-            let mut state = self.state();
-            state.touch(name, data.len() as u64);
-            state.evict(self.shared.max_bytes)
-        };
-        for name in gone {
-            let _ = tokio::fs::remove_file(self.shared.dir.join(hex::encode(name))).await;
+        let mut state = self.state();
+        // An eviction of the object's last copy may have come between the
+        // writing of this one and now, and taken its file.
+        if !path.exists() {
+            return;
         }
+        state.touch(name, data.len() as u64);
+        state.evict(self.shared.max_bytes, &self.shared.dir);
     }
 
     /// Whether the cache believes it holds the object, without reading it.
@@ -300,6 +309,60 @@ mod tests {
         let cache = Cache::new(dir.path(), 4).unwrap();
         assert_eq!(cache.used_bytes(), 0);
         assert!(cache.get(&h).await.is_none());
+    }
+
+    /// A file that something else removed is a miss, once: the object is
+    /// kept again the next time it is offered.
+    #[tokio::test]
+    async fn an_object_whose_file_went_missing_is_kept_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path(), 1 << 20).unwrap();
+        let data = b"chunk bytes".to_vec();
+        let h = hash(&data);
+        cache.insert(&h, &data).await;
+        std::fs::remove_file(dir.path().join(hex::encode(h))).unwrap();
+
+        assert!(cache.get(&h).await.is_none());
+        assert!(!cache.contains(&h));
+        assert_eq!(cache.used_bytes(), 0);
+        cache.insert(&h, &data).await;
+        assert_eq!(cache.get(&h).await.unwrap(), &data[..]);
+    }
+
+    /// An object that is evicted and put back at once is there afterwards:
+    /// the eviction removes the old file, not the new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn eviction_never_removes_a_file_that_was_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        // Room for two objects of the three that are put in, over and over,
+        // by tasks that evict each other's.
+        let cache = std::sync::Arc::new(Cache::new(dir.path(), 25).unwrap());
+        let objects: Vec<Vec<u8>> = (0..3u8).map(|i| vec![i; 10]).collect();
+        let tasks: Vec<_> = (0..4)
+            .map(|task| {
+                let (cache, objects) = (cache.clone(), objects.clone());
+                tokio::spawn(async move {
+                    for round in 0..500 {
+                        let object = &objects[(task + round) % 3];
+                        cache.insert(&hash(object), object).await;
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        // Whatever the cache believes it holds, it has the file of.
+        let mut held = 0;
+        for object in &objects {
+            let h = hash(object);
+            if cache.contains(&h) {
+                held += 1;
+                assert!(dir.path().join(hex::encode(h)).is_file());
+            }
+        }
+        assert_eq!(held, 2);
+        assert_eq!(cache.used_bytes(), 20);
     }
 
     /// Two tenants with the same bytes share one directory and one bound,
