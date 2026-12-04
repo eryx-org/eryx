@@ -14,6 +14,12 @@ const COMMANDS_TOTAL: &str = "eryx_commands_total";
 /// spawn refused before it ran has no duration.
 const COMMAND_DURATION_SECONDS: &str = "eryx_command_duration_seconds";
 
+/// Spawns that waited for room, by what they waited for and how it ended.
+const SPAWN_WAITS_TOTAL: &str = "eryx_child_spawn_waits_total";
+/// How long each of those waited, by the same labels (none for `over_cap`,
+/// refused without waiting).
+const SPAWN_WAIT_SECONDS: &str = "eryx_child_spawn_wait_seconds";
+
 /// The `command` label of a spawn whose name isn't registered.
 const NOT_FOUND: &str = "not_found";
 
@@ -175,11 +181,79 @@ impl Drop for Run {
     }
 }
 
+/// What a spawn waited for: the `reason` label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaitFor {
+    /// A live slot, with 64 commands running.
+    Live,
+    /// Room in the child memory pool, for its instance metadata or its
+    /// initial memories and tables.
+    Memory,
+}
+
+impl WaitFor {
+    const ALL: [WaitFor; 2] = [WaitFor::Live, WaitFor::Memory];
+
+    fn label(self) -> &'static str {
+        match self {
+            WaitFor::Live => "live",
+            WaitFor::Memory => "memory",
+        }
+    }
+}
+
+/// How a spawn's wait for room ended: the `result` label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaitResult {
+    /// It got room and started.
+    Ok,
+    /// It waited as long as it may and was refused.
+    Timeout,
+    /// Too many spawns were already waiting, so it was refused at once.
+    OverCap,
+}
+
+impl WaitResult {
+    const ALL: [WaitResult; 3] = [WaitResult::Ok, WaitResult::Timeout, WaitResult::OverCap];
+
+    /// `Ok` if it `got` room, else `Timeout`.
+    pub(super) fn of(got: bool) -> Self {
+        if got {
+            WaitResult::Ok
+        } else {
+            WaitResult::Timeout
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            WaitResult::Ok => "ok",
+            WaitResult::Timeout => "timeout",
+            WaitResult::OverCap => "over_cap",
+        }
+    }
+}
+
+fn wait_labels(reason: WaitFor, result: WaitResult) -> [(&'static str, &'static str); 2] {
+    [("reason", reason.label()), ("result", result.label())]
+}
+
+/// Count a spawn that waited for `reason` and ended `result`, after
+/// `waited` (`None` if it was refused without waiting).
+pub(super) fn spawn_wait(reason: WaitFor, result: WaitResult, waited: Option<std::time::Duration>) {
+    let labels = wait_labels(reason, result);
+    metrics::counter!(SPAWN_WAITS_TOTAL, &labels).increment(1);
+    if let Some(waited) = waited {
+        metrics::histogram!(SPAWN_WAIT_SECONDS, &labels).record(waited.as_secs_f64());
+    }
+}
+
 /// Register `eryx_commands_total` at zero for each of `names` (registered
 /// commands) and every outcome, and for unregistered names, so a dashboard
 /// can tell zero from absent and `increase()` sees the first of each.
 /// `eryx_command_duration_seconds` has no zero series: a pair's ~21 series
 /// appear only once one has run, and the counter already shows the first.
+/// `eryx_child_spawn_waits_total` starts at zero for each reason and result.
 pub fn register_command_metrics<'a>(names: impl IntoIterator<Item = &'a str>) {
     for name in names {
         for outcome in Outcome::ALL {
@@ -190,6 +264,11 @@ pub fn register_command_metrics<'a>(names: impl IntoIterator<Item = &'a str>) {
         }
     }
     metrics::counter!(COMMANDS_TOTAL, &labels(NOT_FOUND, Outcome::NotFound)).increment(0);
+    for reason in WaitFor::ALL {
+        for result in WaitResult::ALL {
+            metrics::counter!(SPAWN_WAITS_TOTAL, &wait_labels(reason, result)).increment(0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +326,23 @@ mod tests {
         // The histogram has no zero series.
         assert!(
             !rendered.contains("eryx_command_duration_seconds"),
+            "{rendered}"
+        );
+        for reason in WaitFor::ALL {
+            for result in WaitResult::ALL {
+                let series = format!(
+                    r#"eryx_child_spawn_waits_total{{reason="{}",result="{}"}} 0"#,
+                    reason.label(),
+                    result.label()
+                );
+                assert!(
+                    rendered.contains(&series),
+                    "missing {series} in:\n{rendered}"
+                );
+            }
+        }
+        assert!(
+            !rendered.contains("eryx_child_spawn_wait_seconds"),
             "{rendered}"
         );
         assert!(!rendered.contains(r#"command="rg",outcome="not_found""#));
