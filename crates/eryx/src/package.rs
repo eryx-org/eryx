@@ -33,6 +33,14 @@ const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
 /// Most entries a package archive may contain.
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 
+/// The ABI of the native extensions this eryx links: CPython 3.14 on its
+/// WASI (wasip2), with the libpython and libc built with its runtime's
+/// wasi-sdk (`wasi_sdk_version` in eryx's mise.toml). eryx-recipes' wheels
+/// name theirs in `.dist-info/ERYX_ABI` and their platform tag
+/// (`wasip2_sdk34_wasm32`), and are published at
+/// `https://wheels.eryx.run/<ABI>/simple/`.
+pub const WHEEL_ABI: &str = "cp314-wasip2-sdk34";
+
 /// Detected package format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -382,6 +390,7 @@ impl ExtractedPackage {
 
     /// Scan a directory for native extensions (.so files) and try to detect package name.
     fn scan_for_extensions(dir: &Path) -> Result<(Vec<NativeExtension>, Option<String>), Error> {
+        check_abi(dir)?;
         let mut extensions = Vec::new();
         let mut package_name = None;
 
@@ -436,6 +445,34 @@ impl ExtractedPackage {
 
 /// Extract a tar archive into `dest`, accepting only regular files and
 /// directories that stay inside it, within the size and entry limits.
+/// Refuse packages in `dir` built for another eryx: a `*.dist-info` whose
+/// `ERYX_ABI` isn't [`WHEEL_ABI`]. Their extension modules would fail to link
+/// with an unresolved symbol at best. A package without the marker (pure
+/// Python, or built elsewhere) isn't checked.
+fn check_abi(dir: &Path) -> Result<(), Error> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(package) = name.to_str().and_then(|n| n.strip_suffix(".dist-info")) else {
+            continue;
+        };
+        let Ok(abi) = std::fs::read_to_string(entry.path().join("ERYX_ABI")) else {
+            continue;
+        };
+        let abi = abi.trim();
+        if abi != WHEEL_ABI {
+            return Err(ErrorKind::Initialization(format!(
+                "{package} is built for {abi}, but this eryx needs builds for {WHEEL_ABI} \
+                 (https://wheels.eryx.run/{WHEEL_ABI}/simple/)"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn unpack_tar<R: Read>(reader: R, dest: &Path) -> Result<(), Error> {
     let extract_error =
         |e: std::io::Error| ErrorKind::Initialization(format!("Failed to extract tar.gz: {e}"));
@@ -560,6 +597,71 @@ mod tests {
             .collect();
         assert_eq!(names, ["real.so"]);
         Ok(())
+    }
+
+    /// A wheel to `from_bytes`, holding `files` (name, contents).
+    fn wheel(files: &[(&str, &str)]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        for (name, contents) in files {
+            writer.start_file(*name, zip::write::SimpleFileOptions::default())?;
+            writer.write_all(contents.as_bytes())?;
+        }
+        writer.finish()?;
+        Ok(buf.into_inner())
+    }
+
+    /// A wheel whose `ERYX_ABI` isn't this eryx's is refused, saying what it
+    /// is and what's needed; one with this eryx's, or none, loads.
+    #[test]
+    fn wheels_for_another_abi_are_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let marked = |abi: &str| {
+            wheel(&[
+                ("demo/__init__.py", ""),
+                ("demo-1.0.dist-info/METADATA", "Name: demo\n"),
+                ("demo-1.0.dist-info/ERYX_ABI", abi),
+            ])
+        };
+        let result = ExtractedPackage::from_bytes(
+            &marked("cp314-wasip2-sdk33\n")?,
+            PackageFormat::Wheel,
+            "demo-1.0-x.whl",
+        );
+        let Err(err) = result else {
+            panic!("an sdk33 wheel loaded");
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("demo-1.0 is built for cp314-wasip2-sdk33")
+                && message.contains(&format!("needs builds for {WHEEL_ABI}")),
+            "{message}"
+        );
+        ExtractedPackage::from_bytes(
+            &marked(&format!("{WHEEL_ABI}\n"))?,
+            PackageFormat::Wheel,
+            "demo-1.0-x.whl",
+        )?;
+        let unmarked = wheel(&[
+            ("demo/__init__.py", ""),
+            ("demo-1.0.dist-info/METADATA", ""),
+        ])?;
+        ExtractedPackage::from_bytes(&unmarked, PackageFormat::Wheel, "demo-1.0-x.whl")?;
+        Ok(())
+    }
+
+    /// `WHEEL_ABI` follows the wasi-sdk eryx's runtime is built with.
+    #[test]
+    fn wheel_abi_is_the_runtimes_wasi_sdk() {
+        let mise = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../mise.toml"));
+        let sdk = mise
+            .lines()
+            .find_map(|l| l.strip_prefix("wasi_sdk_version = \"wasi-sdk-"))
+            .and_then(|v| v.strip_suffix('"'));
+        assert_eq!(
+            Some(WHEEL_ABI),
+            sdk.map(|s| format!("cp314-wasip2-sdk{s}")).as_deref()
+        );
     }
 
     #[test]

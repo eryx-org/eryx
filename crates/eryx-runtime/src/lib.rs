@@ -27,6 +27,12 @@
 /// The WIT definition as a string constant.
 pub const WIT_DEFINITION: &str = include_str!("../wit/runtime.wit");
 
+/// The ABI native extensions must be built for to link with this runtime:
+/// CPython 3.14 on eryx's WASI (wasip2), its libpython and libc built with
+/// the wasi-sdk `wasi_sdk_version` in eryx's mise.toml pins. eryx's
+/// `package::WHEEL_ABI` is the same.
+pub const WHEEL_ABI: &str = "cp314-wasip2-sdk34";
+
 /// Late-linking support for native Python extensions.
 #[cfg(feature = "preinit")]
 pub mod linker;
