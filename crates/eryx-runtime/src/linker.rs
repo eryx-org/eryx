@@ -240,6 +240,13 @@ impl std::fmt::Display for LinkError {
             Self::Library(name, e) => write!(f, "failed to add base library {name}: {e}"),
             Self::Extension(name, e) => write!(f, "failed to add extension {name}: {e}"),
             Self::Adapter(e) => write!(f, "failed to add WASI adapter: {e}"),
+            Self::Encode(e) if e.contains("unresolved symbol") => write!(
+                f,
+                "failed to encode component: {e}\n\nAn extension module needs a symbol \
+                 this runtime's libpython and libc don't have. Is it built for \
+                 {abi}? eryx's builds are at https://wheels.eryx.run/{abi}/simple/",
+                abi = crate::WHEEL_ABI
+            ),
             Self::Encode(e) => write!(f, "failed to encode component: {e}"),
             Self::Decompress(e) => write!(f, "failed to decompress library: {e}"),
         }
@@ -272,6 +279,33 @@ mod tests {
             base_libraries::LIBPYTHON
         )?));
         Ok(())
+    }
+
+    /// An unresolved symbol, as an extension built for another wasi-sdk
+    /// gets, says which ABI this runtime needs; other errors don't.
+    #[test]
+    fn unresolved_symbols_name_the_abi() {
+        let err = LinkError::Encode("unresolved symbol(s):\n\tx.so needs y".into()).to_string();
+        assert!(
+            err.contains(&format!("built for {}?", crate::WHEEL_ABI)),
+            "{err}"
+        );
+        let err = LinkError::Encode("something else".into()).to_string();
+        assert_eq!(err, "failed to encode component: something else");
+    }
+
+    /// `WHEEL_ABI` follows the wasi-sdk this runtime is built with.
+    #[test]
+    fn wheel_abi_is_the_wasi_sdk() {
+        let mise = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../mise.toml"));
+        let sdk = mise
+            .lines()
+            .find_map(|l| l.strip_prefix("wasi_sdk_version = \"wasi-sdk-"))
+            .and_then(|v| v.strip_suffix('"'));
+        assert_eq!(
+            Some(crate::WHEEL_ABI),
+            sdk.map(|s| format!("cp314-wasip2-sdk{s}")).as_deref()
+        );
     }
 
     #[test]

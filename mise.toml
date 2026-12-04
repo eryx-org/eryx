@@ -52,7 +52,7 @@ version = "0.2.130"
 # Toolchain pins for the WASM guest build. crates/eryx-runtime/build.rs reads
 # these lines too, so keep each as a plain `key = "value"`.
 [vars]
-wasi_sdk_version = "wasi-sdk-33"
+wasi_sdk_version = "wasi-sdk-34"
 # The guest needs nightly for -Z build-std. Bumping this (or the WASI SDK)
 # changes the late-linking artifacts: run `mise run update-prebuilt` after.
 guest_rust_toolchain = "nightly-2026-10-21"
