@@ -146,11 +146,23 @@ struct Walk {
     name: Vec<u8>,
     /// What is there, if anything.
     node: Option<(Ino, Kind)>,
+    /// Nothing is there, and the path ended in a slash: it names a
+    /// directory, so only one may be made there.
+    dir_only: bool,
 }
 
 impl Walk {
     fn found(&self) -> Result<(Ino, Kind)> {
         self.node.ok_or(Errno::NotFound)
+    }
+
+    /// The place for something that is not a directory to be made, which a
+    /// path ending in a slash is not: `otherwise` if it is one.
+    fn for_file(self, otherwise: Errno) -> Result<Self> {
+        match self.dir_only {
+            true => Err(otherwise),
+            false => Ok(self),
+        }
     }
 }
 
@@ -232,6 +244,7 @@ where
                         parent: dir,
                         name,
                         node: None,
+                        dir_only: must_be_dir,
                     })
                 } else {
                     Err(Errno::NotFound)
@@ -264,6 +277,7 @@ where
                         parent: dir,
                         name,
                         node: Some((ino, kind)),
+                        dir_only: false,
                     });
                 }
             }
@@ -277,6 +291,7 @@ where
             parent: dir,
             name: Vec::new(),
             node: Some((dir, kind)),
+            dir_only: false,
         })
     }
 
@@ -290,7 +305,7 @@ where
             Some((_, Kind::Symlink)) => Err(Errno::Invalid),
             None if create => {
                 check_name(&walk.name)?;
-                Ok(Place::Missing(walk))
+                Ok(Place::Missing(walk.for_file(Errno::IsDirectory)?))
             }
             None => Err(Errno::NotFound),
         }
@@ -877,7 +892,7 @@ impl<D: Chunks + Send + 'static> Fs<D> {
                 Some((ino, Kind::File)) => Ok((Place::Found(ino), Some(t.inode(ino)?.attr(ino)))),
                 None => {
                     check_name(&walk.name)?;
-                    Ok((Place::Missing(walk), None))
+                    Ok((Place::Missing(walk.for_file(Errno::IsDirectory)?), None))
                 }
             }
         })?;
@@ -995,7 +1010,9 @@ impl<D: Chunks + Send + 'static> Fs<D> {
         if target.len() > PATH_MAX {
             return Err(Errno::NameTooLong);
         }
-        let walk = reading!(self, |t| t.vacant(base, path))?;
+        let walk = reading!(self, |t| t
+            .vacant(base, path)?
+            .for_file(Errno::NotDirectory))?;
         self.change(true, |c| {
             let ino = c.make(&walk, Kind::Symlink, 0o777, Tail::Target(target.to_vec()))?;
             Ok(c.t.inode(ino)?.attr(ino))
@@ -1040,7 +1057,8 @@ impl<D: Chunks + Send + 'static> Fs<D> {
             if t.inode(ino)?.links == u32::MAX {
                 return Err(Errno::Invalid);
             }
-            Ok((ino, kind, t.vacant(to_base, to_path)?))
+            let to = t.vacant(to_base, to_path)?.for_file(Errno::NotDirectory)?;
+            Ok((ino, kind, to))
         })?;
         self.change(true, |c| {
             c.add_entry(to.parent, &to.name, ino, kind)?;
@@ -1129,6 +1147,11 @@ impl<D: Chunks + Send + 'static> Fs<D> {
                 return Err(Errno::Invalid);
             }
             check_name(&to.name)?;
+            // A new name that ends in a slash is a directory's.
+            let to = match kind {
+                Kind::Directory => to,
+                _ => to.for_file(Errno::NotDirectory)?,
+            };
             if to.node.map(|(target, _)| target) == Some(ino) {
                 // Two names of the same file: nothing to do.
                 return Ok(None);

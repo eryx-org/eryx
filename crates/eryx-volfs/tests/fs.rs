@@ -406,6 +406,35 @@ fn paths_are_resolved_inside_the_volume() {
     assert_eq!(fs.stat(f, b"x", true), Err(Errno::NotDirectory));
     assert_eq!(fs.stat(ROOT, b"a/x/f", true), Err(Errno::NotFound));
     assert_eq!(fs.stat(999, b"", true), Err(Errno::NotFound));
+    // Also where nothing is yet: only a directory can be made there.
+    assert_eq!(
+        fs.create(ROOT, b"a/new/", 0o644, false, false),
+        Err(Errno::IsDirectory)
+    );
+    assert_eq!(
+        fs.write(ROOT, b"a/new/", 0, b"x", true),
+        Err(Errno::IsDirectory)
+    );
+    assert_eq!(
+        fs.append(ROOT, b"a/new/", b"x", true),
+        Err(Errno::IsDirectory)
+    );
+    assert_eq!(fs.replace(ROOT, b"a/new/", 1), Err(Errno::IsDirectory));
+    assert_eq!(
+        fs.rename(ROOT, b"a/b/f", ROOT, b"a/new/"),
+        Err(Errno::NotDirectory)
+    );
+    assert_eq!(fs.symlink(b"b", ROOT, b"a/new/"), Err(Errno::NotDirectory));
+    assert_eq!(
+        fs.link(ROOT, b"a/b/f", false, ROOT, b"a/new/"),
+        Err(Errno::NotDirectory)
+    );
+    assert_eq!(fs.stat(ROOT, b"a/new", true), Err(Errno::NotFound));
+    // A directory can, by making it or by renaming one.
+    let made = fs.mkdir(ROOT, b"a/new/", 0o755).unwrap().ino;
+    fs.rename(ROOT, b"a/new/", ROOT, b"a/moved/").unwrap();
+    assert_eq!(fs.stat(ROOT, b"a/moved/", true).unwrap().ino, made);
+    fs.remove_dir(ROOT, b"a/moved/").unwrap();
 
     // Names and paths have a longest length, and no NUL in them.
     let long = vec![b'n'; 255];
