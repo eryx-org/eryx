@@ -686,6 +686,52 @@ async fn an_operation_is_finished_even_if_nobody_waits_for_it() {
     assert!(!storage.exists("/data/g").await.unwrap());
 }
 
+/// A file is as long as the sandbox says it is, and holes cost it nothing.
+/// What a read returns is held on the host, so a read is bounded whatever
+/// the file claims.
+#[tokio::test]
+async fn a_read_returns_no_more_than_it_may() {
+    let options = VolumeMountOptions {
+        max_read: 1 << 20,
+        ..formatting()
+    };
+    let storage = VolumeStorage::mount(guest(), MemoryDevice::new(GEOMETRY), "/data", options)
+        .await
+        .unwrap();
+    let too_large = |result: Result<Vec<u8>, VfsError>| {
+        assert!(
+            matches!(&result, Err(VfsError::Storage(why)) if why.contains("too large")),
+            "{:?}",
+            result.map(|data| data.len())
+        );
+    };
+    // A terabyte of nothing, with a few bytes at its start.
+    storage.write("/data/huge", b"start").await.unwrap();
+    storage.set_size("/data/huge", 1 << 40).await.unwrap();
+    too_large(storage.read("/data/huge").await);
+    too_large(storage.read_at("/data/huge", 0, u64::MAX).await);
+    too_large(storage.read_at("/data/huge", 5, (1 << 20) + 1).await);
+    // Parts of it read as they should, up to the limit, and at its end.
+    let part = storage.read_at("/data/huge", 0, 1 << 20).await.unwrap();
+    assert_eq!((&part[..5], part.len()), (&b"start"[..], 1 << 20));
+    let end = storage
+        .read_at("/data/huge", (1 << 40) - 10, u64::MAX)
+        .await;
+    assert_eq!(end.unwrap(), [0; 10]);
+
+    // A file of exactly as much reads whole; a byte more does not.
+    let data = noise(9, 1 << 20);
+    storage.write("/data/fits", &data).await.unwrap();
+    assert_eq!(storage.read("/data/fits").await.unwrap(), data);
+    storage.append("/data/fits", b"x").await.unwrap();
+    too_large(storage.read("/data/fits").await);
+    // And a file that isn't there is still that.
+    assert!(matches!(
+        storage.read_at("/data/none", 0, u64::MAX).await,
+        Err(VfsError::NotFound(_))
+    ));
+}
+
 /// A full volume says so and loses nothing for it: a write over part of a
 /// file leaves the file as it was, and so does a write of its whole
 /// contents, which needs room for the new ones beside the old.

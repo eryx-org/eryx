@@ -871,6 +871,7 @@ async fn open(
         // Storing a run's changes is one call, which waits for every
         // upload: it may take as long as the volume may.
         call_timeout: limits.timeout + CALL_SLACK,
+        ..VolumeMountOptions::default()
     };
     VolumeStorage::mount(&service.fs, chunks, spec.path.clone(), mount)
         .await

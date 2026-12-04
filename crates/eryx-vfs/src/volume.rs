@@ -108,6 +108,11 @@ pub struct VolumeMountOptions {
     /// Longest one call into the guest may take, storage included. Default
     /// two minutes.
     pub call_timeout: Duration,
+    /// Most bytes one `read` or `read_at` returns. What a read returns is
+    /// held in host memory, which `max_memory` doesn't bound, and a file's
+    /// size is whatever the sandbox set it to: a read that would return
+    /// more fails. Default 64 MiB.
+    pub max_read: u64,
 }
 
 impl Default for VolumeMountOptions {
@@ -117,6 +122,7 @@ impl Default for VolumeMountOptions {
             format: false,
             max_memory: 512 << 20,
             call_timeout: Duration::from_secs(120),
+            max_read: 64 << 20,
         }
     }
 }
@@ -275,6 +281,8 @@ struct Mounted<D: 'static> {
     store: Store<State<D>>,
     world: bindings::FilesystemGuest,
     timeout: Duration,
+    /// Most bytes one read returns.
+    max_read: u64,
     /// The guest trapped or ran out of time: its memory is in no known
     /// state, so it is not called again.
     failed: bool,
@@ -321,6 +329,17 @@ impl<D: Device + 'static> Mounted<D> {
     }
 
     async fn read_at(&mut self, path: &str, offset: u64, len: u64) -> VfsResult<Vec<u8>> {
+        // A file is as long as the sandbox says, holes and all, and what is
+        // read of it is held here: asked for more than a read may return,
+        // find out first how much there is.
+        if len > self.max_read {
+            let size = self.stat(path).await?.size;
+            if size.saturating_sub(offset).min(len) > self.max_read {
+                return Err(VfsError::Storage(
+                    "the file is too large to read at once".to_string(),
+                ));
+            }
+        }
         let mut out = Vec::new();
         while (out.len() as u64) < len {
             let want = (len - out.len() as u64).min(PIECE as u64) as u32;
@@ -557,6 +576,7 @@ impl<D: Device + 'static> VolumeStorage<D> {
             store,
             world,
             timeout: options.call_timeout,
+            max_read: options.max_read,
             failed: false,
         };
         let (read_only, format) = (options.read_only, options.format);
