@@ -63,6 +63,13 @@ use crate::storage::{DirEntry, InMemoryStorage, Metadata, VfsStorage};
 /// Copy-ups are whole files, held in memory. Setting a lower file's times
 /// copies it up too, so code that touches every file it reads copies them
 /// all.
+///
+/// An overlay's operations don't
+/// [run to completion](VfsStorage::runs_to_completion), whatever its lower
+/// storage does: one that is dropped stops where it was and may be started
+/// again. That is sound over a lower storage that carries its own
+/// operations on, because the overlay only reads from it, and a read can
+/// be asked for twice.
 pub struct OverlayStorage {
     /// The directory the overlay serves
     root: String,
