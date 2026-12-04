@@ -50,13 +50,19 @@ crates/
 │                          # layout. Plain Rust, tested natively. Its version
 │                          # is its own (0.0.0), not the workspace's: the
 │                          # guest's lock records it
-└── eryx-guest-fs/         # eryx-diskfs as a guest (wasm32-unknown-unknown):
+├── eryx-guest-fs/         # eryx-diskfs as a guest (wasm32-unknown-unknown):
                            # what eryx-vfs's GuestFsStorage runs, and what
                            # eryx-server embeds to serve ExecuteRequest.disks
                            # (`mise run build-fs-guest`, or ERYX_DISK_FS_WASM
                            # for its build script). Its own workspace, like
                            # the shell guest; CI lints it in the
                            # `fs-guest-lint` job
+└── eryx-disk-plugin/      # eryx-diskfs and the disk itself as a filesystem
+                           # plugin: a component exporting wasi:filesystem,
+                           # mounted with eryx_vfs::PluginMount and served
+                           # for ExecuteRequest.plugin_mounts (--fs-plugin).
+                           # docs/fs-plugins.md. Its own workspace; CI lints
+                           # and tests it in the `disk-plugin-lint` job
 ```
 
 ## Tooling
