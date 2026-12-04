@@ -171,7 +171,7 @@ A package whose native wheel isn't there fails `pip download` (it finds only a L
 
 In Rust, native extensions need the `native-extensions` feature (see [Installation](../getting-started/installation.md)). `eryx-precompile compile --preinit --package <wheel> ...` bakes them into a [precompiled runtime](./precompile.md).
 
-The index's path, `cp314-wasip2-sdk34`, is what the wheels need: CPython 3.14 on eryx's WASI (`wasip2`), built with wasi-sdk 34, which eryx uses after 0.16.6. eryx 0.6 to 0.16.6 use wasi-sdk 33, and their wheels stay at `cp314-wasip2-sdk33`: the two don't mix, as wasi-sdk 34's libc dropped a symbol the sdk33 builds' extension modules need. Their extension modules are shared libraries linked against eryx's own `libpython`, so they load in eryx (and other runtimes that link Python modules the same way, like componentize-py), not in CPython's own WASI build. If eryx moves to another wasi-sdk, the builds for it get a new path.
+The index's path, `cp314-wasip2-sdk34`, is what the wheels need: CPython 3.14 on eryx's WASI (`wasip2`), built with wasi-sdk 34, which eryx uses from 0.17. eryx 0.6 to 0.16 use wasi-sdk 33, and their wheels stay at `cp314-wasip2-sdk33`: the two don't mix, as wasi-sdk 34's libc dropped a symbol the sdk33 builds' extension modules need. Their extension modules are shared libraries linked against eryx's own `libpython`, so they load in eryx (and other runtimes that link Python modules the same way, like componentize-py), not in CPython's own WASI build. If eryx moves to another wasi-sdk, the builds for it get a new path.
 
 To ask for another package, [open an issue](https://github.com/eryx-org/eryx-recipes/issues) in eryx-recipes, or add a recipe (its `wheels/README.md` says how).
 
