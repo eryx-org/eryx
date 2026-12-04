@@ -1,0 +1,58 @@
+// A filesystem plugin: a component that is a filesystem.
+//
+// It exports plain `wasi:filesystem`, and eryx routes a mount's descriptors
+// to it: a path the sandbox names is passed on as a string the host never
+// resolves. What the plugin keeps its files in is content-addressed objects
+// the host stores without reading (`objects`), and what a mount starts from
+// and leaves behind is bytes the host passes on without reading (`plugin`).
+//
+// Nothing here is particular to one filesystem: any component with this
+// world can be mounted.
+package eryx:fs-plugin@0.1.0;
+
+/// Objects the host keeps under the SHA-256 of their bytes.
+///
+/// The host computes every key and checks every object it returns against
+/// its key, so a plugin can't store one object under another's name, and
+/// what the store returns can't be other bytes than were stored. A key is 32
+/// bytes.
+interface objects {
+  /// Store each object. Returns their keys, in order.
+  put-many: func(data: list<list<u8>>) -> result<list<list<u8>>, string>;
+
+  /// Fetch the objects with these keys, in order. The host fetches them at
+  /// once.
+  get-many: func(keys: list<list<u8>>) -> result<list<list<u8>>, string>;
+
+  /// These objects will be asked for soon. The host may start fetching them
+  /// and keep them for a later `get-many`; it may also do nothing.
+  prefetch: func(keys: list<list<u8>>);
+}
+
+/// A mount's lifetime. `config` and what `commit` returns are the plugin's
+/// own: the host passes them between the plugin and whoever mounted it, and
+/// never reads them.
+interface plugin {
+  use wasi:filesystem/types@0.2.12.{descriptor, error-code};
+
+  /// Mount the filesystem `config` describes. Returns its root directory.
+  /// Called once, before anything else.
+  mount: func(config: list<u8>, read-only: bool) -> result<descriptor, string>;
+
+  /// Store everything, end the mount, and say what it left: for whoever
+  /// mounted it, such as the root of a new version. Every descriptor fails
+  /// afterwards. A mount that is dropped instead leaves nothing.
+  commit: func() -> result<list<u8>, string>;
+
+  /// Write all of `data` at the end of the file, as one step: what
+  /// `wasi:filesystem`'s append stream needs and positional writes can't
+  /// give. Returns the file's new size.
+  append: func(file: borrow<descriptor>, data: list<u8>) -> result<u64, error-code>;
+}
+
+world fs-plugin {
+  import objects;
+  import wasi:clocks/wall-clock@0.2.12;
+  export wasi:filesystem/types@0.2.12;
+  export plugin;
+}

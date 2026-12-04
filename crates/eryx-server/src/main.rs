@@ -343,6 +343,24 @@ struct Args {
     #[arg(long, env = "ERYX_DISK_STORE_DIR", value_name = "DIR")]
     disk_store_dir: Option<PathBuf>,
 
+    /// A filesystem plugin requests may mount (`ExecuteRequest.plugin_mounts`
+    /// naming NAME): a component exporting wasi:filesystem and
+    /// eryx:fs-plugin/plugin, such as the disk plugin `mise run
+    /// build-disk-plugin` builds. Repeat it for each plugin. Its objects are
+    /// kept in the stores disks use, including --disk-store-dir.
+    #[arg(
+        long = "fs-plugin",
+        env = "ERYX_FS_PLUGINS",
+        value_name = "NAME=PATH",
+        value_delimiter = ','
+    )]
+    fs_plugins: Vec<String>,
+
+    /// Most plugin mounts (`ExecuteRequest.plugin_mounts`) one request may
+    /// have; 0 refuses them.
+    #[arg(long, default_value_t = eryx_server::plugin_mounts::PluginLimits::default().max_mounts, env = "ERYX_MAX_PLUGIN_MOUNTS")]
+    max_plugin_mounts: usize,
+
     /// Let requests set `network_config.allow_plaintext_secrets`, which sends
     /// real secret values over unencrypted connections. Without it, such
     /// requests are rejected and secrets are only substituted over TLS.
@@ -1108,6 +1126,44 @@ async fn disk_service(args: &Args) -> Result<Option<DiskService>, Box<dyn std::e
     Ok(Some(disks.with_limits(limits)))
 }
 
+/// What serves `ExecuteRequest.plugin_mounts`, as the flags ask: `None` for a
+/// server without --fs-plugin, or with `--max-plugin-mounts 0`.
+async fn plugin_service(
+    args: &Args,
+) -> Result<Option<eryx_server::plugin_mounts::PluginService>, Box<dyn std::error::Error>> {
+    if args.fs_plugins.is_empty() || args.max_plugin_mounts == 0 {
+        return Ok(None);
+    }
+    let mut plugins = std::collections::HashMap::new();
+    for plugin in &args.fs_plugins {
+        let Some((name, path)) = plugin.split_once('=') else {
+            return Err(format!("--fs-plugin {plugin:?}: expected NAME=PATH").into());
+        };
+        let component = std::fs::read(path)
+            .map_err(|e| format!("--fs-plugin {name}: failed to read {path}: {e}"))?;
+        let compiled = tokio::task::spawn_blocking(move || eryx_vfs::FsPlugin::new(&component))
+            .await?
+            .map_err(|e| format!("--fs-plugin {name}: {path} can't be used: {e:#}"))?;
+        if plugins.insert(name.to_string(), compiled).is_some() {
+            return Err(format!("--fs-plugin {name}: given twice").into());
+        }
+    }
+    let limits = eryx_server::plugin_mounts::PluginLimits {
+        max_mounts: args.max_plugin_mounts,
+        max_memory_bytes: args.max_disk_memory_bytes,
+        timeout: Duration::from_millis(args.disk_timeout_ms),
+        sign_timeout: Duration::from_millis(args.disk_sign_timeout_ms),
+    };
+    let mut service = eryx_server::plugin_mounts::PluginService::new(plugins)?.with_limits(limits);
+    if let Some(dir) = &args.disk_store_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("--disk-store-dir: failed to create {}: {e}", dir.display()))?;
+        service = service.with_store_dir(dir);
+    }
+    tracing::info!(?service, "serving plugin mounts");
+    Ok(Some(service))
+}
+
 /// jemalloc, with background threads, returns freed memory to the OS within
 /// seconds, where glibc keeps it in its arenas: after a burst of executions
 /// the server settles at a fraction of glibc's anonymous memory (#1234).
@@ -1394,6 +1450,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_journal_ttl(Duration::from_secs(args.journal_ttl_secs));
     let service = match disk_service(&args).await? {
         Some(disks) => service.with_disks(disks),
+        None => service,
+    };
+    let service = match plugin_service(&args).await? {
+        Some(plugins) => service.with_plugins(plugins),
         None => service,
     };
 

@@ -131,9 +131,10 @@ jobs:
               - 'crates/eryx-core/**'
               - 'crates/eryx/**'
               - 'crates/eryx-vfs/**'
-              - 'crates/eryx-volume/**'
-              - 'crates/eryx-volfs/**'
+              - 'crates/eryx-disk/**'
+              - 'crates/eryx-diskfs/**'
               - 'crates/eryx-guest-fs/**'
+              - 'crates/eryx-disk-plugin/**'
               - 'crates/eryx-guest-python/**'
               - 'crates/eryx-guest-js/**'
               - 'crates/eryx-guest-call/**'
@@ -791,6 +792,38 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+
+  # The disk plugin (crates/eryx-disk-plugin): eryx-diskfs and the disk as
+  # one filesystem plugin, its own workspace like the filesystem guest. Its
+  # disk logic is plain Rust, so its tests run natively here.
+  disk-plugin-lint:
+    name: Disk plugin lint and test
+    runs-on: ubuntu-latest
+    needs: changes
+    if: >-
+      github.event_name == 'push'
+      || needs.changes.outputs.core == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+
+      - name: Check formatting
+        working-directory: crates/eryx-disk-plugin
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: crates/eryx-disk-plugin
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        working-directory: crates/eryx-disk-plugin
+        run: cargo test --locked
 
   # The JavaScript bundler (rolldown as a WASI command), its own workspace,
   # embedded by eryx's `env-pack` feature: builds with --all-features need

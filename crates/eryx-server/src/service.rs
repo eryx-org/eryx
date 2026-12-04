@@ -420,6 +420,10 @@ pub struct EryxService {
     /// What serves `ExecuteRequest.disks`; `None` on a server without a
     /// disk filesystem, which refuses them (see [`Self::with_disks`]).
     disks: Option<Arc<crate::disks::DiskService>>,
+    /// What serves `ExecuteRequest.plugin_mounts`; `None` on a server
+    /// without filesystem plugins, which refuses them (see
+    /// [`Self::with_plugins`]).
+    plugins: Option<Arc<crate::plugin_mounts::PluginService>>,
 }
 
 impl EryxService {
@@ -442,6 +446,7 @@ impl EryxService {
             shell_commands: None,
             metrics_callback_names: Arc::default(),
             disks: None,
+            plugins: None,
         }
     }
 
@@ -527,12 +532,22 @@ impl EryxService {
         self
     }
 
+    /// Serve `ExecuteRequest.plugin_mounts` with `plugins`. Without it, a
+    /// request with plugin mounts is refused with `FAILED_PRECONDITION`,
+    /// and the server doesn't report `CAPABILITY_FS_PLUGINS`.
+    #[must_use]
+    pub fn with_plugins(mut self, plugins: crate::plugin_mounts::PluginService) -> Self {
+        self.plugins = Some(Arc::new(plugins));
+        self
+    }
+
     /// The protocol features this server honours, as the proto carries
     /// them: every one it knows, less those it wasn't set up for.
     fn capabilities(&self) -> Vec<i32> {
         CAPABILITIES
             .into_iter()
             .filter(|c| *c != Capability::Disks || self.disks.is_some())
+            .filter(|c| *c != Capability::FsPlugins || self.plugins.is_some())
             .map(|c| c as i32)
             .collect()
     }
@@ -576,7 +591,7 @@ impl EryxService {
 /// The protocol features a server can honour, which older servers ignore
 /// without an error, as `GetInfo` and every `ExecuteResult` list them (see
 /// [`EryxService::capabilities`]).
-const CAPABILITIES: [Capability; 7] = [
+const CAPABILITIES: [Capability; 8] = [
     Capability::MountAccessReports,
     Capability::MountWriteBudget,
     Capability::NestedListings,
@@ -584,6 +599,7 @@ const CAPABILITIES: [Capability; 7] = [
     Capability::RedirectRedaction,
     Capability::WorkingDir,
     Capability::Disks,
+    Capability::FsPlugins,
 ];
 
 #[tonic::async_trait]
@@ -691,6 +707,13 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             &mount_defs,
             &self.limits.mount_roots,
             self.disks.as_deref(),
+        )?;
+        let plugin_specs = crate::plugin_mounts::check(
+            &execute_req.plugin_mounts,
+            &mount_defs,
+            &execute_req.disks,
+            &self.limits.mount_roots,
+            self.plugins.as_deref(),
         )?;
         let result_variable = execute_req.result_variable;
         let callback_namespace = execute_req.callback_namespace;
@@ -948,6 +971,21 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             _ => None,
         };
         let disk_urls = run_disks.as_ref().map(crate::disks::Disks::urls);
+        // And the plugin mounts', the same way.
+        let mut run_plugins = match &self.plugins {
+            Some(service) if !plugin_specs.is_empty() => {
+                Some(crate::plugin_mounts::PluginMounts::new(
+                    plugin_specs,
+                    Arc::clone(service),
+                    server_tx.downgrade(),
+                    inbound_closed.clone(),
+                ))
+            }
+            _ => None,
+        };
+        let plugin_urls = run_plugins
+            .as_ref()
+            .map(crate::plugin_mounts::PluginMounts::urls);
         // The client still sees the declared names: the wrapper strips the
         // namespace before a call reaches it.
         let cbs = if callback_namespace.is_empty() {
@@ -1033,9 +1071,12 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                     } else if let Some(client_message::Message::DiskUrlResponse(resp)) =
                         msg.message
                     {
-                        match &disk_urls {
-                            Some(urls) => urls.reply(resp),
-                            None => tracing::debug!(
+                        // The plugin mounts ask the same way: an answer
+                        // goes to whichever is waiting for it.
+                        match (&disk_urls, &plugin_urls) {
+                            (_, Some(urls)) if urls.waiting_for(&resp.op_id) => urls.reply(resp),
+                            (Some(urls), _) | (None, Some(urls)) => urls.reply(resp),
+                            (None, None) => tracing::debug!(
                                 "disk_url_response for a request without disks"
                             ),
                         }
@@ -1156,6 +1197,12 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                             Err(error) => return disks_failed(error),
                         }
                     }
+                    if let Some(plugins) = run_plugins.as_mut() {
+                        match plugins.open().await {
+                            Ok(opened) => params.volumes.extend(opened),
+                            Err(error) => return disks_failed(error),
+                        }
+                    }
                     execute_with_session(&mut sandbox, &params, &server_tx_result, &cancel_exec)
                         .await
                 })
@@ -1195,6 +1242,19 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                             };
                             match finished {
                                 Some(results) => disk_results(results, &mut result_msg),
+                                None => result_msg = cancelled_result(),
+                            }
+                        }
+                        if let Some(plugins) = run_plugins.take()
+                            && !disconnected
+                        {
+                            let finished = tokio::select! {
+                                results = plugins.finish(!skipped) => Some(results),
+                                () = cancel_exec.cancelled() => None,
+                                () = resp_tx_final.closed() => None,
+                            };
+                            match finished {
+                                Some(results) => plugin_results(results, &mut result_msg),
                                 None => result_msg = cancelled_result(),
                             }
                         }
@@ -1341,6 +1401,22 @@ fn disk_results(disks: Vec<crate::proto::eryx::v1::DiskResult>, result: &mut Exe
         result.exit_code = None;
     }
     result.disks = disks;
+}
+
+/// Report what the run left of its plugin mounts in `result`, failing the
+/// run if one couldn't be committed, as for disks.
+fn plugin_results(
+    mounts: Vec<crate::proto::eryx::v1::PluginMountResult>,
+    result: &mut ExecuteResult,
+) {
+    let failed = mounts.iter().find(|mount| !mount.error.is_empty());
+    if let (Some(failed), true) = (failed, result.success) {
+        result.success = false;
+        result.error = format!("plugin mount {}: {}", failed.path, failed.error);
+        result.failure_kind = FailureKind::SandboxError as i32;
+        result.exit_code = None;
+    }
+    result.plugin_mounts = mounts;
 }
 
 /// Counts the executions running, while it lives.
@@ -2163,6 +2239,7 @@ async fn execute_with_session(
                 // Set as the result is sent.
                 capabilities: Vec::new(),
                 disks: Vec::new(),
+                plugin_mounts: Vec::new(),
             }
         }
         Err(e) => {
@@ -2254,6 +2331,7 @@ async fn execute_with_session(
                 // Set as the result is sent.
                 capabilities: Vec::new(),
                 disks: Vec::new(),
+                plugin_mounts: Vec::new(),
             }
         }
     }

@@ -68,6 +68,10 @@ enum Capability {
   // started without a disk filesystem doesn't report it, and refuses a
   // request with disks (FAILED_PRECONDITION) rather than ignore them.
   CAPABILITY_DISKS = 7;
+  // ExecuteRequest.plugin_mounts. Reported by a server started with at
+  // least one --fs-plugin; one without refuses a request with plugin
+  // mounts (FAILED_PRECONDITION) rather than ignore them.
+  CAPABILITY_FS_PLUGINS = 8;
 }
 
 // Messages sent from the client (Go worker) to the server (Eryx).
@@ -294,6 +298,73 @@ message ExecuteRequest {
   // version of each to open next time. See Disk. A server without
   // CAPABILITY_DISKS ignores them, so check for it first.
   repeated Disk disks = 24;
+
+  // Directories served by filesystem plugins: see PluginMount. A server
+  // without CAPABILITY_FS_PLUGINS ignores them, so check for it first.
+  repeated PluginMount plugin_mounts = 25;
+}
+
+// A directory a filesystem plugin serves; see ExecuteRequest.plugin_mounts.
+//
+// A filesystem plugin is a WebAssembly component that is a filesystem: it
+// exports wasi:filesystem, and the code's file operations under `path`
+// are routed to it, each with its path as the code gave it. The server
+// never resolves one. What the plugin keeps is objects the server stores
+// under the SHA-256 of their bytes, computed by the server and checked
+// when they come back. What a mount starts from (`config`) and what it
+// leaves (PluginMountResult.outcome) are the plugin's own bytes: the
+// server passes them between the plugin and the client without reading
+// them. Which plugins a server has, and what their config and outcome
+// mean, are the operator's to say: see the server's --fs-plugin.
+//
+// Like disks, a run's changes are committed after its code finishes,
+// for a failed run too, and dropped when the run is cancelled or
+// suspends.
+message PluginMount {
+  // Where the code sees it: a path as Disk.path takes, and not at, inside
+  // or around a mount, a disk or another plugin mount (INVALID_ARGUMENT
+  // otherwise). A request can have up to the server's --max-plugin-mounts
+  // (4 by default).
+  string path = 1;
+
+  // Which of the server's plugins serves it: a NAME of its --fs-plugin
+  // NAME=PATH (INVALID_ARGUMENT for one it doesn't have).
+  string plugin = 2;
+
+  // What to mount, in the plugin's own terms, such as the version of a
+  // disk to open. Passed to the plugin unread. At most 64 KiB.
+  bytes config = 3;
+
+  // Refuse changes: writing, creating or deleting in it fails, and the
+  // run commits nothing.
+  bool read_only = 4;
+
+  // Where the plugin's objects are kept, as for a Disk; signed URLs are
+  // asked for with DiskUrlRequests whose `disk` is this mount's path. One
+  // is required.
+  oneof store {
+    SignedUrlStore signed_urls = 5;
+    S3Store s3 = 6;
+    ServerStore server = 7;
+  }
+}
+
+// What a run left of one of its plugin mounts; see
+// ExecuteResult.plugin_mounts.
+message PluginMountResult {
+  // The mount's path, as in ExecuteRequest.plugin_mounts.
+  string path = 1;
+  // What the plugin said the run left, in its own terms: for the disk
+  // plugin, the root of the version to open next time. Unread by the
+  // server. Empty if nothing was committed.
+  bytes outcome = 2;
+  // Whether the run's changes were committed, and `outcome` describes
+  // them.
+  bool committed = 3;
+  // Why the mount couldn't be opened, or its changes couldn't be
+  // committed. The run has then failed (FAILURE_KIND_SANDBOX_ERROR,
+  // unless it had failed already). Empty otherwise.
+  string error = 4;
 }
 
 // A directory whose files outlive the run; see ExecuteRequest.disks.
@@ -469,7 +540,8 @@ message ServerStore {
 message DiskUrlRequest {
   // Unique ID for this request. The DiskUrlResponse must carry it.
   string op_id = 1;
-  // The disk's path, as in ExecuteRequest.disks.
+  // The disk's path, as in ExecuteRequest.disks, or the plugin mount's,
+  // as in ExecuteRequest.plugin_mounts.
   string disk = 2;
   enum Method {
     METHOD_UNSPECIFIED = 0;
@@ -1454,6 +1526,9 @@ message ExecuteResult {
   // order: the version to open next time. Empty when the run was
   // cancelled.
   repeated DiskResult disks = 22;
+  // What the run left of each of its plugin mounts, in the request's
+  // order.
+  repeated PluginMountResult plugin_mounts = 23;
 }
 
 // Why an execution failed, when success is false.

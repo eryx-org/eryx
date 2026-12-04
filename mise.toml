@@ -519,6 +519,26 @@ sources = [
 ]
 outputs = ["{{config_root}}/crates/eryx-runtime/disk-fs.wasm"]
 
+[tasks.build-disk-plugin]
+description = "Build the disk filesystem plugin (eryx-disk-plugin) into disk-plugin.wasm: eryx-diskfs over content-addressed objects, exporting wasi:filesystem"
+# A module for wasm32-unknown-unknown, so that it imports what its WIT world
+# says and nothing of WASI, made a component by wasm-tools.
+dir = "crates/eryx-disk-plugin"
+run = """
+rustup target add wasm32-unknown-unknown
+CARGO_TARGET_DIR=target cargo build --locked --target wasm32-unknown-unknown --release
+wasm-tools component new target/wasm32-unknown-unknown/release/eryx_disk_plugin.wasm -o ../eryx-runtime/disk-plugin.wasm
+"""
+sources = [
+  "{{config_root}}/crates/eryx-disk-plugin/src/**/*",
+  "{{config_root}}/crates/eryx-disk-plugin/Cargo.toml",
+  "{{config_root}}/crates/eryx-disk-plugin/Cargo.lock",
+  "{{config_root}}/crates/eryx-diskfs/src/**/*",
+  "{{config_root}}/crates/eryx-diskfs/Cargo.toml",
+  "{{config_root}}/crates/eryx-vfs/wit-fs-plugin/**/*.wit",
+]
+outputs = ["{{config_root}}/crates/eryx-runtime/disk-plugin.wasm"]
+
 [tasks.precompile-runtime-javascript]
 description = "Pre-initialize and pre-compile runtime-javascript.wasm to runtime-javascript.cwasm"
 depends = ["build-runtime-javascript"]
