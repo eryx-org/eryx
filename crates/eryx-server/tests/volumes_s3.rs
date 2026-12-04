@@ -24,39 +24,30 @@
 
 mod common;
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use common::{ServerProcess, Signer, exchange, signed_urls, volume};
+use common::{ServerProcess, exchange, volume};
 use eryx_server::proto::eryx::v1::{
-    ChildNetwork, ExecuteRequest, ExecuteResult, HttpHeader, Language, NetworkConfig,
-    ResourceLimits, S3Store, Volume, VolumeUrl, VolumeUrls, child_network, volume as store,
-    volume_url_request, volume_url_response,
-};
-use eryx_volume::{
-    Access, Hash, HttpObjects, ObjectRef, ObjectStore, S3Config, S3Signer, UrlSigner,
+    ChildNetwork, ExecuteRequest, ExecuteResult, Language, NetworkConfig, ResourceLimits, S3Store,
+    Volume, child_network, volume as store,
 };
 
 fn var(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: see the top of this file"))
 }
 
-/// The client's credentials for the store, and where one volume's objects
-/// go in the bucket: under a prefix for this run of the test, then `volume`.
-fn s3(run: u128, volume: &str) -> S3Config {
-    S3Config {
+/// Credentials for the store, and where one volume's objects go in the
+/// bucket: under a prefix for this run of the test, then `volume`.
+fn s3(run: u128, volume: &str) -> S3Store {
+    S3Store {
         endpoint: var("ERYX_VOLUME_TEST_S3_ENDPOINT"),
         region: std::env::var("ERYX_VOLUME_TEST_S3_REGION").unwrap_or("us-east-1".to_string()),
         bucket: var("ERYX_VOLUME_TEST_S3_BUCKET"),
         prefix: format!("tests/grpc-{run}/{volume}/"),
         access_key_id: var("ERYX_VOLUME_TEST_S3_ACCESS_KEY_ID"),
         secret_access_key: var("ERYX_VOLUME_TEST_S3_SECRET_ACCESS_KEY"),
-        session_token: std::env::var("ERYX_VOLUME_TEST_S3_SESSION_TOKEN").ok(),
+        session_token: std::env::var("ERYX_VOLUME_TEST_S3_SESSION_TOKEN").unwrap_or_default(),
         path_style: true,
-        expires: Duration::from_secs(300),
-        // What a client that signs should do: each PUT only for the bytes
-        // the object is named after.
-        bind_content: true,
     }
 }
 
@@ -65,44 +56,6 @@ fn run_id() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos()
-}
-
-/// A client that signs URLs for one volume with its own S3 credentials: an
-/// object's key is the volume's prefix and the hash the server named.
-fn client_signer(config: S3Config) -> Signer {
-    let signer = S3Signer::new(config).unwrap();
-    Signer::answering(move |request| {
-        let access = match request.method() {
-            volume_url_request::Method::Get => Access::Get,
-            volume_url_request::Method::Put => Access::Put,
-            volume_url_request::Method::Unspecified => {
-                return volume_url_response::Result::Error("no method".to_string());
-            }
-        };
-        let objects: Vec<ObjectRef> = request
-            .objects
-            .iter()
-            .map(|object| ObjectRef {
-                hash: Hash::try_from(object.hash.as_slice()).expect("a SHA-256"),
-                len: object.size,
-            })
-            .collect();
-        // Signing is arithmetic: nothing is awaited.
-        let signed = futures::executor::block_on(signer.sign(access, &objects)).unwrap();
-        volume_url_response::Result::Urls(VolumeUrls {
-            urls: signed
-                .into_iter()
-                .map(|request| VolumeUrl {
-                    url: request.url,
-                    headers: request
-                        .headers
-                        .into_iter()
-                        .map(|(name, value)| HttpHeader { name, value })
-                        .collect(),
-                })
-                .collect(),
-        })
-    })
 }
 
 /// The server as shipped, with git as a shell command that may run its
@@ -170,11 +123,7 @@ fn lines(result: &ExecuteResult) -> Vec<String> {
 /// Clone into a new volume in `store`, then grep the clone in a run of its
 /// own, on a server that has none of it cached. Returns the root the clone
 /// left.
-async fn clone_then_grep(
-    store: impl Fn() -> Option<store::Store>,
-    signer: &Signer,
-    cache_key: &str,
-) -> Vec<u8> {
+async fn clone_then_grep(store: impl Fn() -> Option<store::Store>, cache_key: &str) -> Vec<u8> {
     let repository = std::env::var("ERYX_TEST_GIT_REPOSITORY")
         .unwrap_or_else(|_| "https://github.com/octocat/Hello-World.git".to_string());
     let needle = std::env::var("ERYX_TEST_GIT_NEEDLE").unwrap_or_else(|_| "Hello".to_string());
@@ -196,7 +145,6 @@ async fn clone_then_grep(
             ),
             keyed(&[]),
         ),
-        signer,
     )
     .await;
     let out = lines(&clone.result);
@@ -209,14 +157,12 @@ async fn clone_then_grep(
     assert!(left.changed && left.error.is_empty(), "{left:?}");
     let stats = left.stats.unwrap();
     eprintln!(
-        "clone: {:.1?}, {files} files; stored {} objects, {} MiB; {} MiB of files in {} chunks; \
-         {} URL requests",
+        "clone: {:.1?}, {files} files; stored {} objects, {} MiB; {} MiB of files in {} chunks",
         started.elapsed(),
         stats.objects_stored,
         stats.bytes_stored >> 20,
         stats.used_bytes >> 20,
         stats.chunks,
-        clone.url_requests.len()
     );
     drop(cloning);
 
@@ -236,7 +182,6 @@ async fn clone_then_grep(
             ),
             reopened,
         ),
-        signer,
     )
     .await;
     let out = lines(&grep.result);
@@ -252,12 +197,10 @@ async fn clone_then_grep(
     let stats = after.stats.unwrap();
     assert!(stats.objects_fetched > 0, "{stats:?}");
     eprintln!(
-        "grep: {:.1?}, {grep_files} files with {needle:?}; fetched {} objects, {} MiB; \
-         {} URL requests",
+        "grep: {:.1?}, {grep_files} files with {needle:?}; fetched {} objects, {} MiB",
         started.elapsed(),
         stats.objects_fetched,
         stats.bytes_fetched >> 20,
-        grep.url_requests.len()
     );
     // `git status` refreshes its index, which is a change: the root to
     // keep is the one this run left.
@@ -270,7 +213,6 @@ async fn clone_then_grep(
             &format!("cd repo && git grep -l -- '{needle}' | wc -l"),
             keyed(&after.root),
         ),
-        signer,
     )
     .await;
     assert_eq!(lines(&again.result)[0], git_files.to_string());
@@ -281,66 +223,11 @@ async fn clone_then_grep(
     after.root
 }
 
-/// The client keeps its credentials and signs a URL for each object the
-/// server asks for, under the volume's own prefix. The server reaches that
-/// part of the bucket and nothing else.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs an S3 service, ERYX_TEST_GIT_WASM and the network: see the top of this file"]
-async fn git_clones_into_a_volume_the_client_signs_for() {
-    let run = run_id();
-    let tenant_a = s3(run, "tenant-a/work");
-    let signer = client_signer(tenant_a.clone());
-    let root = clone_then_grep(signed_urls, &signer, "tenant-a/work").await;
-
-    // The version is in the bucket, where the client signed: its root is
-    // an object under the volume's prefix, named by its hash.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let direct = |config: S3Config| {
-        HttpObjects::new(
-            reqwest::Client::new(),
-            Arc::new(S3Signer::new(config).unwrap()),
-        )
-    };
-    let root = Hash::try_from(root.as_slice()).unwrap();
-    let manifest = direct(tenant_a).get(&root).await.unwrap();
-    assert_eq!(&manifest[..4], b"GVM1");
-
-    // Another tenant's signer signs under its own prefix, where this volume
-    // is not: the server can't open it, whatever root it is given.
-    let tenant_b = s3(run, "tenant-b/work");
-    assert!(direct(tenant_b.clone()).get(&root).await.is_err());
-    let cache = tempfile::tempdir().unwrap();
-    let other = server(cache.path()).await;
-    let refused = exchange(
-        other.channel.clone(),
-        shell("ls", volume("/mnt/work", &root, signed_urls())),
-        &client_signer(tenant_b),
-    )
-    .await;
-    assert!(!refused.result.success && refused.result.stdout.is_empty());
-    assert_eq!(
-        refused.result.error,
-        "volume /mnt/work could not be opened: no such object"
-    );
-}
-
 /// The client sends credentials for the volume's part of the bucket, and
-/// the server signs its own requests: nothing is asked of the client.
+/// the server signs its own requests.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs an S3 service, ERYX_TEST_GIT_WASM and the network: see the top of this file"]
 async fn git_clones_into_a_volume_with_s3_credentials() {
     let config = s3(run_id(), "tenant-c/work");
-    let store = || {
-        Some(store::Store::S3(S3Store {
-            endpoint: config.endpoint.clone(),
-            region: config.region.clone(),
-            bucket: config.bucket.clone(),
-            prefix: config.prefix.clone(),
-            access_key_id: config.access_key_id.clone(),
-            secret_access_key: config.secret_access_key.clone(),
-            session_token: config.session_token.clone().unwrap_or_default(),
-            path_style: config.path_style,
-        }))
-    };
-    clone_then_grep(store, &Signer::refusing(), "").await;
+    clone_then_grep(|| Some(store::Store::S3(config.clone())), "tenant-c/work").await;
 }

@@ -1,6 +1,5 @@
 //! What the volume tests share: a server with the volume filesystem, a
-//! client that signs URLs when asked, and an object store that takes only
-//! requests signed for it.
+//! client, and an object store that takes the requests S3 credentials sign.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
@@ -13,14 +12,12 @@ use eryx::{PoolConfig, Sandbox, SandboxBuilder, SandboxPool, state};
 use eryx_server::proto::eryx::v1::eryx_client::EryxClient;
 use eryx_server::proto::eryx::v1::{
     CallbackDeclaration, CallbackOutcome, CallbackResponse, ClientMessage, ExecuteRequest,
-    ExecuteResult, HttpHeader, Language, ServerStore, SignedUrlStore, Volume, VolumeUrl,
-    VolumeUrlRequest, VolumeUrlResponse, VolumeUrls, callback_response, client_message,
-    server_message, volume, volume_url_request, volume_url_response,
+    ExecuteResult, Language, S3Store, ServerStore, Volume, VolumeLayer, callback_response,
+    client_message, server_message, volume, volume_layer,
 };
 use eryx_server::service::{EryxService, PoolFactory};
 use eryx_server::volumes::VolumeService;
 use eryx_vfs::VolumeFs;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -223,16 +220,22 @@ pub fn volume(path: &str, root: &[u8], store: Option<volume::Store>) -> Volume {
     }
 }
 
-/// A store the client signs the URLs of.
-pub fn signed_urls() -> Option<volume::Store> {
-    Some(volume::Store::SignedUrls(SignedUrlStore {}))
-}
-
 /// The server's own store of this name.
 pub fn server_store(name: &str) -> Option<volume::Store> {
     Some(volume::Store::Server(ServerStore {
         name: name.to_string(),
     }))
+}
+
+/// The version `root` in the server's own store `name`, as a layer.
+pub fn server_layer(root: &[u8], name: &str, cache_key: &str) -> VolumeLayer {
+    VolumeLayer {
+        root: root.to_vec(),
+        store: Some(volume_layer::Store::Server(ServerStore {
+            name: name.to_string(),
+        })),
+        cache_key: cache_key.to_string(),
+    }
 }
 
 /// A callback, which [`exchange`] answers by suspending.
@@ -263,71 +266,15 @@ pub fn hex_hash(hash: &[u8]) -> String {
 // The client
 // ============================================================================
 
-/// How a client answers a `VolumeUrlRequest`: with a result, or not at all.
-type Answer = dyn Fn(&VolumeUrlRequest) -> Option<volume_url_response::Result> + Send + Sync;
-
-/// How a client answers a `VolumeUrlRequest`.
-#[derive(Clone)]
-pub struct Signer(Arc<Answer>);
-
-impl Signer {
-    /// Answers with what `answer` returns.
-    pub fn answering(
-        answer: impl Fn(&VolumeUrlRequest) -> volume_url_response::Result + Send + Sync + 'static,
-    ) -> Self {
-        Self(Arc::new(move |request| Some(answer(request))))
-    }
-
-    /// Never answers.
-    pub fn silent() -> Self {
-        Self(Arc::new(|_| None))
-    }
-
-    /// Signs nothing.
-    pub fn refusing() -> Self {
-        Self::answering(|_| volume_url_response::Result::Error("not today".to_string()))
-    }
-
-    /// Signs as this one does, but only requests for `method`.
-    pub fn only(self, method: volume_url_request::Method) -> Self {
-        Self(Arc::new(move |request| {
-            if request.method() == method {
-                (self.0)(request)
-            } else {
-                Some(volume_url_response::Result::Error("not today".to_string()))
-            }
-        }))
-    }
-
-    /// Signs as this one does, with `map` applied to every URL.
-    pub fn mapping(self, map: impl Fn(VolumeUrl) -> VolumeUrl + Send + Sync + 'static) -> Self {
-        Self(Arc::new(move |request| match (self.0)(request) {
-            Some(volume_url_response::Result::Urls(urls)) => {
-                Some(volume_url_response::Result::Urls(VolumeUrls {
-                    urls: urls.urls.into_iter().map(&map).collect(),
-                }))
-            }
-            other => other,
-        }))
-    }
-
-    /// The answer to `request`, or none if the client stays silent.
-    pub fn answer(&self, request: &VolumeUrlRequest) -> Option<volume_url_response::Result> {
-        (self.0)(request)
-    }
-}
-
 /// A run as its client saw it.
 pub struct Run {
     pub result: ExecuteResult,
-    /// The URL requests the server made, in order.
-    pub url_requests: Vec<VolumeUrlRequest>,
     pub stdout_events: Vec<u8>,
 }
 
-/// Send `request` and answer the server until its result: URL requests
-/// with `signer`, and any callback by suspending.
-pub async fn exchange(channel: Channel, request: ExecuteRequest, signer: &Signer) -> Run {
+/// Send `request` and answer the server until its result: any callback by
+/// suspending.
+pub async fn exchange(channel: Channel, request: ExecuteRequest) -> Run {
     let mut client = EryxClient::new(channel)
         .max_decoding_message_size(64 << 20)
         .max_encoding_message_size(64 << 20);
@@ -342,25 +289,9 @@ pub async fn exchange(channel: Channel, request: ExecuteRequest, signer: &Signer
         .await
         .unwrap()
         .into_inner();
-    let mut url_requests = Vec::new();
     let mut stdout_events = Vec::new();
     while let Some(msg) = stream.message().await.unwrap() {
         match msg.message {
-            Some(server_message::Message::VolumeUrlRequest(request)) => {
-                if let Some(result) = signer.answer(&request) {
-                    tx.send(ClientMessage {
-                        message: Some(client_message::Message::VolumeUrlResponse(
-                            VolumeUrlResponse {
-                                op_id: request.op_id.clone(),
-                                result: Some(result),
-                            },
-                        )),
-                    })
-                    .await
-                    .unwrap();
-                }
-                url_requests.push(request);
-            }
             Some(server_message::Message::CallbackRequest(request)) => {
                 tx.send(ClientMessage {
                     message: Some(client_message::Message::CallbackResponse(
@@ -380,7 +311,6 @@ pub async fn exchange(channel: Channel, request: ExecuteRequest, signer: &Signer
             Some(server_message::Message::ExecuteResult(result)) => {
                 return Run {
                     result: *result,
-                    url_requests,
                     stdout_events,
                 };
             }
@@ -409,14 +339,9 @@ impl Client {
         self.0.execute(ReceiverStream::new(rx)).await.unwrap_err()
     }
 
-    /// Send `request`, answer the server with `signer` until the code has
-    /// written `marker` to its output, and then go away.
-    pub async fn disconnected_after(
-        mut self,
-        request: ExecuteRequest,
-        signer: &Signer,
-        marker: &str,
-    ) {
+    /// Send `request`, wait until the code has written `marker` to its
+    /// output, and then go away.
+    pub async fn disconnected_after(mut self, request: ExecuteRequest, marker: &str) {
         let (tx, rx) = mpsc::channel(16);
         tx.send(ClientMessage {
             message: Some(client_message::Message::ExecuteRequest(Box::new(request))),
@@ -432,19 +357,6 @@ impl Client {
         let mut output = Vec::new();
         while let Some(msg) = stream.message().await.unwrap() {
             match msg.message {
-                Some(server_message::Message::VolumeUrlRequest(request)) => {
-                    let result = signer.answer(&request);
-                    tx.send(ClientMessage {
-                        message: Some(client_message::Message::VolumeUrlResponse(
-                            VolumeUrlResponse {
-                                op_id: request.op_id,
-                                result,
-                            },
-                        )),
-                    })
-                    .await
-                    .unwrap();
-                }
                 Some(server_message::Message::OutputEvent(event)) => {
                     output.extend_from_slice(&event.data);
                     if String::from_utf8_lossy(&output).contains(marker) {
@@ -458,26 +370,6 @@ impl Client {
             }
         }
         panic!("the stream ended before {marker:?}");
-    }
-
-    /// Send `request` and nothing after it (the stream is half-closed), and
-    /// return the result.
-    pub async fn half_closed(mut self, request: ExecuteRequest) -> ExecuteResult {
-        let message = ClientMessage {
-            message: Some(client_message::Message::ExecuteRequest(Box::new(request))),
-        };
-        let mut stream = self
-            .0
-            .execute(tokio_stream::once(message))
-            .await
-            .unwrap()
-            .into_inner();
-        while let Some(msg) = stream.message().await.unwrap() {
-            if let Some(server_message::Message::ExecuteResult(result)) = msg.message {
-                return *result;
-            }
-        }
-        panic!("the stream ended without an ExecuteResult");
     }
 }
 
@@ -501,40 +393,25 @@ pub struct StoreState {
     seen: Mutex<Vec<Seen>>,
     /// Answer this many requests with a 503 first.
     pub fail: AtomicU64,
-    /// Refuse requests signed the S3 way.
+    /// Refuse every request, as a store does credentials it doesn't take.
     pub refuse_s3: AtomicBool,
     /// Milliseconds to wait before answering a `GET`, and a `PUT`.
     pub slow_gets: AtomicU64,
     pub slow_puts: AtomicU64,
-    /// `PUT`s that came without the checksum their URL was signed with.
-    pub unbound_puts: AtomicU64,
 }
 
-/// An object store behind URLs that carry their own authorization, as S3's
-/// presigned ones do: a `PUT` stores its body under its path and a `GET`
-/// serves it, each only with the signature [`ObjectServer::signer`] gives
-/// for that method, path and (for a `PUT`) size and SHA-256. Requests signed
-/// the S3 way are taken as they come: a real S3 checks those.
+/// An object store that speaks enough of S3 for a volume, with its bucket
+/// in the path: a `PUT` stores its body under its path and a `GET` serves
+/// it, if the request is signed the S3 way. The signature isn't checked: a
+/// real S3 does that (`tests/volumes_s3.rs`, and eryx-volume's own tests).
 pub struct ObjectServer {
     /// `http://127.0.0.1:PORT`.
     pub base: String,
     pub state: Arc<StoreState>,
 }
 
-/// What the store signs its URLs with.
-const SECRET: &[u8] = b"the store's own secret";
-
-/// The signature for `method` on `path`, of a body of `size` bytes whose
-/// SHA-256 is `checksum` in hex (both empty for a `GET`).
-fn signature(method: &str, path: &str, size: &str, checksum: &str) -> String {
-    let mut hasher = Sha256::new();
-    for part in [SECRET, method.as_bytes(), path.as_bytes(), size.as_bytes()] {
-        hasher.update(part);
-        hasher.update(b"\n");
-    }
-    hasher.update(checksum.as_bytes());
-    hex::encode(hasher.finalize())
-}
+/// The bucket [`ObjectServer::s3`] names.
+const BUCKET: &str = "volumes";
 
 fn percent_decode(path: &str) -> String {
     let bytes = path.as_bytes();
@@ -572,56 +449,58 @@ impl ObjectServer {
         Self { base, state }
     }
 
-    /// A client's signer for the volume whose objects are under `prefix`:
-    /// each object's key is the prefix and its hash, and a `PUT` is signed
-    /// for the object's size and hash.
-    pub fn signer(&self, prefix: &str) -> Signer {
-        let (base, prefix) = (self.base.clone(), prefix.to_string());
-        Signer::answering(move |request| {
-            let method = match request.method() {
-                volume_url_request::Method::Get => "GET",
-                volume_url_request::Method::Put => "PUT",
-                volume_url_request::Method::Unspecified => {
-                    return volume_url_response::Result::Error("no method".to_string());
-                }
-            };
-            let urls = request
-                .objects
-                .iter()
-                .map(|object| {
-                    assert_eq!(object.hash.len(), 32, "an object's name is a SHA-256");
-                    let path = format!("/{prefix}/{}", hex::encode(&object.hash));
-                    if method == "GET" {
-                        let sig = signature(method, &path, "", "");
-                        return VolumeUrl {
-                            url: format!("{base}{path}?sig={sig}"),
-                            headers: Vec::new(),
-                        };
-                    }
-                    let (size, checksum) = (object.size.to_string(), hex::encode(&object.hash));
-                    let sig = signature(method, &path, &size, &checksum);
-                    VolumeUrl {
-                        url: format!("{base}{path}?size={size}&sig={sig}"),
-                        headers: vec![HttpHeader {
-                            name: "x-checksum-sha256".to_string(),
-                            value: checksum,
-                        }],
-                    }
-                })
-                .collect();
-            volume_url_response::Result::Urls(VolumeUrls { urls })
-        })
+    /// The store, with credentials for the objects under `prefix/` (which
+    /// it takes without checking them).
+    pub fn s3(&self, prefix: &str) -> S3Store {
+        S3Store {
+            endpoint: self.base.clone(),
+            region: "eu-west-1".to_string(),
+            bucket: BUCKET.to_string(),
+            prefix: format!("{prefix}/"),
+            access_key_id: "AKIDEXAMPLE".to_string(),
+            secret_access_key: "not-a-real-secret".to_string(),
+            session_token: "a-session-token".to_string(),
+            path_style: true,
+        }
     }
 
-    /// Every object, by path.
+    /// A volume's store: the objects under `prefix/`.
+    pub fn store(&self, prefix: &str) -> Option<volume::Store> {
+        Some(volume::Store::S3(self.s3(prefix)))
+    }
+
+    /// The version `root`, with its objects under `prefix/`, as a layer.
+    pub fn layer(&self, root: &[u8], prefix: &str, cache_key: &str) -> VolumeLayer {
+        VolumeLayer {
+            root: root.to_vec(),
+            store: Some(volume_layer::Store::S3(self.s3(prefix))),
+            cache_key: cache_key.to_string(),
+        }
+    }
+
+    /// Every object, by path: `/volumes/PREFIX/HASH`.
     pub fn objects(&self) -> HashMap<String, Vec<u8>> {
         self.state.objects.lock().unwrap().clone()
     }
 
-    /// Whether the object named `hash` is under `prefix`.
+    /// The path of the object named `hash` under `prefix/`.
+    pub fn path(prefix: &str, hash: &[u8]) -> String {
+        format!("/{BUCKET}/{prefix}/{}", hex::encode(hash))
+    }
+
+    /// Whether the object named `hash` is under `prefix/`.
     pub fn has(&self, prefix: &str, hash: &[u8]) -> bool {
-        let path = format!("/{prefix}/{}", hex::encode(hash));
+        let path = Self::path(prefix, hash);
         self.state.objects.lock().unwrap().contains_key(&path)
+    }
+
+    /// How many `PUT`s the store has had under `prefix/`.
+    pub fn puts(&self, prefix: &str) -> usize {
+        let under = format!("/{BUCKET}/{prefix}/");
+        self.seen()
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path.starts_with(&under))
+            .count()
     }
 
     /// The requests so far.
@@ -659,15 +538,13 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
         let head = String::from_utf8(buffer[..head_end].to_vec()).unwrap();
         let mut lines = head.lines();
         let line = lines.next().unwrap().to_string();
-        let (mut length, mut checksum) = (0, String::new());
+        let mut length = 0;
         for header in lines {
             let Some((name, value)) = header.split_once(':') else {
                 continue;
             };
-            match name.to_ascii_lowercase().as_str() {
-                "content-length" => length = value.trim().parse().unwrap(),
-                "x-checksum-sha256" => checksum = value.trim().to_string(),
-                _ => {}
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
             }
         }
         while buffer.len() < head_end + length {
@@ -701,20 +578,8 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
             .fail
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok();
-        let authorized = if param("X-Amz-Signature").is_some() {
-            !state.refuse_s3.load(Ordering::Relaxed)
-        } else if method == "PUT" {
-            if checksum.is_empty() {
-                state.unbound_puts.fetch_add(1, Ordering::Relaxed);
-            }
-            // Signed for this size and these bytes, and they are these.
-            let size = param("size").unwrap_or_default();
-            param("sig") == Some(signature(method, raw_path, &size, &checksum))
-                && size == length.to_string()
-                && checksum == hex::encode(Sha256::digest(&body))
-        } else {
-            param("sig") == Some(signature(method, raw_path, "", ""))
-        };
+        let authorized =
+            param("X-Amz-Signature").is_some() && !state.refuse_s3.load(Ordering::Relaxed);
         let slow = match method {
             "PUT" => &state.slow_puts,
             _ => &state.slow_gets,

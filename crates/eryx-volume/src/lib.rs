@@ -16,6 +16,9 @@
 //!   chunk or nothing. [`Volume::finish`] returns the root of the version a
 //!   run produced. Which root is current is the caller's to record, and to
 //!   compare and swap.
+//! - A [`Layer`] is a version in a store of its own that a volume is made
+//!   from: what that version names is read from there, and only what a run
+//!   changes is stored in the volume's own store.
 //! - [`Cache`] is a local, bounded copy of objects that can be deleted at any
 //!   time.
 //! - [`HttpObjects`] reaches a store over URLs that carry their own
@@ -63,4 +66,4 @@ pub use manifest::Manifest;
 pub use objects::{Access, DirObjects, Hash, MemoryObjects, ObjectError, ObjectRef, ObjectStore};
 #[cfg(feature = "http")]
 pub use s3::{S3Config, S3Signer};
-pub use volume::{Outcome, Stats, Trace, Volume, VolumeError, VolumeOptions};
+pub use volume::{Layer, Outcome, Stats, Trace, Volume, VolumeError, VolumeOptions};

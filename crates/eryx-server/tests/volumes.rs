@@ -12,23 +12,22 @@ mod common;
 use std::sync::atomic::Ordering;
 
 use common::{
-    Client, ObjectServer, Signer, exchange, hex_hash, python, server_store, signed_urls, start,
+    Client, ObjectServer, exchange, hex_hash, python, server_layer, server_store, start,
     start_with, stdout, volume, volumes_service,
 };
 use eryx_server::proto::eryx::v1::{
-    Capability, ExecuteRequest, FailureKind, GetInfoRequest, Language, Mount, S3Store, VolumeUrls,
-    volume, volume_url_request, volume_url_response,
+    Capability, ExecuteRequest, FailureKind, GetInfoRequest, Language, Mount, S3Store, volume,
 };
 use eryx_server::volumes::VolumeLimits;
 
 /// Files written in one run are there in the next, which opens the root the
-/// first one left. The client signs every URL, and the objects land where
-/// it signs them: under names the server made from nothing but hashes.
+/// first one left. The objects land under the store's prefix, named by
+/// nothing but their hashes.
 #[tokio::test]
 async fn python_keeps_its_files_across_runs() {
     let store = ObjectServer::start().await;
     let channel = start().await;
-    let signer = store.signer("tenant-1/home");
+    let s3 = || store.store("tenant-1/home");
 
     let first = exchange(
         channel.clone(),
@@ -45,9 +44,8 @@ with open('/mnt/home/big.bin', 'wb') as f:
         f.write(bytes([i]) * 65536)
 print(sorted(os.listdir('/mnt/home')))
 ",
-            vec![volume("/mnt/home", &[], signed_urls())],
+            vec![volume("/mnt/home", &[], s3())],
         ),
-        &signer,
     )
     .await;
     assert_eq!(
@@ -71,27 +69,17 @@ print(sorted(os.listdir('/mnt/home')))
     );
     assert!(stats.free_bytes > 60 << 30, "{stats:?}");
     // The store holds what the server said it stored, the root among it,
-    // all of it where the client signed: under the volume's prefix.
+    // all of it under the volume's prefix.
     assert_eq!(store.objects().len() as u64, stats.objects_stored);
     assert!(store.has("tenant-1/home", &left.root));
     assert!(
         store
             .objects()
             .keys()
-            .all(|path| path.starts_with("/tenant-1/home/")),
+            .all(|path| path.starts_with("/volumes/tenant-1/home/")),
         "{:?}",
         store.objects().keys()
     );
-    // Every PUT was signed for its object's size, and went with its hash.
-    assert!(store.state.unbound_puts.load(Ordering::Relaxed) == 0);
-    for request in &first.url_requests {
-        assert_eq!(request.volume, "/mnt/home");
-        for object in &request.objects {
-            assert_eq!(object.hash.len(), 32);
-            let put = request.method() == volume_url_request::Method::Put;
-            assert_eq!(object.size > 0, put, "{request:?}");
-        }
-    }
 
     // The next run, from the root the first one left.
     let second = exchange(
@@ -108,9 +96,8 @@ print(len(data), all(data[i * 65536] == i for i in range(40)))
 os.remove('/mnt/home/big.bin')
 os.rename('/mnt/home/notes', '/mnt/home/archive')
 ",
-            vec![volume("/mnt/home", &left.root, signed_urls())],
+            vec![volume("/mnt/home", &left.root, s3())],
         ),
-        &signer,
     )
     .await;
     assert_eq!(stdout(&second.result), "- water the plants\n2621440 True\n");
@@ -123,6 +110,7 @@ os.rename('/mnt/home/notes', '/mnt/home/archive')
     assert!(stats.used_bytes < 1000, "{stats:?}");
 
     // A run that only reads leaves no version: its root is the one it got.
+    let puts = store.puts("tenant-1/home");
     let third = exchange(
         channel.clone(),
         python(
@@ -131,9 +119,8 @@ import os, json
 print(json.load(open('/mnt/home/state.json')), sorted(os.listdir('/mnt/home/archive/2024')))
 print(os.path.exists('/mnt/home/big.bin'), os.path.exists('/mnt/home/notes'))
 ",
-            vec![volume("/mnt/home", &next.root, signed_urls())],
+            vec![volume("/mnt/home", &next.root, s3())],
         ),
-        &signer,
     )
     .await;
     assert_eq!(
@@ -144,12 +131,7 @@ print(os.path.exists('/mnt/home/big.bin'), os.path.exists('/mnt/home/notes'))
     assert!(!same.changed && same.error.is_empty(), "{same:?}");
     assert_eq!(same.root, next.root);
     assert_eq!(same.stats.unwrap().objects_stored, 0);
-    assert!(
-        third
-            .url_requests
-            .iter()
-            .all(|r| r.method() == volume_url_request::Method::Get)
-    );
+    assert_eq!(store.puts("tenant-1/home"), puts);
 
     // The first version is still whole: versions share objects, and none
     // is ever changed.
@@ -157,9 +139,8 @@ print(os.path.exists('/mnt/home/big.bin'), os.path.exists('/mnt/home/notes'))
         channel,
         python(
             "print(len(open('/mnt/home/big.bin', 'rb').read()))",
-            vec![volume("/mnt/home", &left.root, signed_urls())],
+            vec![volume("/mnt/home", &left.root, s3())],
         ),
-        &signer,
     )
     .await;
     assert_eq!(stdout(&old.result), "2621440\n");
@@ -172,11 +153,11 @@ print(os.path.exists('/mnt/home/big.bin'), os.path.exists('/mnt/home/notes'))
 async fn the_shell_works_in_a_volume() {
     let store = ObjectServer::start().await;
     let channel = start().await;
-    let signer = store.signer("t/v");
+    let s3 = || store.store("t/v");
     let shell = |code: &str, root: &[u8]| ExecuteRequest {
         code: code.to_string(),
         language: Language::Shell.into(),
-        volumes: vec![volume("/mnt/work", root, signed_urls())],
+        volumes: vec![volume("/mnt/work", root, s3())],
         working_dir: "/mnt/work".to_string(),
         ..Default::default()
     };
@@ -195,7 +176,6 @@ async fn the_shell_works_in_a_volume() {
              echo more >> docs/list.txt && tail -n 1 docs/list.txt",
             &[],
         ),
-        &signer,
     )
     .await;
     assert_eq!(
@@ -211,7 +191,6 @@ async fn the_shell_works_in_a_volume() {
             "ls && cat docs/list.txt copy/renamed.rs && ls src/deep && grep -rl needle .",
             &left.root,
         ),
-        &signer,
     )
     .await;
     assert_eq!(
@@ -222,8 +201,8 @@ async fn the_shell_works_in_a_volume() {
     assert!(!second.result.volumes[0].changed);
 }
 
-/// With S3 credentials the server signs for itself: the client is asked
-/// nothing, and the objects are where the credentials' prefix says.
+/// With S3 credentials the server signs for itself, and the objects are
+/// where the credentials' prefix says.
 #[tokio::test]
 async fn the_server_signs_with_s3_credentials() {
     let store = ObjectServer::start().await;
@@ -240,7 +219,6 @@ async fn the_server_signs_with_s3_credentials() {
             path_style: true,
         }))
     };
-    let nobody = Signer::refusing();
 
     let first = exchange(
         channel.clone(),
@@ -248,15 +226,13 @@ async fn the_server_signs_with_s3_credentials() {
             "open('/mnt/home/a.txt', 'w').write('kept in s3')",
             vec![volume("/mnt/home", &[], s3())],
         ),
-        &nobody,
     )
     .await;
     stdout(&first.result);
-    assert!(first.url_requests.is_empty());
     let left = &first.result.volumes[0];
     assert!(left.changed, "{left:?}");
     // The key is the prefix and the hash; the bucket goes in the path.
-    assert!(store.has("volumes/tenant 7/home", &left.root));
+    assert!(store.has("tenant 7/home", &left.root));
     let seen = store.seen();
     assert!(!seen.is_empty());
     for request in &seen {
@@ -278,7 +254,6 @@ async fn the_server_signs_with_s3_credentials() {
             "print(open('/mnt/home/a.txt').read())",
             vec![volume("/mnt/home", &left.root, s3())],
         ),
-        &nobody,
     )
     .await;
     assert_eq!(stdout(&second.result), "kept in s3\n");
@@ -289,7 +264,6 @@ async fn the_server_signs_with_s3_credentials() {
     let refused = exchange(
         channel,
         python("print('ran')", vec![volume("/mnt/home", &left.root, s3())]),
-        &nobody,
     )
     .await;
     let result = &refused.result;
@@ -312,7 +286,6 @@ async fn the_server_signs_with_s3_credentials() {
 async fn the_server_keeps_a_volume_in_its_own_directory() {
     let dir = tempfile::tempdir().unwrap();
     let channel = start_with(volumes_service().with_store_dir(dir.path())).await;
-    let nobody = Signer::refusing();
 
     let first = exchange(
         channel.clone(),
@@ -320,7 +293,6 @@ async fn the_server_keeps_a_volume_in_its_own_directory() {
             "open('/mnt/home/a.txt', 'w').write('on the server')",
             vec![volume("/mnt/home", &[], server_store("alice"))],
         ),
-        &nobody,
     )
     .await;
     stdout(&first.result);
@@ -339,7 +311,6 @@ async fn the_server_keeps_a_volume_in_its_own_directory() {
             "print(open('/mnt/home/a.txt').read())",
             vec![volume("/mnt/home", &left.root, server_store("alice"))],
         ),
-        &nobody,
     )
     .await;
     assert_eq!(stdout(&second.result), "on the server\n");
@@ -351,7 +322,6 @@ async fn the_server_keeps_a_volume_in_its_own_directory() {
             "print('ran')",
             vec![volume("/mnt/home", &left.root, server_store("bob"))],
         ),
-        &nobody,
     )
     .await;
     assert!(!other.result.success);
@@ -367,18 +337,16 @@ async fn the_server_keeps_a_volume_in_its_own_directory() {
 async fn volumes_mount_read_only_and_side_by_side() {
     let store = ObjectServer::start().await;
     let channel = start().await;
-    let signer = store.signer("t");
 
     let made = exchange(
         channel.clone(),
         python(
             "open('/mnt/a/f', 'w').write('a'); open('/mnt/b/f', 'w').write('b')",
             vec![
-                volume("/mnt/a", &[], signed_urls()),
-                volume("/mnt/b", &[], signed_urls()),
+                volume("/mnt/a", &[], store.store("a")),
+                volume("/mnt/b", &[], store.store("b")),
             ],
         ),
-        &signer,
     )
     .await;
     stdout(&made.result);
@@ -387,8 +355,9 @@ async fn volumes_mount_read_only_and_side_by_side() {
     assert!(a.changed && b.changed);
     assert_ne!(a.root, b.root);
 
-    let mut read_only = volume("/mnt/a", &a.root, signed_urls());
+    let mut read_only = volume("/mnt/a", &a.root, store.store("a"));
     read_only.read_only = true;
+    let puts = store.puts("a");
     let run = exchange(
         channel,
         python(
@@ -402,9 +371,8 @@ for change in (lambda: open('/mnt/a/f', 'w'), lambda: open('/mnt/a/new', 'w')):
         print(type(e).__name__)
 open('/mnt/b/f', 'a').write('+')
 ",
-            vec![read_only, volume("/mnt/b", &b.root, signed_urls())],
+            vec![read_only, volume("/mnt/b", &b.root, store.store("b"))],
         ),
-        &signer,
     )
     .await;
     assert_eq!(
@@ -414,13 +382,8 @@ open('/mnt/b/f', 'a').write('+')
     let (a2, b2) = (&run.result.volumes[0], &run.result.volumes[1]);
     assert!(!a2.changed && a2.root == a.root, "{a2:?}");
     assert!(b2.changed && b2.root != b.root, "{b2:?}");
-    // Nothing of the read-only volume was signed for storing.
-    assert!(
-        run.url_requests
-            .iter()
-            .filter(|r| r.volume == "/mnt/a")
-            .all(|r| r.method() == volume_url_request::Method::Get)
-    );
+    // Nothing of the read-only volume was stored.
+    assert_eq!(store.puts("a"), puts);
 }
 
 /// What a request can get wrong, and what a server can't do, is refused
@@ -451,7 +414,18 @@ async fn bad_volumes_are_refused() {
             status.message().to_string()
         }
     };
-    let ok = |path: &str| volume(path, &[], signed_urls());
+    // A store a request can name; nothing is fetched from it here.
+    let s3 = || {
+        Some(volume::Store::S3(S3Store {
+            endpoint: "https://s3.example.com".into(),
+            region: "r".into(),
+            bucket: "b".into(),
+            access_key_id: "k".into(),
+            secret_access_key: "s".into(),
+            ..S3Store::default()
+        }))
+    };
+    let ok = |path: &str| volume(path, &[], s3());
     let with = |edit: &dyn Fn(&mut eryx_server::proto::eryx::v1::Volume)| {
         let mut volume = ok("/mnt/v");
         edit(&mut volume);
@@ -570,6 +544,54 @@ async fn bad_volumes_are_refused() {
             "volumes: volume \"/mnt/v\": s3.endpoint must be the service's URL, http or https, \
              without a path",
         ),
+        (
+            with(&|v| v.layers = vec![server_layer(&[1; 32], "base", "")]),
+            vec![],
+            "volumes: volume \"/mnt/v\": a new volume can't have layers",
+        ),
+        (
+            with(&|v| {
+                v.root = vec![1; 32];
+                v.layers = vec![server_layer(&[1; 32], "base", ""); 5];
+            }),
+            vec![],
+            "volumes: volume \"/mnt/v\": a volume can have at most 4 layers",
+        ),
+        (
+            with(&|v| {
+                v.root = vec![1; 32];
+                v.layers = vec![server_layer(&[1; 31], "base", "")];
+            }),
+            vec![],
+            "volumes: volume \"/mnt/v\": layer 0: root must be 32 bytes",
+        ),
+        (
+            with(&|v| {
+                v.root = vec![1; 32];
+                let mut layer = server_layer(&[1; 32], "base", "");
+                layer.store = None;
+                v.layers = vec![server_layer(&[1; 32], "base", ""), layer];
+            }),
+            vec![],
+            "volumes: volume \"/mnt/v\": layer 1: it needs a store",
+        ),
+        (
+            with(&|v| {
+                v.root = vec![1; 32];
+                v.layers = vec![server_layer(&[1; 32], "../base", "")];
+            }),
+            vec![],
+            "volumes: volume \"/mnt/v\": layer 0: the server store's name must be 1 to 64 of \
+             [A-Za-z0-9_-]",
+        ),
+        (
+            with(&|v| {
+                v.root = vec![1; 32];
+                v.layers = vec![server_layer(&[1; 32], "base", &"k".repeat(257))];
+            }),
+            vec![],
+            "volumes: volume \"/mnt/v\": layer 0: cache_key can have at most 256 bytes",
+        ),
     ] {
         assert_eq!(refused(volumes, mounts).await, message);
     }
@@ -580,7 +602,7 @@ async fn bad_volumes_are_refused() {
     let mut wide = volume("/mnt/v", &[], server_store("wide"));
     wide.size_bytes = 8 << 30;
     wide.chunk_bytes = 4 << 20;
-    let made = exchange(big, python("pass", vec![wide]), &Signer::refusing()).await;
+    let made = exchange(big, python("pass", vec![wide])).await;
     let root = made.result.volumes[0].root.clone();
     assert!(made.result.success && root.len() == 32);
     let opened = exchange(
@@ -589,7 +611,6 @@ async fn bad_volumes_are_refused() {
             "print('ran')",
             vec![volume("/mnt/v", &root, server_store("wide"))],
         ),
-        &Signer::refusing(),
     )
     .await;
     assert!(opened.result.stdout.is_empty());
@@ -602,7 +623,7 @@ async fn bad_volumes_are_refused() {
     // A server that keeps no volumes itself, and one that serves none.
     let no_dir = start().await;
     // (With room for a volume this large, but not in chunks this small.)
-    let mut fine = volume("/mnt/v", &[], signed_urls());
+    let mut fine = volume("/mnt/v", &[], s3());
     (fine.size_bytes, fine.chunk_bytes) = (128 << 30, 65536);
     let status = Client::new(no_dir.clone())
         .refused(python("", vec![fine]))
@@ -617,6 +638,17 @@ async fn bad_volumes_are_refused() {
             "",
             vec![volume("/mnt/v", &[], server_store("alice"))],
         ))
+        .await;
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        status.message(),
+        "volumes: volume \"/mnt/v\": this server keeps no volumes itself (see --volume-store-dir)"
+    );
+    // Nor for a layer.
+    let mut layered = volume("/mnt/v", &[1; 32], s3());
+    layered.layers = vec![server_layer(&[1; 32], "base", "")];
+    let status = Client::new(no_dir.clone())
+        .refused(python("", vec![layered]))
         .await;
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     assert_eq!(
@@ -643,7 +675,7 @@ async fn bad_volumes_are_refused() {
             .await
             .unwrap()
             .into_inner();
-        let ran = exchange(channel, python("pass", vec![]), &Signer::refusing()).await;
+        let ran = exchange(channel, python("pass", vec![])).await;
         assert_eq!(info.capabilities, ran.result.capabilities);
         info.capabilities
     };
@@ -652,107 +684,21 @@ async fn bad_volumes_are_refused() {
     assert!(!capabilities(none).await.contains(&volumes));
 }
 
-/// A client that won't sign, or signs nonsense, fails the volume and never
-/// the server: before the code if the volume can't be opened, and after it
-/// if its changes can't be stored, which fails the run.
-#[tokio::test]
-async fn a_client_that_does_not_sign_fails_the_volume() {
-    let store = ObjectServer::start().await;
-    let channel = start().await;
-    let signer = store.signer("t");
-    let request = |root: &[u8]| {
-        python(
-            "open('/mnt/v/f', 'a').write('x'); print('ran')",
-            vec![volume("/mnt/v", root, signed_urls())],
-        )
-    };
-    let made = exchange(channel.clone(), request(&[]), &signer).await;
-    let root = made.result.volumes[0].root.clone();
-    assert!(made.result.success && !root.is_empty());
-
-    // Nothing is signed: the version can't be read, so no code runs.
-    let run = exchange(channel.clone(), request(&root), &Signer::refusing()).await;
-    assert!(!run.result.success && run.result.stdout.is_empty());
-    assert_eq!(run.result.failure_kind(), FailureKind::SandboxError);
-    assert_eq!(
-        run.result.error,
-        "volume /mnt/v could not be opened: object store: sign: the client refused: not today"
-    );
-    assert_eq!(run.result.volumes[0].root, root);
-    assert!(!run.result.volumes[0].changed);
-
-    // Reads are signed and writes are not: the code runs, its changes can't
-    // be stored, and the run fails for it. The volume is where it was.
-    let reads_only = signer.clone().only(volume_url_request::Method::Get);
-    let run = exchange(channel.clone(), request(&root), &reads_only).await;
-    assert_eq!(String::from_utf8_lossy(&run.result.stdout), "ran\n");
-    assert!(!run.result.success);
-    assert_eq!(run.result.failure_kind(), FailureKind::SandboxError);
-    let left = &run.result.volumes[0];
-    assert_eq!(left.root, root);
-    assert!(!left.changed);
-    assert_eq!(
-        left.error,
-        "the volume's changes could not be stored: object store: sign: the client refused: \
-         not today"
-    );
-    assert_eq!(run.result.error, format!("volume /mnt/v: {}", left.error));
-
-    // Answers that aren't what was asked for: too few URLs, something that
-    // isn't an http URL, a header that isn't one. None is quoted back.
-    for (answer, error) in [
-        (
-            Signer::answering(|_| volume_url_response::Result::Urls(VolumeUrls::default())),
-            "the client's answer has the wrong number of URLs",
-        ),
-        (
-            signer.clone().mapping(|mut url| {
-                url.url = format!("file:///etc/passwd?{}", url.url);
-                url
-            }),
-            "the client's answer has a URL that isn't an http or https one",
-        ),
-        (
-            signer.clone().mapping(|mut url| {
-                url.headers.push(eryx_server::proto::eryx::v1::HttpHeader {
-                    name: "bad name".to_string(),
-                    value: "v".to_string(),
-                });
-                url
-            }),
-            "the client's answer has a header that isn't one",
-        ),
-    ] {
-        let run = exchange(channel.clone(), request(&root), &answer).await;
-        assert_eq!(
-            run.result.error,
-            format!("volume /mnt/v could not be opened: object store: sign: {error}")
-        );
-        assert!(!run.result.error.contains("passwd"));
-    }
-
-    // And the volume is as good as ever.
-    let run = exchange(channel, request(&root), &signer).await;
-    assert_eq!(stdout(&run.result), "ran\n");
-    assert!(run.result.volumes[0].changed);
-}
-
 /// The store is not trusted with what a volume holds: a root it doesn't
-/// have, bytes that aren't the object's, and URLs it won't take all fail
+/// have, bytes that aren't the object's, and a store that is down all fail
 /// the run before or as its code reads, and nothing else.
 #[tokio::test]
 async fn a_store_that_fails_or_lies_is_caught() {
     let store = ObjectServer::start().await;
     let channel = start().await;
-    let signer = store.signer("t");
+    let s3 = || store.store("t");
     let made = exchange(
         channel.clone(),
         python(
             // Bytes that don't compress, so that its chunks are whole ones.
             "import os; open('/mnt/v/f', 'wb').write(os.urandom(2097152))",
-            vec![volume("/mnt/v", &[], signed_urls())],
+            vec![volume("/mnt/v", &[], s3())],
         ),
-        &signer,
     )
     .await;
     let root = made.result.volumes[0].root.clone();
@@ -766,15 +712,14 @@ try:
 except OSError as e:
     print(type(e).__name__, errno.errorcode[e.errno])
 ",
-            vec![volume("/mnt/v", &root, signed_urls())],
+            vec![volume("/mnt/v", &root, s3())],
         )
     };
 
     // A root the store has nothing under.
     let run = exchange(
         channel.clone(),
-        python("", vec![volume("/mnt/v", &[7; 32], signed_urls())]),
-        &signer,
+        python("", vec![volume("/mnt/v", &[7; 32], s3())]),
     )
     .await;
     assert_eq!(
@@ -791,8 +736,7 @@ except OSError as e:
     let not_a_root = hex::decode(chunk.rsplit('/').next().unwrap()).unwrap();
     let run = exchange(
         channel.clone(),
-        python("", vec![volume("/mnt/v", &not_a_root, signed_urls())]),
-        &signer,
+        python("", vec![volume("/mnt/v", &not_a_root, s3())]),
     )
     .await;
     assert_eq!(
@@ -804,16 +748,16 @@ except OSError as e:
     // fails, in the code, as an I/O error.
     let honest = store.objects();
     store.replace(&chunk, vec![0; 100]);
-    let run = exchange(channel.clone(), read(), &signer).await;
+    let run = exchange(channel.clone(), read()).await;
     assert_eq!(stdout(&run.result), "OSError EIO\n");
     assert!(!run.result.volumes[0].changed);
     // And for the root: the volume can't be opened.
     store.restore(honest.clone());
     store.replace(
-        &format!("/t/{}", hex_hash(&root)),
+        &ObjectServer::path("t", &root),
         b"GVM1 not this one".to_vec(),
     );
-    let run = exchange(channel.clone(), read(), &signer).await;
+    let run = exchange(channel.clone(), read()).await;
     assert_eq!(
         run.result.error,
         "volume /mnt/v could not be opened: an object does not match its hash"
@@ -822,14 +766,14 @@ except OSError as e:
     // A store that is down: tried again, then the volume can't be opened.
     store.restore(honest);
     store.state.fail.store(1000, Ordering::Relaxed);
-    let run = exchange(channel.clone(), read(), &signer).await;
+    let run = exchange(channel.clone(), read()).await;
     assert_eq!(
         run.result.error,
         "volume /mnt/v could not be opened: object store: GET: HTTP 503"
     );
     // One that recovers after two failures is not noticed.
     store.state.fail.store(2, Ordering::Relaxed);
-    let run = exchange(channel, read(), &signer).await;
+    let run = exchange(channel, read()).await;
     assert_eq!(stdout(&run.result), "2097152\n");
 }
 
@@ -839,15 +783,14 @@ except OSError as e:
 async fn failed_runs_store_their_changes_and_suspended_ones_do_not() {
     let store = ObjectServer::start().await;
     let channel = start().await;
-    let signer = store.signer("t");
+    let s3 = || store.store("t");
 
     let failed = exchange(
         channel.clone(),
         python(
             "open('/mnt/v/before', 'w').write('x')\nraise RuntimeError('boom')",
-            vec![volume("/mnt/v", &[], signed_urls())],
+            vec![volume("/mnt/v", &[], s3())],
         ),
-        &signer,
     )
     .await;
     assert!(!failed.result.success);
@@ -863,10 +806,9 @@ async fn failed_runs_store_their_changes_and_suspended_ones_do_not() {
             callbacks: vec![common::callback("later")],
             ..python(
                 "open('/mnt/v/during', 'w').write('y')\nawait later()\nprint('resumed')",
-                vec![volume("/mnt/v", &left.root, signed_urls())],
+                vec![volume("/mnt/v", &left.root, s3())],
             )
         },
-        &signer,
     )
     .await;
     assert!(suspended.result.suspended);
@@ -882,9 +824,8 @@ async fn failed_runs_store_their_changes_and_suspended_ones_do_not() {
         channel,
         python(
             "import os; print(sorted(os.listdir('/mnt/v')))",
-            vec![volume("/mnt/v", &left.root, signed_urls())],
+            vec![volume("/mnt/v", &left.root, s3())],
         ),
-        &signer,
     )
     .await;
     assert_eq!(stdout(&after.result), "['before']\n");
@@ -896,7 +837,7 @@ async fn failed_runs_store_their_changes_and_suspended_ones_do_not() {
 async fn a_run_that_times_out_keeps_what_it_wrote() {
     let store = ObjectServer::start().await;
     let channel = start().await;
-    let signer = store.signer("t");
+    let s3 = || store.store("t");
     let run = exchange(
         channel.clone(),
         ExecuteRequest {
@@ -906,10 +847,9 @@ async fn a_run_that_times_out_keeps_what_it_wrote() {
             }),
             ..python(
                 "open('/mnt/v/f', 'w').write('written')\nwhile True: pass",
-                vec![volume("/mnt/v", &[], signed_urls())],
+                vec![volume("/mnt/v", &[], s3())],
             )
         },
-        &signer,
     )
     .await;
     assert_eq!(run.result.failure_kind(), FailureKind::Timeout);
@@ -919,9 +859,8 @@ async fn a_run_that_times_out_keeps_what_it_wrote() {
         channel,
         python(
             "print(open('/mnt/v/f').read())",
-            vec![volume("/mnt/v", &left.root, signed_urls())],
+            vec![volume("/mnt/v", &left.root, s3())],
         ),
-        &signer,
     )
     .await;
     assert_eq!(stdout(&after.result), "written\n");
@@ -935,9 +874,9 @@ async fn a_cache_key_keeps_chunks_on_the_server_between_runs() {
     let dir = tempfile::tempdir().unwrap();
     let cache = eryx_volume::Cache::new(dir.path(), 1 << 30).unwrap();
     let channel = start_with(volumes_service().with_cache(cache)).await;
-    let signer = store.signer("t");
+    let s3 = || store.store("t");
     let keyed = |root: &[u8], key: &str| {
-        let mut volume = volume("/mnt/v", root, signed_urls());
+        let mut volume = volume("/mnt/v", root, s3());
         volume.cache_key = key.to_string();
         vec![volume]
     };
@@ -948,54 +887,45 @@ async fn a_cache_key_keeps_chunks_on_the_server_between_runs() {
             "import os; open('/mnt/v/f', 'wb').write(os.urandom(4194304))",
             keyed(&[], "tenant-1"),
         ),
-        &signer,
     )
     .await;
     stdout(&made.result);
     let root = made.result.volumes[0].root.clone();
     let read = "print(len(open('/mnt/v/f', 'rb').read()))";
 
-    // The same key: nothing but nothing is fetched.
-    let again = exchange(
-        channel.clone(),
-        python(read, keyed(&root, "tenant-1")),
-        &signer,
-    )
-    .await;
+    // The same key: nothing is fetched, or even asked for.
+    let requests = store.seen().len();
+    let again = exchange(channel.clone(), python(read, keyed(&root, "tenant-1"))).await;
     assert_eq!(stdout(&again.result), "4194304\n");
     let stats = again.result.volumes[0].stats.unwrap();
     assert_eq!(stats.objects_fetched, 0, "{stats:?}");
     assert!(stats.cache_hits >= 4, "{stats:?}");
-    assert!(again.url_requests.is_empty());
+    assert_eq!(store.seen().len(), requests);
 
     // No key: nothing is cached, and everything comes from the store.
-    let none = exchange(channel.clone(), python(read, keyed(&root, "")), &signer).await;
+    let none = exchange(channel.clone(), python(read, keyed(&root, ""))).await;
     assert_eq!(stdout(&none.result), "4194304\n");
     let uncached = none.result.volumes[0].stats.unwrap();
     assert!(uncached.objects_fetched >= 6, "{uncached:?}");
     assert_eq!(uncached.cache_hits, 0, "{uncached:?}");
     // Another key finds nothing of the first one's: it fetches as much.
-    let other = exchange(
-        channel.clone(),
-        python(read, keyed(&root, "tenant-2")),
-        &signer,
-    )
-    .await;
+    let other = exchange(channel.clone(), python(read, keyed(&root, "tenant-2"))).await;
     assert_eq!(stdout(&other.result), "4194304\n");
     let stats = other.result.volumes[0].stats.unwrap();
     assert_eq!(stats.objects_fetched, uncached.objects_fetched, "{stats:?}");
     // What the other key's run fetched is kept for it, and only for it.
-    let other = exchange(channel, python(read, keyed(&root, "tenant-2")), &signer).await;
+    let other = exchange(channel, python(read, keyed(&root, "tenant-2"))).await;
     assert_eq!(other.result.volumes[0].stats.unwrap().objects_fetched, 0);
 }
 
-/// The chunks a run read first come back as `hot`, and a run given them
-/// asks for them in one go as it opens the volume.
+/// The chunks a run read first come back as `hot`, for the next run to
+/// fetch together as it opens the volume (eryx-volume's tests count that
+/// they are), and a run given them finds its files as before.
 #[tokio::test]
 async fn a_hot_list_is_fetched_as_the_volume_opens() {
     let store = ObjectServer::start().await;
     let channel = start().await;
-    let signer = store.signer("t");
+    let s3 = || store.store("t");
     let made = exchange(
         channel.clone(),
         python(
@@ -1005,9 +935,8 @@ for i in range(50):
     os.makedirs(f'/mnt/v/d{i}')
     open(f'/mnt/v/d{i}/f', 'w').write(str(i) * 3000)
 ",
-            vec![volume("/mnt/v", &[], signed_urls())],
+            vec![volume("/mnt/v", &[], s3())],
         ),
-        &signer,
     )
     .await;
     stdout(&made.result);
@@ -1016,28 +945,17 @@ for i in range(50):
 
     let cold = exchange(
         channel.clone(),
-        python(read, vec![volume("/mnt/v", &root, signed_urls())]),
-        &signer,
+        python(read, vec![volume("/mnt/v", &root, s3())]),
     )
     .await;
     assert_eq!(stdout(&cold.result), "270000\n");
     let hot = cold.result.volumes[0].hot.clone();
     assert!(!hot.is_empty() && hot.len() <= 128, "{hot:?}");
 
-    let mut warm = volume("/mnt/v", &root, signed_urls());
+    let mut warm = volume("/mnt/v", &root, s3());
     warm.hot = hot.clone();
-    let warm = exchange(channel, python(read, vec![warm]), &signer).await;
+    let warm = exchange(channel, python(read, vec![warm])).await;
     assert_eq!(stdout(&warm.result), "270000\n");
-    // The root, its pages, then every hot chunk in one request: nothing
-    // is left to ask for as the code reads.
-    assert!(
-        warm.url_requests.len() < cold.url_requests.len(),
-        "{} then {}",
-        cold.url_requests.len(),
-        warm.url_requests.len()
-    );
-    let most = warm.url_requests.iter().map(|r| r.objects.len()).max();
-    assert_eq!(most, Some(hot.len()));
     assert_eq!(warm.result.volumes[0].hot, hot);
 }
 
@@ -1047,26 +965,25 @@ for i in range(50):
 async fn runs_from_one_root_do_not_see_each_other() {
     let store = ObjectServer::start().await;
     let channel = start().await;
-    let signer = store.signer("t");
+    let s3 = || store.store("t");
     let made = exchange(
         channel.clone(),
         python(
             "open('/mnt/v/shared', 'w').write('base')",
-            vec![volume("/mnt/v", &[], signed_urls())],
+            vec![volume("/mnt/v", &[], s3())],
         ),
-        &signer,
     )
     .await;
     let root = made.result.volumes[0].root.clone();
     let write = |name: &'static str| {
-        let (channel, signer, root) = (channel.clone(), signer.clone(), root.clone());
+        let (channel, root) = (channel.clone(), root.clone());
         async move {
             let code = format!(
                 "import os, time\nopen('/mnt/v/{name}', 'w').write('{name}')\ntime.sleep(0.3)\n\
                  print(sorted(os.listdir('/mnt/v')))"
             );
-            let request = python(&code, vec![volume("/mnt/v", &root, signed_urls())]);
-            exchange(channel, request, &signer).await
+            let request = python(&code, vec![volume("/mnt/v", &root, s3())]);
+            exchange(channel, request).await
         }
     };
     let (one, two) = tokio::join!(write("one"), write("two"));
@@ -1079,6 +996,125 @@ async fn runs_from_one_root_do_not_see_each_other() {
     assert!(roots[0] != roots[1] && roots[0] != root && roots[1] != root);
 }
 
+/// A volume can be made from a version in another store, a layer: what the
+/// layer's version names is read from the layer's store, and what the runs
+/// change is stored in the volume's own. Two tenants' volumes made from one
+/// layer share its objects, and its cached chunks, and nothing else.
+#[tokio::test]
+async fn a_volume_made_from_a_layer_stores_only_what_changed() {
+    let store = ObjectServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = eryx_volume::Cache::new(dir.path(), 1 << 30).unwrap();
+    let channel = start_with(volumes_service().with_cache(cache)).await;
+
+    // The layer: a version of its own, in its own part of the store.
+    let made = exchange(
+        channel.clone(),
+        python(
+            r"
+import os
+os.makedirs('/mnt/v/lib')
+for i in range(16):
+    with open(f'/mnt/v/lib/m{i}.bin', 'wb') as f:
+        f.write(bytes([i]) * 16 + os.urandom(262144))
+",
+            vec![volume("/mnt/v", &[], store.store("base"))],
+        ),
+    )
+    .await;
+    stdout(&made.result);
+    let base = made.result.volumes[0].root.clone();
+    let base_puts = store.puts("base");
+    let names = |prefix: &str| -> std::collections::HashSet<String> {
+        let under = format!("/volumes/{prefix}/");
+        store
+            .objects()
+            .into_keys()
+            .filter_map(|path| path.strip_prefix(&under).map(str::to_string))
+            .collect()
+    };
+    let fork = |root: &[u8], tenant: &str| {
+        let mut volume = volume("/mnt/v", root, store.store(tenant));
+        volume.layers = vec![store.layer(&base, "base", "base")];
+        volume.cache_key = tenant.to_string();
+        vec![volume]
+    };
+    let read = "import os\nprint(len(os.listdir('/mnt/v/lib')), open('/mnt/v/lib/m7.bin', \
+                'rb').read(1)[0])";
+
+    // A tenant's volume starts as the layer's version itself.
+    let first = exchange(
+        channel.clone(),
+        python(
+            &format!(
+                "{read}\nopen('/mnt/v/lib/m7.bin', 'wb').write(b'mine')\n\
+                 open('/mnt/v/notes.md', 'w').write('kept')"
+            ),
+            fork(&base, "tenant-1"),
+        ),
+    )
+    .await;
+    assert_eq!(stdout(&first.result), "16 7\n");
+    let left = &first.result.volumes[0];
+    assert!(left.changed && left.error.is_empty(), "{left:?}");
+    // The layer's store got nothing, and the tenant's holds only what is
+    // new: no object of the layer's was stored again.
+    assert_eq!(store.puts("base"), base_puts);
+    let (layer, tenant) = (names("base"), names("tenant-1"));
+    assert!(tenant.contains(&hex_hash(&left.root)), "{tenant:?}");
+    assert!(tenant.is_disjoint(&layer), "{tenant:?}");
+    assert!(
+        tenant.len() < layer.len(),
+        "{} of {}",
+        tenant.len(),
+        layer.len()
+    );
+
+    // The next run reads from both, with the same layer.
+    let second = exchange(
+        channel.clone(),
+        python(
+            "import os\nprint(sorted(os.listdir('/mnt/v')), open('/mnt/v/lib/m7.bin', \
+             'rb').read(), open('/mnt/v/lib/m8.bin', 'rb').read(1)[0], \
+             open('/mnt/v/notes.md').read())",
+            fork(&left.root, "tenant-1"),
+        ),
+    )
+    .await;
+    assert_eq!(
+        stdout(&second.result),
+        "['lib', 'notes.md'] b'mine' 8 kept\n"
+    );
+    assert!(!second.result.volumes[0].changed);
+    // Without the layer, what the version has of it is nowhere: reading it
+    // fails as a store that lost it does.
+    let alone = exchange(
+        channel.clone(),
+        python(
+            r"
+import errno
+try:
+    print(open('/mnt/v/lib/m8.bin', 'rb').read(1)[0])
+except OSError as e:
+    print(type(e).__name__, errno.errorcode[e.errno])
+",
+            vec![volume("/mnt/v", &left.root, store.store("tenant-1"))],
+        ),
+    )
+    .await;
+    assert_eq!(stdout(&alone.result), "OSError EIO\n");
+
+    // Another tenant's volume made from the same layer: what the first one
+    // read of it is in the cache under the layer's key, and what the first
+    // one wrote is not there.
+    let other = exchange(channel, python(read, fork(&base, "tenant-2"))).await;
+    assert_eq!(stdout(&other.result), "16 7\n");
+    let stats = other.result.volumes[0].stats.unwrap();
+    assert_eq!(stats.objects_fetched, 0, "{stats:?}");
+    assert!(stats.cache_hits > 0, "{stats:?}");
+    assert!(names("tenant-2").is_empty());
+}
+
 /// A volume is as large as it was made, and the code is told when it is
 /// full: ENOSPC for a positional write, and as on a mount past its budget,
 /// EIO for one through a stream. What fitted is kept.
@@ -1086,9 +1122,9 @@ async fn runs_from_one_root_do_not_see_each_other() {
 async fn a_full_volume_refuses_more() {
     let store = ObjectServer::start().await;
     let channel = start().await;
-    let signer = store.signer("t");
+    let s3 = || store.store("t");
     // 32 chunks of 64 KiB: two megabytes, names and all.
-    let mut small = volume("/mnt/v", &[], signed_urls());
+    let mut small = volume("/mnt/v", &[], s3());
     (small.size_bytes, small.chunk_bytes) = (2 << 20, 65536);
     let run = exchange(
         channel.clone(),
@@ -1114,7 +1150,6 @@ print(open('/mnt/v/kept').read(), os.path.getsize('/mnt/v/big'))
 ",
             vec![small],
         ),
-        &signer,
     )
     .await;
     // 32 chunks, less the few that hold the filesystem's own records. The
@@ -1132,22 +1167,21 @@ print(open('/mnt/v/kept').read(), os.path.getsize('/mnt/v/big'))
         channel,
         python(
             "print(open('/mnt/v/kept').read())",
-            vec![volume("/mnt/v", &left.root, signed_urls())],
+            vec![volume("/mnt/v", &left.root, s3())],
         ),
-        &signer,
     )
     .await;
     assert_eq!(stdout(&after.result), "fits\n");
 }
 
 /// The operator's limits on what a volume may take: a filesystem that
-/// needs more memory than it may have stops, and a store or a client that
-/// takes too long is not waited for. Each costs its run, not the volume or
-/// the server.
+/// needs more memory than it may have stops, and a store that takes too
+/// long is not waited for. Each costs its run, not the volume or the
+/// server.
 #[tokio::test]
 async fn a_volume_is_held_to_the_servers_limits() {
     let store = ObjectServer::start().await;
-    let signer = store.signer("t");
+    let s3 = || store.store("t");
     let write = |root: &[u8]| {
         python(
             r"
@@ -1160,16 +1194,16 @@ try:
 except OSError as e:
     print(type(e).__name__)
 ",
-            vec![volume("/mnt/v", root, signed_urls())],
+            vec![volume("/mnt/v", root, s3())],
         )
     };
     let read = |root: &[u8]| {
         python(
             "import os; print(os.path.getsize('/mnt/v/f'))",
-            vec![volume("/mnt/v", root, signed_urls())],
+            vec![volume("/mnt/v", root, s3())],
         )
     };
-    let made = exchange(start().await, write(&[]), &signer).await;
+    let made = exchange(start().await, write(&[])).await;
     assert_eq!(stdout(&made.result), "written\n");
     let root = made.result.volumes[0].root.clone();
     let limited = |limits: VolumeLimits| start_with(volumes_service().with_limits(limits));
@@ -1180,7 +1214,7 @@ except OSError as e:
         ..VolumeLimits::default()
     })
     .await;
-    let run = exchange(tight.clone(), write(&root), &signer).await;
+    let run = exchange(tight.clone(), write(&root)).await;
     assert_eq!(String::from_utf8_lossy(&run.result.stdout), "OSError\n");
     assert!(!run.result.success);
     let left = &run.result.volumes[0];
@@ -1190,7 +1224,7 @@ except OSError as e:
     );
     assert!(!left.changed && left.root == root);
     // The next run has a filesystem of its own.
-    let run = exchange(tight, read(&root), &signer).await;
+    let run = exchange(tight, read(&root)).await;
     assert_eq!(stdout(&run.result), "50331648\n");
 
     // A store that answers too slowly, for a volume to open or to store.
@@ -1200,7 +1234,7 @@ except OSError as e:
     })
     .await;
     store.state.slow_gets.store(2000, Ordering::Relaxed);
-    let run = exchange(hurried.clone(), read(&root), &signer).await;
+    let run = exchange(hurried.clone(), read(&root)).await;
     assert_eq!(
         run.result.error,
         "volume /mnt/v could not be opened: it took too long to open"
@@ -1211,9 +1245,8 @@ except OSError as e:
         hurried,
         python(
             "open('/mnt/v/small', 'w').write('x'); print('ran')",
-            vec![volume("/mnt/v", &root, signed_urls())],
+            vec![volume("/mnt/v", &root, s3())],
         ),
-        &signer,
     )
     .await;
     assert_eq!(String::from_utf8_lossy(&run.result.stdout), "ran\n");
@@ -1223,21 +1256,6 @@ except OSError as e:
     );
     assert_eq!(run.result.volumes[0].root, root);
     store.state.slow_puts.store(0, Ordering::Relaxed);
-
-    // A client that doesn't answer a request for URLs.
-    let impatient = limited(VolumeLimits {
-        sign_timeout: std::time::Duration::from_millis(300),
-        ..VolumeLimits::default()
-    })
-    .await;
-    let run = exchange(impatient.clone(), read(&root), &Signer::silent()).await;
-    assert_eq!(
-        run.result.error,
-        "volume /mnt/v could not be opened: object store: sign: the client took too long to \
-         answer"
-    );
-    let run = exchange(impatient, read(&root), &signer).await;
-    assert_eq!(stdout(&run.result), "50331648\n");
 }
 
 /// A client that goes away mid-run gets nothing stored: the volume is where
@@ -1246,14 +1264,13 @@ except OSError as e:
 async fn a_client_that_goes_away_leaves_the_volume_as_it_was() {
     let store = ObjectServer::start().await;
     let channel = start().await;
-    let signer = store.signer("t");
+    let s3 = || store.store("t");
     let made = exchange(
         channel.clone(),
         python(
             "open('/mnt/v/f', 'w').write('before')",
-            vec![volume("/mnt/v", &[], signed_urls())],
+            vec![volume("/mnt/v", &[], s3())],
         ),
-        &signer,
     )
     .await;
     let root = made.result.volumes[0].root.clone();
@@ -1271,9 +1288,8 @@ async fn a_client_that_goes_away_leaves_the_volume_as_it_was() {
             python(
                 "import time\nopen('/mnt/v/f', 'w').write('during')\nprint('wrote', flush=True)\n\
                  time.sleep(30)",
-                vec![volume("/mnt/v", &root, signed_urls())],
+                vec![volume("/mnt/v", &root, s3())],
             ),
-            &signer,
             "wrote",
         )
         .await;
@@ -1285,9 +1301,8 @@ async fn a_client_that_goes_away_leaves_the_volume_as_it_was() {
         channel,
         python(
             "print(open('/mnt/v/f').read())",
-            vec![volume("/mnt/v", &root, signed_urls())],
+            vec![volume("/mnt/v", &root, s3())],
         ),
-        &signer,
     )
     .await;
     assert_eq!(stdout(&after.result), "before\n");
@@ -1310,7 +1325,6 @@ async fn the_server_binary_serves_volumes() {
         "--max-volumes",
         "1",
     ];
-    let nobody = Signer::refusing();
     let keyed = |root: &[u8]| {
         let mut volume = volume("/mnt/home", root, server_store("tenant-1"));
         volume.cache_key = "tenant-1".to_string();
@@ -1330,7 +1344,6 @@ async fn the_server_binary_serves_volumes() {
             "open('/mnt/home/a.txt', 'w').write('from the binary')",
             keyed(&[]),
         ),
-        &nobody,
     )
     .await;
     stdout(&first.result);
@@ -1362,43 +1375,10 @@ async fn the_server_binary_serves_volumes() {
     let second = exchange(
         server.channel.clone(),
         python("print(open('/mnt/home/a.txt').read())", keyed(&left.root)),
-        &nobody,
     )
     .await;
     assert_eq!(stdout(&second.result), "from the binary\n");
     let stats = second.result.volumes[0].stats.unwrap();
     assert_eq!(stats.objects_fetched, 0, "{stats:?}");
     assert!(stats.cache_hits > 0, "{stats:?}");
-}
-
-/// A client that sends its request and nothing more can't sign: a volume
-/// that needs it does not open, and the run is over at once.
-#[tokio::test]
-async fn a_client_that_stops_sending_cannot_use_signed_urls() {
-    let store = ObjectServer::start().await;
-    let channel = start().await;
-    let made = exchange(
-        channel.clone(),
-        python(
-            "open('/mnt/v/f', 'w').write('x')",
-            vec![volume("/mnt/v", &[], signed_urls())],
-        ),
-        &store.signer("t"),
-    )
-    .await;
-    let root = made.result.volumes[0].root.clone();
-
-    let started = std::time::Instant::now();
-    let result = Client::new(channel)
-        .half_closed(python(
-            "print('ran')",
-            vec![volume("/mnt/v", &root, signed_urls())],
-        ))
-        .await;
-    assert!(!result.success && result.stdout.is_empty());
-    assert_eq!(
-        result.error,
-        "volume /mnt/v could not be opened: object store: sign: the client can no longer answer"
-    );
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }

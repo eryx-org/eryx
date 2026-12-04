@@ -53,13 +53,46 @@ pub enum VolumeError {
     UploadFailed(String),
 }
 
+/// A version kept in a store of its own that a volume's versions are made
+/// from, read-only: see [`VolumeOptions::layers`].
+#[derive(Clone)]
+pub struct Layer {
+    /// Where the layer's objects are.
+    pub objects: Arc<dyn ObjectStore>,
+    /// The layer's version.
+    pub root: Hash,
+    /// A local copy of the layer's objects, or none.
+    pub cache: Option<Arc<Cache>>,
+}
+
+impl std::fmt::Debug for Layer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Layer")
+            .field("root", &hex::encode(self.root))
+            .field("cache", &self.cache.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// How to open a volume.
 #[derive(Debug, Clone)]
 pub struct VolumeOptions {
     /// Refuse writes. Nothing is stored and `finish` returns no root.
     pub read_only: bool,
-    /// A local copy of objects, or none.
+    /// A local copy of the volume's own objects, or none.
     pub cache: Option<Arc<Cache>>,
+    /// Versions in other stores that the opened version is made from, such
+    /// as one every tenant's volume starts as. An object a layer's version
+    /// names is read from that layer's store (and its cache); every other
+    /// object is the volume's own, and so is everything a run stores. A
+    /// chunk a layer has is never stored again, so a version made from a
+    /// layer holds only what changed.
+    ///
+    /// An object is read from the first layer whose version names it, so a
+    /// layer made from another comes after it. Open a version with the
+    /// layers it was made with: the objects it has from them are nowhere
+    /// else. Used by [`Volume::open`] only.
+    pub layers: Vec<Layer>,
     /// Bytes of written chunks kept in memory before the oldest are uploaded
     /// (write-back). A chunk written again while it is here costs no upload.
     /// Default 256 MiB.
@@ -86,6 +119,7 @@ impl Default for VolumeOptions {
         Self {
             read_only: false,
             cache: None,
+            layers: Vec::new(),
             stage_bytes: 256 << 20,
             parallel: 32,
             readahead: 32,
@@ -176,11 +210,9 @@ pub struct Outcome {
     pub trace: Option<Trace>,
 }
 
-/// The object store with the local cache in front of it, counting what it is
-/// asked.
-struct Store {
-    objects: Arc<dyn ObjectStore>,
-    cache: Option<Arc<Cache>>,
+/// What a run asked of its stores, whichever store it was.
+#[derive(Default)]
+struct Counters {
     gets: AtomicU64,
     get_bytes: AtomicU64,
     puts: AtomicU64,
@@ -192,7 +224,7 @@ struct Store {
     requests: Option<Mutex<Vec<String>>>,
 }
 
-impl Store {
+impl Counters {
     /// Count a fetch that failed, and keep why if it is the first.
     fn get_failed(&self, why: impl FnOnce() -> String) {
         self.failed_gets.fetch_add(1, Ordering::Relaxed);
@@ -210,12 +242,26 @@ impl Store {
                 .push(line());
         }
     }
+}
 
+/// An object store with the local cache in front of it.
+struct Tier {
+    objects: Arc<dyn ObjectStore>,
+    cache: Option<Arc<Cache>>,
+    counters: Arc<Counters>,
+}
+
+impl Tier {
     /// The object from the local cache, if it is there and intact.
     async fn cached(&self, hash: &Hash) -> Option<Bytes> {
         let data = self.cache.as_ref()?.get(hash).await?;
-        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
         Some(data)
+    }
+
+    /// Whether the local cache believes it holds the object.
+    fn holds(&self, hash: &Hash) -> bool {
+        self.cache.as_ref().is_some_and(|c| c.contains(hash))
     }
 
     /// The object from the store, checked against its hash before anything
@@ -223,7 +269,8 @@ impl Store {
     async fn fetch(&self, wanted: &Hash) -> Result<Bytes, VolumeError> {
         let data = self.fetch_unchecked(wanted).await?;
         if hash(&data) != *wanted {
-            self.get_failed(|| VolumeError::Mismatch.to_string());
+            self.counters
+                .get_failed(|| VolumeError::Mismatch.to_string());
             return Err(VolumeError::Mismatch);
         }
         if let Some(cache) = &self.cache {
@@ -237,22 +284,23 @@ impl Store {
         let data = match self.objects.get(wanted).await {
             Ok(data) => data,
             Err(e) => {
-                self.get_failed(|| e.to_string());
+                self.counters.get_failed(|| e.to_string());
                 return Err(e);
             }
         };
-        self.gets.fetch_add(1, Ordering::Relaxed);
-        self.get_bytes
+        self.counters.gets.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .get_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
-        self.request(|| format!("GET {}", data.len()));
+        self.counters.request(|| format!("GET {}", data.len()));
         Ok(data)
     }
 }
 
-/// The store as the manifest code sees it: reads come from the cache when
+/// One store as the manifest code sees it: reads come from the cache when
 /// they can. As with any store, the caller checks what it gets.
 #[async_trait::async_trait]
-impl ObjectStore for Store {
+impl ObjectStore for Tier {
     async fn get(&self, wanted: &Hash) -> Result<Bytes, ObjectError> {
         if let Some(data) = self.cached(wanted).await {
             return Ok(data);
@@ -266,10 +314,11 @@ impl ObjectStore for Store {
 
     async fn put(&self, hash: &Hash, data: Bytes) -> Result<(), ObjectError> {
         self.objects.put(hash, data.clone()).await?;
-        self.puts.fetch_add(1, Ordering::Relaxed);
-        self.put_bytes
+        self.counters.puts.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .put_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
-        self.request(|| format!("PUT {}", data.len()));
+        self.counters.request(|| format!("PUT {}", data.len()));
         if let Some(cache) = &self.cache {
             cache.insert(hash, &data).await;
         }
@@ -349,6 +398,110 @@ impl Held {
             .collect();
         out.sort_unstable_by_key(|(index, _)| *index);
         out
+    }
+}
+
+/// The volume's own store and its layers': an object a layer's version
+/// names is read from that layer, and everything else from the volume's own
+/// store, which is where everything is written.
+struct Store {
+    own: Tier,
+    /// Each layer, with every object its version names.
+    layers: Vec<(Tier, HashSet<Hash>)>,
+    counters: Arc<Counters>,
+}
+
+impl Store {
+    /// The volume's own store, and no layers.
+    fn new(objects: Arc<dyn ObjectStore>, options: &VolumeOptions) -> Self {
+        let counters = Arc::new(Counters {
+            requests: options.trace.then(Mutex::default),
+            ..Counters::default()
+        });
+        Self {
+            own: Tier {
+                objects,
+                cache: options.cache.clone(),
+                counters: Arc::clone(&counters),
+            },
+            layers: Vec::new(),
+            counters,
+        }
+    }
+
+    /// The volume's own store and its layers, each layer's version read to
+    /// learn what it names.
+    async fn open(
+        objects: Arc<dyn ObjectStore>,
+        options: &VolumeOptions,
+    ) -> Result<Self, VolumeError> {
+        let mut store = Self::new(objects, options);
+        for layer in &options.layers {
+            let tier = Tier {
+                objects: Arc::clone(&layer.objects),
+                cache: layer.cache.clone(),
+                counters: Arc::clone(&store.counters),
+            };
+            let version = Manifest::load_within(&tier, &layer.root, options.max_geometry).await?;
+            let names = version.objects().collect();
+            store.layers.push((tier, names));
+        }
+        Ok(store)
+    }
+
+    /// Where the object is: the first layer whose version names it, or the
+    /// volume's own store.
+    fn tier(&self, hash: &Hash) -> &Tier {
+        self.layers
+            .iter()
+            .find(|(_, names)| names.contains(hash))
+            .map_or(&self.own, |(tier, _)| tier)
+    }
+
+    /// Whether a layer has the object.
+    fn in_layers(&self, hash: &Hash) -> bool {
+        self.layers.iter().any(|(_, names)| names.contains(hash))
+    }
+}
+
+/// The volume's stores as the manifest code sees them: each object is read
+/// where it is, and written to the volume's own store.
+#[async_trait::async_trait]
+impl ObjectStore for Store {
+    async fn get(&self, wanted: &Hash) -> Result<Bytes, ObjectError> {
+        self.tier(wanted).get(wanted).await
+    }
+
+    async fn put(&self, hash: &Hash, data: Bytes) -> Result<(), ObjectError> {
+        self.own.put(hash, data).await
+    }
+
+    async fn prepare(&self, access: Access, objects: &[ObjectRef]) -> Result<(), ObjectError> {
+        if access == Access::Put || self.layers.is_empty() {
+            return self.own.prepare(access, objects).await;
+        }
+        // Each store is asked about its own objects.
+        let mut own = Vec::new();
+        let mut layered = vec![Vec::new(); self.layers.len()];
+        for object in objects {
+            match self
+                .layers
+                .iter()
+                .position(|(_, names)| names.contains(&object.hash))
+            {
+                Some(i) => layered[i].push(*object),
+                None => own.push(*object),
+            }
+        }
+        if !own.is_empty() {
+            self.own.prepare(access, &own).await?;
+        }
+        for ((tier, _), objects) in self.layers.iter().zip(&layered) {
+            if !objects.is_empty() {
+                tier.prepare(access, objects).await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -550,55 +703,32 @@ impl Volume {
         geometry: Geometry,
         options: VolumeOptions,
     ) -> Self {
-        Self::new(objects, None, Manifest::empty(geometry), &options)
+        let store = Store::new(objects, &options);
+        Self::new(store, None, Manifest::empty(geometry), &options)
     }
 
-    /// The version whose manifest root is `root`.
+    /// The version whose manifest root is `root`, in `objects` or one of
+    /// [`VolumeOptions::layers`].
     ///
     /// # Errors
     ///
-    /// If the manifest can't be fetched or is not one.
+    /// If a manifest, the version's or a layer's, can't be fetched or is
+    /// not one.
     pub async fn open(
         objects: Arc<dyn ObjectStore>,
         root: Hash,
         options: VolumeOptions,
     ) -> Result<Self, VolumeError> {
-        let mut volume = Self::new(
-            objects,
-            Some(root),
-            Manifest::empty(Geometry {
-                chunk_max: 0,
-                chunk_count: 0,
-            }),
-            &options,
-        );
-        let base = Manifest::load_within(&*volume.store, &root, options.max_geometry).await?;
-        volume.geometry = base.geometry();
-        volume.current = base.clone();
-        volume.base = base;
+        let store = Store::open(objects, &options).await?;
+        let base = Manifest::load_within(&store, &root, options.max_geometry).await?;
+        let mut volume = Self::new(store, Some(root), base, &options);
         volume.warm(&options.hot).await;
         Ok(volume)
     }
 
-    fn new(
-        objects: Arc<dyn ObjectStore>,
-        base_root: Option<Hash>,
-        base: Manifest,
-        options: &VolumeOptions,
-    ) -> Self {
+    fn new(store: Store, base_root: Option<Hash>, base: Manifest, options: &VolumeOptions) -> Self {
         Self {
-            store: Arc::new(Store {
-                objects,
-                cache: options.cache.clone(),
-                gets: AtomicU64::new(0),
-                get_bytes: AtomicU64::new(0),
-                puts: AtomicU64::new(0),
-                put_bytes: AtomicU64::new(0),
-                cache_hits: AtomicU64::new(0),
-                failed_gets: AtomicU64::new(0),
-                failed_get: Mutex::default(),
-                requests: options.trace.then(Mutex::default),
-            }),
+            store: Arc::new(store),
             geometry: base.geometry(),
             read_only: options.read_only,
             base_root,
@@ -678,15 +808,17 @@ impl Volume {
         };
         self.stats.live_chunks = left.chunks().count() as u64;
         self.stats.chunks_read = self.read.len() as u64;
-        self.stats.object_gets = self.store.gets.load(Ordering::Relaxed);
-        self.stats.object_get_bytes = self.store.get_bytes.load(Ordering::Relaxed);
-        self.stats.object_puts = self.store.puts.load(Ordering::Relaxed);
-        self.stats.object_put_bytes = self.store.put_bytes.load(Ordering::Relaxed);
-        self.stats.cache_hits = self.store.cache_hits.load(Ordering::Relaxed);
-        self.stats.failed_gets = self.store.failed_gets.load(Ordering::Relaxed);
+        let counters = &self.store.counters;
+        self.stats.object_gets = counters.gets.load(Ordering::Relaxed);
+        self.stats.object_get_bytes = counters.get_bytes.load(Ordering::Relaxed);
+        self.stats.object_puts = counters.puts.load(Ordering::Relaxed);
+        self.stats.object_put_bytes = counters.put_bytes.load(Ordering::Relaxed);
+        self.stats.cache_hits = counters.cache_hits.load(Ordering::Relaxed);
+        self.stats.failed_gets = counters.failed_gets.load(Ordering::Relaxed);
         let trace = self.calls.take().map(|calls| {
             let mut requests = self
                 .store
+                .counters
                 .requests
                 .as_ref()
                 .map(|r| std::mem::take(&mut *r.lock().unwrap_or_else(|e| e.into_inner())))
@@ -696,6 +828,7 @@ impl Volume {
         });
         let failed_get = self
             .store
+            .counters
             .failed_get
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -724,31 +857,34 @@ impl Volume {
             .iter()
             .filter(|index| seen.insert(**index))
             .filter_map(|index| Some((*index, self.base.chunk(*index)?)))
-            .filter(|(_, h)| !self.store.cache.as_ref().is_some_and(|c| c.contains(h)))
+            .filter(|(_, h)| !self.store.tier(h).holds(h))
             .collect();
-        for (index, result) in self.fetch_many(&wanted).await {
-            if let (Ok(data), true) = (result, self.store.cache.is_none()) {
+        for (index, h, result) in self.fetch_many(&wanted).await {
+            if let (Ok(data), None) = (result, &self.store.tier(&h).cache) {
                 self.ahead.insert(index, data);
             }
         }
     }
 
-    /// Fetch several chunks from the store at once.
-    async fn fetch_many(&self, wanted: &[(u32, Hash)]) -> Vec<(u32, Result<Bytes, VolumeError>)> {
+    /// Fetch several chunks at once, each from the store it is in.
+    async fn fetch_many(
+        &self,
+        wanted: &[(u32, Hash)],
+    ) -> Vec<(u32, Hash, Result<Bytes, VolumeError>)> {
         if wanted.is_empty() {
             return Vec::new();
         }
         let objects: Vec<ObjectRef> = wanted.iter().map(|(_, h)| ObjectRef::to_get(*h)).collect();
-        if let Err(e) = self.store.objects.prepare(Access::Get, &objects).await {
+        if let Err(e) = self.store.prepare(Access::Get, &objects).await {
             let message = e.to_string();
             return wanted
                 .iter()
-                .map(|(i, _)| (*i, Err(ObjectError::Failed(message.clone()).into())))
+                .map(|(i, h)| (*i, *h, Err(ObjectError::Failed(message.clone()).into())))
                 .collect();
         }
         let store = &self.store;
         futures::stream::iter(wanted.iter().copied())
-            .map(|(index, h)| async move { (index, store.fetch(&h).await) })
+            .map(|(index, h)| async move { (index, h, store.tier(&h).fetch(&h).await) })
             .buffer_unordered(self.parallel)
             .collect()
             .await
@@ -767,7 +903,7 @@ impl Volume {
         for (index, data) in chunks {
             let h = hash(&data);
             self.current.set(index, Some(h));
-            if known.contains(&h) {
+            if known.contains(&h) || self.store.in_layers(&h) {
                 self.stats.object_puts_avoided += 1;
             } else if !self.uploads.sent.contains(&h) && !send.iter().any(|(s, _)| *s == h) {
                 send.push((h, data));
@@ -782,7 +918,7 @@ impl Volume {
             .iter()
             .map(|(h, data)| ObjectRef::to_put(*h, data))
             .collect();
-        if let Err(e) = self.store.objects.prepare(Access::Put, &objects).await {
+        if let Err(e) = self.store.prepare(Access::Put, &objects).await {
             self.uploads.state.fail(e.to_string());
             return;
         }
@@ -822,7 +958,7 @@ impl Device for Volume {
         if let Some(data) = self.ahead.held.remove(index) {
             return Ok(Some(data));
         }
-        if let Some(data) = self.store.cached(&wanted).await {
+        if let Some(data) = self.store.tier(&wanted).cached(&wanted).await {
             return Ok(Some(data));
         }
 
@@ -850,17 +986,17 @@ impl Device for Volume {
                 || self.stage.held.contains(next)
                 || self.ahead.held.contains(next)
                 || self.uploads.state.in_flight(&h).is_some()
-                || self.store.cache.as_ref().is_some_and(|c| c.contains(&h))
+                || self.store.tier(&h).holds(&h)
             {
                 continue;
             }
             batch.push((next, h));
         }
         let mut out = Err(DeviceError::Failed);
-        for (fetched, result) in self.fetch_many(&batch).await {
+        for (fetched, h, result) in self.fetch_many(&batch).await {
             if fetched == index {
                 out = result.map(Some).map_err(|_| DeviceError::Failed);
-            } else if let (Ok(data), true) = (result, self.store.cache.is_none()) {
+            } else if let (Ok(data), None) = (result, &self.store.tier(&h).cache) {
                 // What was fetched ahead is a guess: a failure there is not
                 // this call's.
                 self.ahead.insert(fetched, data);
@@ -1299,6 +1435,151 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.get(7).await.unwrap().unwrap(), chunk(1, 10));
         assert_eq!(reopened.get(9).await.unwrap().unwrap(), chunk(3, 10));
+    }
+
+    /// Options with `root`, kept in `objects`, as the one layer.
+    fn layered(
+        objects: &Arc<MemoryObjects>,
+        root: Hash,
+        cache: Option<Arc<Cache>>,
+    ) -> VolumeOptions {
+        VolumeOptions {
+            layers: vec![Layer {
+                objects: objects.clone(),
+                root,
+                cache,
+            }],
+            ..options()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_version_can_be_made_from_one_in_another_store() {
+        // A version that volumes start as, kept in a store of its own.
+        let base = Arc::new(MemoryObjects::new());
+        let chunks = [(1, chunk(1, 10)), (2, chunk(2, 10)), (1030, chunk(3, 10))];
+        let root = stored(&base, &chunks).await;
+        let (objects, puts) = (base.len(), base.puts());
+
+        // A volume opened from it, with a store of its own for what it
+        // changes.
+        let own = Arc::new(MemoryObjects::new());
+        let mut volume = Volume::open(own.clone(), root, layered(&base, root, None))
+            .await
+            .unwrap();
+        assert_eq!(volume.get(1).await.unwrap().unwrap(), chunk(1, 10));
+        volume.put(2, chunk(4, 10)).await.unwrap();
+        // Bytes the layer has, at another index, aren't stored again.
+        volume.put(5, chunk(3, 10)).await.unwrap();
+        volume.flush().await.unwrap();
+        let outcome = volume.finish().await.unwrap();
+        let fork = outcome.root.unwrap();
+        assert_eq!(outcome.stats.object_puts_avoided, 1);
+        // Nothing was read from the volume's store, or written to the
+        // layer's. The volume's holds the chunk that changed, the page it is
+        // on and the root; the page for index 1030 is still the layer's.
+        assert_eq!(own.gets(), 0);
+        assert_eq!((base.len(), base.puts()), (objects, puts));
+        assert_eq!(own.len(), 3);
+        assert!(own.contains(&fork) && own.contains(&hash(&chunk(4, 10))));
+
+        // The new version reads from both stores.
+        let mut reopened = Volume::open(own.clone(), fork, layered(&base, root, None))
+            .await
+            .unwrap();
+        for (index, data) in [
+            (1, chunk(1, 10)),
+            (2, chunk(4, 10)),
+            (5, chunk(3, 10)),
+            (1030, chunk(3, 10)),
+        ] {
+            assert_eq!(reopened.get(index).await.unwrap().unwrap(), data);
+        }
+        // And only with the layer: what it has is nowhere else.
+        assert!(matches!(
+            Volume::open(own.clone(), fork, options()).await,
+            Err(VolumeError::Object(ObjectError::NotFound))
+        ));
+        // The layer's version is as it was.
+        let mut unchanged = Volume::open(base.clone(), root, options()).await.unwrap();
+        assert_eq!(unchanged.get(2).await.unwrap().unwrap(), chunk(2, 10));
+    }
+
+    #[tokio::test]
+    async fn a_layer_made_from_another_comes_after_it() {
+        // One version, a second made from it in another store, and a volume
+        // made from the second.
+        let first = Arc::new(MemoryObjects::new());
+        let root_one = stored(&first, &[(1, chunk(1, 10))]).await;
+        let second = Arc::new(MemoryObjects::new());
+        let mut volume = Volume::open(second.clone(), root_one, layered(&first, root_one, None))
+            .await
+            .unwrap();
+        volume.put(2, chunk(2, 10)).await.unwrap();
+        volume.flush().await.unwrap();
+        let root_two = volume.finish().await.unwrap().root.unwrap();
+
+        let layer = |objects: &Arc<MemoryObjects>, root| Layer {
+            objects: objects.clone(),
+            root,
+            cache: None,
+        };
+        let own = Arc::new(MemoryObjects::new());
+        let in_order = VolumeOptions {
+            layers: vec![layer(&first, root_one), layer(&second, root_two)],
+            ..options()
+        };
+        let mut volume = Volume::open(own.clone(), root_two, in_order).await.unwrap();
+        assert_eq!(volume.get(1).await.unwrap().unwrap(), chunk(1, 10));
+        assert_eq!(volume.get(2).await.unwrap().unwrap(), chunk(2, 10));
+        assert_eq!(own.gets(), 0);
+
+        // The other way round, the second layer's version names the first
+        // one's chunk too, and it is looked for there.
+        let reversed = VolumeOptions {
+            layers: vec![layer(&second, root_two), layer(&first, root_one)],
+            ..options()
+        };
+        let mut volume = Volume::open(own.clone(), root_two, reversed).await.unwrap();
+        assert_eq!(volume.get(1).await, Err(DeviceError::Failed));
+    }
+
+    #[tokio::test]
+    async fn a_layer_has_a_cache_of_its_own() {
+        let base = Arc::new(MemoryObjects::new());
+        let root = stored(&base, &[(1, chunk(1, 10))]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path(), 1 << 20).unwrap();
+        let shared = Arc::new(cache.scope(b"the layer"));
+        let tenant = Arc::new(cache.scope(b"tenant-1"));
+        let with_caches = || VolumeOptions {
+            cache: Some(tenant.clone()),
+            readahead: 1,
+            ..layered(&base, root, Some(shared.clone()))
+        };
+
+        let own = Arc::new(MemoryObjects::new());
+        let mut volume = Volume::open(own.clone(), root, with_caches())
+            .await
+            .unwrap();
+        assert_eq!(volume.get(1).await.unwrap().unwrap(), chunk(1, 10));
+        volume.put(2, chunk(2, 10)).await.unwrap();
+        volume.flush().await.unwrap();
+        let fork = volume.finish().await.unwrap().root.unwrap();
+        // What came from the layer is in the layer's cache, and what the run
+        // stored is in the volume's.
+        let (read, written) = (hash(&chunk(1, 10)), hash(&chunk(2, 10)));
+        assert!(shared.contains(&read) && !tenant.contains(&read));
+        assert!(tenant.contains(&written) && !shared.contains(&written));
+
+        // The next run asks neither store for anything.
+        let gets = (base.gets(), own.gets());
+        let mut volume = Volume::open(own.clone(), fork, with_caches())
+            .await
+            .unwrap();
+        assert_eq!(volume.get(1).await.unwrap().unwrap(), chunk(1, 10));
+        assert_eq!(volume.get(2).await.unwrap().unwrap(), chunk(2, 10));
+        assert_eq!((base.gets(), own.gets()), gets);
     }
 
     #[tokio::test]

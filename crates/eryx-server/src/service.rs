@@ -936,18 +936,14 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             })
             .transpose()?;
         let volumes = mounts.as_deref().map(crate::mounts::Mounts::volumes);
-        // The volumes' URL requests share the stream too. `check` let no
-        // volume through on a server that doesn't serve them.
+        // `check` let no volume through on a server that doesn't serve them.
         let mut run_volumes = match &self.volumes {
             Some(service) if !volume_specs.is_empty() => Some(crate::volumes::Volumes::new(
                 volume_specs,
                 Arc::clone(service),
-                server_tx.downgrade(),
-                inbound_closed.clone(),
             )),
             _ => None,
         };
-        let volume_urls = run_volumes.as_ref().map(crate::volumes::Volumes::urls);
         // The client still sees the declared names: the wrapper strips the
         // namespace before a call reaches it.
         let cbs = if callback_namespace.is_empty() {
@@ -1029,15 +1025,6 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                         match &mounts_dispatch {
                             Some(mounts) => mounts.reply(resp),
                             None => tracing::debug!("fs_response for a request without mounts"),
-                        }
-                    } else if let Some(client_message::Message::VolumeUrlResponse(resp)) =
-                        msg.message
-                    {
-                        match &volume_urls {
-                            Some(urls) => urls.reply(resp),
-                            None => tracing::debug!(
-                                "volume_url_response for a request without volumes"
-                            ),
                         }
                     } else if let Some(client_message::Message::CallbackResponse(resp)) =
                         msg.message
