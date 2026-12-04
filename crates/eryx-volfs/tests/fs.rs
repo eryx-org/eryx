@@ -70,6 +70,25 @@ fn put(fs: &mut TestFs, path: &str, data: &[u8]) {
     );
 }
 
+/// Write to the end of the file at `path`, `piece` bytes at a time, until
+/// the volume has no room for another piece. Returns what was written.
+fn fill(fs: &mut TestFs, path: &str, seed: u64, piece: usize) -> Vec<u8> {
+    let mut written = Vec::new();
+    loop {
+        let data = noise(seed + written.len() as u64, piece);
+        match fs.write(ROOT, path.as_bytes(), written.len() as u64, &data, true) {
+            Ok(n) => {
+                assert_eq!(n, piece);
+                written.extend(data);
+            }
+            Err(e) => {
+                assert_eq!(e, Errno::NoSpace);
+                return written;
+            }
+        }
+    }
+}
+
 fn get(fs: &mut TestFs, path: &str) -> Vec<u8> {
     let size = fs.stat(ROOT, path.as_bytes(), true).unwrap().size as usize;
     let data = fs.read(ROOT, path.as_bytes(), 0, size + 10).unwrap();
@@ -880,12 +899,17 @@ fn a_full_volume_says_so_and_takes_writes_again_after_deletes() {
         chunk_count: 32,
     };
     let mut fs = format(small);
-    fs.create(ROOT, b"fill", 0o644, true, false).unwrap();
-    let data = noise(12, 1 << 20);
-    let written = fs.write(ROOT, b"fill", 0, &data, false).unwrap();
-    assert!(written > 100_000 && written < data.len(), "{written}");
-    assert_eq!(written % (16 * 1024), 0);
-    assert_eq!(get(&mut fs, "fill"), &data[..written]);
+    // More than fits is not written at all: not part of it, and no file.
+    assert_eq!(
+        fs.write(ROOT, b"fill", 0, &noise(12, 1 << 20), true),
+        Err(Errno::NoSpace)
+    );
+    assert_eq!(fs.stat(ROOT, b"fill", true), Err(Errno::NotFound));
+    // A chunk at a time, it fills up.
+    let data = fill(&mut fs, "fill", 12, 16 * 1024);
+    let written = data.len();
+    assert!(written > 100_000, "{written}");
+    assert_eq!(get(&mut fs, "fill"), data);
     // Nothing more fits, and saying so breaks nothing.
     assert_eq!(
         fs.write(ROOT, b"fill", written as u64, b"x", false),
@@ -895,7 +919,7 @@ fn a_full_volume_says_so_and_takes_writes_again_after_deletes() {
     assert_eq!(fs.usage().unwrap().free_chunks, 0);
     sound(&mut fs);
     let mut fs = remount(fs);
-    assert_eq!(get(&mut fs, "fill"), &data[..written]);
+    assert_eq!(get(&mut fs, "fill"), data);
 
     // An append that doesn't fit leaves the file as it was.
     fs.set_size(ROOT, b"fill", written as u64 - 1000).unwrap();
@@ -913,10 +937,9 @@ fn a_full_volume_says_so_and_takes_writes_again_after_deletes() {
     // Deleted, there is room again, until it is full again.
     fs.remove_file(ROOT, b"fill").unwrap();
     assert!(fs.usage().unwrap().free_chunks > 8);
-    fs.create(ROOT, b"again", 0o644, true, false).unwrap();
-    let again = fs.write(ROOT, b"again", 0, &data, false).unwrap();
-    assert!(again > 100_000 && again < data.len(), "{again}");
-    assert_eq!(get(&mut fs, "again"), &data[..again]);
+    let again = fill(&mut fs, "again", 14, 16 * 1024);
+    assert!(again.len() > 100_000, "{}", again.len());
+    assert_eq!(get(&mut fs, "again"), again);
     assert_eq!(fs.append(ROOT, b"again", b"x", false), Err(Errno::NoSpace));
     assert_eq!(fs.usage().unwrap().free_chunks, 0);
     sound(&mut fs);
@@ -941,21 +964,92 @@ fn a_full_volume_says_so_and_takes_writes_again_after_deletes() {
     }
     assert!(most.len() > 100_000);
     assert_eq!(get(&mut fs, "most"), most);
-    // A write there says how far it got: what was left of the pack.
-    let more = noise(15, 1000);
-    let room = fs
-        .write(ROOT, b"most", most.len() as u64, &more, false)
-        .unwrap();
-    assert!(room > 0 && room < 1000, "{room}");
-    most.extend(&more[..room]);
+    // Neither does a write there. What is left of the pack takes a byte at
+    // a time, to the last one.
+    assert_eq!(
+        fs.write(ROOT, b"most", most.len() as u64, &noise(15, 1000), false),
+        Err(Errno::NoSpace)
+    );
     assert_eq!(get(&mut fs, "most"), most);
+    let room = fill(&mut fs, "most-more", 16, 1).len();
+    assert!(room > 0 && room < 1000, "{room}");
     assert_eq!(
         fs.write(ROOT, b"most", most.len() as u64, b"x", false),
         Err(Errno::NoSpace)
     );
     sound(&mut fs);
     let mut fs = remount(fs);
+    assert_eq!(get(&mut fs, "most"), most);
     sound(&mut fs);
+}
+
+/// Writing over what a file holds needs room for the new bytes while the
+/// old are still there. Without it the write does nothing, and the old
+/// bytes stay.
+#[test]
+fn an_overwrite_the_volume_has_no_room_for_keeps_what_was_there() {
+    // 32 chunks of 16 KiB.
+    let small = Geometry {
+        chunk_max: 16 * 1024 + 1,
+        chunk_count: 32,
+    };
+    const CHUNK: usize = 16 * 1024;
+    let mut fs = format(small);
+    // Three chunks to write over, one to give back later, and then
+    // whatever else fits.
+    let old = noise(1, 3 * CHUNK);
+    put(&mut fs, "old", &old);
+    put(&mut fs, "spare", &noise(2, CHUNK));
+    let filled = fill(&mut fs, "fill", 3, CHUNK).len();
+    assert!(filled > 0, "{filled}");
+    assert_eq!(fs.usage().unwrap().free_chunks, 0);
+
+    // Full: not one byte can be written over, and none is lost for trying,
+    // in the middle of the file or across its end.
+    for (offset, len) in [
+        (0, 1),
+        (CHUNK as u64 + 7, 5000),
+        (3 * CHUNK as u64 - 10, 100),
+    ] {
+        assert_eq!(
+            fs.write(ROOT, b"old", offset, &noise(4, len), false),
+            Err(Errno::NoSpace)
+        );
+    }
+    assert_eq!(get(&mut fs, "old"), old);
+    sound(&mut fs);
+    // And what the next version of the volume holds is the same.
+    fs.sync().unwrap();
+    let mut fs = remount(fs);
+    assert_eq!(get(&mut fs, "old"), old);
+
+    // Room for one chunk: a write of two and a half over the file's start
+    // has no room either, and one of a chunk does.
+    fs.remove_file(ROOT, b"spare").unwrap();
+    assert_eq!(fs.usage().unwrap().free_chunks, 1);
+    let new = noise(5, 2 * CHUNK + CHUNK / 2);
+    assert_eq!(
+        fs.write(ROOT, b"old", 100, &new, false),
+        Err(Errno::NoSpace)
+    );
+    assert_eq!(get(&mut fs, "old"), old);
+    assert_eq!(fs.usage().unwrap().free_chunks, 1);
+    assert_eq!(fs.write(ROOT, b"old", 100, &new[..CHUNK], false), Ok(CHUNK));
+    let mut expected = old.clone();
+    expected[100..100 + CHUNK].copy_from_slice(&new[..CHUNK]);
+    assert_eq!(get(&mut fs, "old"), expected);
+    sound(&mut fs);
+    let mut fs = remount(fs);
+    assert_eq!(get(&mut fs, "old"), expected);
+    sound(&mut fs);
+
+    // The bytes that were replaced are dead now, in packs that still hold
+    // live ones: writing over the rest needs room the volume doesn't have.
+    assert_eq!(
+        fs.write(ROOT, b"old", 100 + CHUNK as u64, &new[CHUNK..], false),
+        Err(Errno::NoSpace)
+    );
+    assert_eq!(get(&mut fs, "old"), expected);
 }
 
 #[test]

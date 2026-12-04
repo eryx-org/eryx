@@ -176,6 +176,10 @@ impl wit::Guest for Guest {
             .map(|(a, made)| (attr(a), made))
     }
 
+    fn replace(base: Ino, path: String, room: u64) -> Result<(), wit::Errno> {
+        with(|fs| fs.replace(base, path.as_bytes(), room))
+    }
+
     fn set_size(base: Ino, path: String, size: u64) -> Result<(), wit::Errno> {
         with(|fs| fs.set_size(base, path.as_bytes(), size))
     }

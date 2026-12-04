@@ -135,8 +135,9 @@ interface filesystem {
   /// Up to `len` bytes of a file from `offset`: fewer at its end.
   read: func(base: u64, path: string, offset: u64, len: u32) -> result<list<u8>, errno>;
 
-  /// Write at `offset`, making the file if `create`. Returns how many bytes
-  /// were written, which is fewer than given if the volume filled up.
+  /// Write at `offset`, making the file if `create`: all of `data` or none
+  /// of it (`no-space`, with the file as it was). Returns how many bytes
+  /// that was.
   write: func(base: u64, path: string, offset: u64, data: list<u8>, create: bool) -> result<u32, errno>;
 
   /// Write at the end, all of `data` or none of it. Returns the new size.
@@ -146,6 +147,12 @@ interface filesystem {
   /// `exclusive`), emptying a file that is if `truncate`. Returns what is
   /// there, and whether it was made.
   create: func(base: u64, path: string, mode: u32, exclusive: bool, truncate: bool) -> result<tuple<attr, bool>, errno>;
+
+  /// Empty the file, making it if it isn't there, once `room` more bytes
+  /// of file data are known to fit beside what it holds: the first step of
+  /// writing its contents anew, all of them or none. `no-space`, with
+  /// nothing changed, if they don't fit.
+  replace: func(base: u64, path: string, room: u64) -> result<_, errno>;
 
   set-size: func(base: u64, path: string, size: u64) -> result<_, errno>;
 

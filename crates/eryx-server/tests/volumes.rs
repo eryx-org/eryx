@@ -1117,11 +1117,9 @@ print(open('/mnt/v/kept').read(), os.path.getsize('/mnt/v/big'))
         &signer,
     )
     .await;
-    // 32 chunks, less the few that hold the filesystem's own records.
-    let out = stdout(&run.result);
-    let size = out.strip_prefix("ENOSPC 24\nEIO\nfits ").map(str::trim);
-    let size: u64 = size.and_then(|size| size.parse().ok()).expect(&out);
-    assert!((24 * 65536..25 * 65536).contains(&size), "{out}");
+    // 32 chunks, less the few that hold the filesystem's own records. The
+    // write that didn't fit wrote nothing.
+    assert_eq!(stdout(&run.result), "ENOSPC 24\nEIO\nfits 1572864\n");
     let left = &run.result.volumes[0];
     assert!(left.changed && left.error.is_empty(), "{left:?}");
     let stats = left.stats.unwrap();

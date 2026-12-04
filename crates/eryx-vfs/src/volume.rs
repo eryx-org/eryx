@@ -365,11 +365,18 @@ impl<D: Device + 'static> Mounted<D> {
         .map(|(_, made)| made)
     }
 
+    /// Make `data` the file's whole contents: all of it, or the file is
+    /// left as it was. The volume needs room for the new contents while it
+    /// still holds the old ones.
     async fn write(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
-        self.create(path, false, true).await?;
         if data.is_empty() {
-            return Ok(());
+            return self.create(path, false, true).await.map(drop);
         }
+        // The guest empties the file only once it knows the new contents
+        // fit, and nothing else gets between that and the writes: this is
+        // one job.
+        let room = data.len() as u64;
+        call!(self, |fs, store| fs.call_replace(store, ROOT, path, room))?;
         self.write_at(path, 0, data).await
     }
 

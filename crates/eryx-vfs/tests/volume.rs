@@ -686,6 +686,64 @@ async fn an_operation_is_finished_even_if_nobody_waits_for_it() {
     assert!(!storage.exists("/data/g").await.unwrap());
 }
 
+/// A full volume says so and loses nothing for it: a write over part of a
+/// file leaves the file as it was, and so does a write of its whole
+/// contents, which needs room for the new ones beside the old.
+#[tokio::test]
+async fn a_write_a_full_volume_has_no_room_for_changes_nothing() {
+    // 32 chunks of 64 KiB: two megabytes, less the filesystem's own.
+    let small = Geometry {
+        chunk_max: 64 * 1024 + 1,
+        chunk_count: 32,
+    };
+    let storage = VolumeStorage::mount(guest(), MemoryDevice::new(small), "/data", formatting())
+        .await
+        .unwrap();
+    let full = |result: Result<(), VfsError>| {
+        assert!(
+            matches!(result, Err(VfsError::QuotaExceeded(_))),
+            "{result:?}"
+        );
+    };
+    let old = noise(1, 200_000);
+    storage.write("/data/f", &old).await.unwrap();
+    storage.write("/data/small", b"small").await.unwrap();
+    // Whole contents that fit beside the old ones replace them.
+    let next = noise(2, 150_000);
+    storage.write("/data/f", &next).await.unwrap();
+    assert_eq!(storage.read("/data/f").await.unwrap(), next);
+
+    // Fill what is left, a chunk at a time.
+    let mut filled = 0u64;
+    while storage
+        .write_at("/data/fill", filled, &noise(3, 65536))
+        .await
+        .is_ok()
+    {
+        filled += 65536;
+    }
+    assert!(filled > 1 << 20, "{filled}");
+    assert_eq!(storage.usage().await.unwrap().free_chunks, 0);
+
+    // Nothing more fits: not over what a file holds, not in place of it,
+    // and not in place of a file that isn't there, which is not made.
+    full(storage.write_at("/data/f", 10, &noise(4, 100_000)).await);
+    full(storage.write("/data/f", &noise(5, 150_000)).await);
+    full(storage.write("/data/small", &noise(6, 100_000)).await);
+    full(storage.write("/data/new", &noise(7, 100_000)).await);
+    assert_eq!(storage.read("/data/f").await.unwrap(), next);
+    assert_eq!(storage.read("/data/small").await.unwrap(), b"small");
+    assert!(!storage.exists("/data/new").await.unwrap());
+    sound(storage.check(true).await.unwrap());
+
+    // Emptying a file needs no room, and gives some back.
+    storage.write("/data/fill", &[]).await.unwrap();
+    storage.write("/data/f", &old).await.unwrap();
+    assert_eq!(storage.read("/data/f").await.unwrap(), old);
+    let device = storage.unmount().await.unwrap();
+    device.synced.unwrap();
+}
+
 #[tokio::test]
 async fn a_guest_is_held_to_its_memory() {
     let device = MemoryDevice::new(GEOMETRY);

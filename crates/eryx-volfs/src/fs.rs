@@ -762,12 +762,15 @@ impl<D: Chunks + Send + 'static> Fs<D> {
     }
 
     /// Write `data` to the file at `path`, at `offset`, making the file if
-    /// `create`. Returns how many bytes were written: fewer than given if
-    /// the volume filled up part-way.
+    /// `create`: all of it or none. Returns how many bytes that was.
+    ///
+    /// Bytes written over what the file holds need room of their own: the
+    /// old ones stay where they are until the new ones are all in place.
     ///
     /// # Errors
     ///
-    /// [`Errno::NoSpace`] if nothing could be written.
+    /// [`Errno::NoSpace`] if the volume has no room for all of `data`. Then
+    /// the file is left as it was, or not made.
     pub fn write(
         &mut self,
         base: Ino,
@@ -783,8 +786,12 @@ impl<D: Chunks + Send + 'static> Fs<D> {
             return Ok(0);
         }
         self.change(matches!(file, Place::Missing(_)), |c| {
+            if !c.fits(data.len())? {
+                return Err(Errno::NoSpace);
+            }
             let ino = c.file(file)?;
-            c.write(ino, Some(offset), data).map(|(written, _)| written)
+            c.write(ino, Some(offset), data)?;
+            Ok(data.len())
         })
     }
 
@@ -817,13 +824,29 @@ impl<D: Chunks + Send + 'static> Fs<D> {
                 return Err(Errno::NoSpace);
             }
             let ino = c.file(file)?;
-            let (written, size) = c.write(ino, None, data)?;
-            if written < data.len() {
-                // The database grew into the room there was.
-                c.truncate(ino, before)?;
+            c.write(ino, None, data)
+        })
+    }
+
+    /// Empty the file at `path`, making it if it isn't there, once `room`
+    /// more bytes of file data are known to fit: the first step of writing
+    /// a file's contents anew, all of them or none. The room is looked for
+    /// while what the file holds is still there, so a volume too full for
+    /// the new contents keeps the old.
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::NoSpace`] if `room` bytes don't fit. Then nothing changed.
+    pub fn replace(&mut self, base: Ino, path: &[u8], room: u64) -> Result<()> {
+        self.writable()?;
+        let room = usize::try_from(room).map_err(|_| Errno::NoSpace)?;
+        let file = reading!(self, |t| t.file_to_write(base, path, true))?;
+        self.change(matches!(file, Place::Missing(_)), |c| {
+            if !c.fits(room)? {
                 return Err(Errno::NoSpace);
             }
-            Ok(size)
+            let ino = c.file(file)?;
+            c.truncate(ino, 0)
         })
     }
 
@@ -1670,27 +1693,65 @@ impl<'a, D: Chunks> Change<'a, D> {
         self.packs.current.as_mut().ok_or(Errno::Io)
     }
 
-    /// Write `data` to the file `ino` at `offset`, or at its end. Returns
-    /// how many bytes were written, which is fewer than given if the volume
-    /// filled up, and the file's size.
-    fn write(&mut self, ino: Ino, offset: Option<u64>, data: &[u8]) -> Result<(usize, u64)> {
+    /// Bytes that were put in packs for a write that could not be finished
+    /// are given back: nothing refers to them.
+    fn unplace(&mut self, placed: &[(u32, u32, u32)]) -> Result<()> {
+        for &(chunk, start, len) in placed.iter().rev() {
+            let current = self.packs.current.as_mut().filter(|current| {
+                current.chunk == chunk && current.data.len() == (start + len) as usize
+            });
+            let Some(current) = current else {
+                // In a pack that was filled and stored since: they stay in
+                // it, unused, and the pack goes if it holds nothing else.
+                self.unuse(chunk, len)?;
+                continue;
+            };
+            // Still the end of the pack being filled: its room is there
+            // again.
+            current.data.truncate(start as usize);
+            let (used, live) = self
+                .pack_rows
+                .get(chunk)
+                .map_err(io)?
+                .ok_or(Errno::Io)?
+                .value();
+            let row = (
+                used.checked_sub(len).ok_or(Errno::Io)?,
+                live.checked_sub(len).ok_or(Errno::Io)?,
+            );
+            self.pack_rows.insert(chunk, row).map_err(io)?;
+        }
+        Ok(())
+    }
+
+    /// Write all of `data` to the file `ino` at `offset`, or at its end.
+    /// Returns the file's size.
+    ///
+    /// What the file had where the bytes go is replaced once they are all
+    /// in place. If the volume fills up before that ([`Errno::NoSpace`]),
+    /// the file is as it was.
+    fn write(&mut self, ino: Ino, offset: Option<u64>, data: &[u8]) -> Result<u64> {
         let mut inode = self.t.inode(ino)?;
         let offset = offset.unwrap_or(inode.size);
         let end = offset.checked_add(data.len() as u64).ok_or(Errno::TooBig)?;
         if data.is_empty() {
-            return Ok((0, inode.size));
+            return Ok(inode.size);
         }
-        if offset < inode.size {
-            // What was there is replaced, not overwritten: its bytes stay in
-            // their pack, unused.
-            self.punch(ino, offset, end)?;
-        }
+
+        // The bytes go into packs first: (chunk, start, length) of each run
+        // of them, in the file's order. Nothing refers to them yet.
+        let mut placed: Vec<(u32, u32, u32)> = Vec::new();
         let mut written = 0;
         let size = self.packs.slot_bytes;
         while written < data.len() {
             let pack = match self.open_pack() {
                 Ok(pack) => pack,
-                Err(Errno::NoSpace) if written > 0 => break,
+                Err(Errno::NoSpace) => {
+                    // Callers look for room first, but the database may
+                    // have grown into it since.
+                    self.unplace(&placed)?;
+                    return Err(Errno::NoSpace);
+                }
                 Err(e) => return Err(e),
             };
             let (chunk, start) = (pack.chunk, pack.data.len() as u32);
@@ -1706,8 +1767,23 @@ impl<'a, D: Chunks> Change<'a, D> {
             self.pack_rows
                 .insert(chunk, (used + n as u32, live + n as u32))
                 .map_err(io)?;
+            match placed.last_mut() {
+                Some((last, from, len)) if *last == chunk && *from + *len == start => {
+                    *len += n as u32;
+                }
+                _ => placed.push((chunk, start, n as u32)),
+            }
+            written += n;
+        }
 
-            let at = offset + written as u64;
+        // Then they take the place of what the file had there. The packs
+        // that held it count the new bytes already, so none of them is
+        // given up for being empty while it holds them.
+        if offset < inode.size {
+            self.punch(ino, offset, end)?;
+        }
+        let mut at = offset;
+        for (chunk, start, len) in placed {
             let extent = match self.packs.last {
                 // Carrying on where the last write stopped, in the file and
                 // in the pack: one longer extent, not two.
@@ -1718,7 +1794,7 @@ impl<'a, D: Chunks> Change<'a, D> {
                         && extent.start + extent.len == start =>
                 {
                     Extent {
-                        len: extent.len + n as u32,
+                        len: extent.len + len,
                         ..extent
                     }
                 }
@@ -1726,7 +1802,7 @@ impl<'a, D: Chunks> Change<'a, D> {
                     offset: at,
                     chunk,
                     start,
-                    len: n as u32,
+                    len,
                 },
             };
             self.t
@@ -1737,12 +1813,72 @@ impl<'a, D: Chunks> Change<'a, D> {
                 )
                 .map_err(io)?;
             self.packs.last = Some(Last { ino, extent });
-            written += n;
+            at += u64::from(len);
         }
-        inode.size = inode.size.max(offset + written as u64);
+        inode.size = inode.size.max(end);
         inode.modified = self.now;
         inode.changed = self.now;
         self.put(ino, &inode)?;
-        Ok((written, inode.size))
+        Ok(inode.size)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::device::{Geometry, MemoryChunks};
+
+    /// Callers look for room before they write, but the room can go while
+    /// the write is under way. A write that runs out part-way gives back
+    /// what it had put in packs: the file is as it was, and so is the room.
+    #[test]
+    fn a_write_that_runs_out_part_way_gives_back_what_it_placed() {
+        const CHUNK: usize = 16 * 1024;
+        let geometry = Geometry {
+            chunk_max: CHUNK as u32 + 1,
+            chunk_count: 32,
+        };
+        let options = Options {
+            format: true,
+            ..Options::default()
+        };
+        let mut fs = Fs::mount(MemoryChunks::new(geometry), options, || 1).unwrap();
+        // A chunk and a bit, so that the pack being filled holds some of it.
+        let old = vec![7u8; CHUNK + 3000];
+        fs.write(ROOT, b"old", 0, &old, true).unwrap();
+        let before = fs.usage().unwrap();
+
+        // Over the file's middle and far past its end, and far more than
+        // there is room for, without having looked.
+        let too_much = vec![9u8; 1 << 20];
+        let result = fs.change(false, |c| {
+            let (ino, _) = c.t.walk(ROOT, b"old", true)?.found()?;
+            c.write(ino, Some(100), &too_much)
+        });
+        assert_eq!(result, Err(Errno::NoSpace));
+
+        assert_eq!(fs.read(ROOT, b"old", 0, 1 << 20).unwrap(), old);
+        let after = fs.usage().unwrap();
+        assert_eq!(
+            (after.free_chunks, after.live_bytes, after.pack_chunks),
+            (before.free_chunks, before.live_bytes, before.pack_chunks)
+        );
+        // The pack that was being filled was stored full of them on the
+        // way: those stay in it, unused.
+        assert_eq!(after.dead_bytes, (CHUNK - 3000) as u64);
+        assert_eq!(fs.check(true).unwrap(), Vec::<String>::new());
+
+        // The room that is left takes a write that fits, and the volume it
+        // is all stored on holds the same.
+        let fits = vec![5u8; 5 * CHUNK];
+        assert_eq!(fs.write(ROOT, b"old", 100, &fits, false), Ok(fits.len()));
+        let mut expected = old.clone();
+        expected.resize(100 + fits.len(), 0);
+        expected[100..].copy_from_slice(&fits);
+        let device = fs.unmount().unwrap();
+        let mut fs = Fs::mount(device, Options::default(), || 2).unwrap();
+        assert_eq!(fs.read(ROOT, b"old", 0, 1 << 20).unwrap(), expected);
+        assert_eq!(fs.check(true).unwrap(), Vec::<String>::new());
     }
 }
