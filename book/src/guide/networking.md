@@ -381,6 +381,64 @@ server whose ruled name matters.
 The JavaScript package doesn't parse requests, so it refuses `httpRules`
 rather than ignoring them.
 
+## Egress Through a Proxy
+
+Instead of deciding itself what the code may reach, a sandbox can hand every
+request to an HTTP proxy that does, such as one shared with other sandboxing
+systems so they have a single policy. With `NetConfig::with_egress_proxy`, the
+code's TLS still ends on the host (the guest's own, and its shell commands'
+through the child proxy), but the host connects to the proxy instead of to the
+host the code named, one connection for each of the code's, and sends each
+request there in absolute-form, with the proxy's `Proxy-Authorization`:
+
+```text
+GET https://api.example.com/path?q=1 HTTP/1.1
+Host: api.example.com
+Proxy-Authorization: Bearer <token>
+```
+
+The scheme, host and port are the connection's, whatever the request said,
+and so is the `Host` header, the code's own replaced. The host is spelled one
+way (lowercase, no trailing dot, an address in its canonical form). Any
+`Proxy-Authorization` the code sends is dropped, and it
+never sees the proxy's. Names aren't resolved or checked on the host: the
+proxy does both, and its responses (its refusals included) reach the code as
+the host's.
+
+<!-- langtabs-start -->
+```rust,no_run
+# extern crate eryx;
+use eryx::{EgressProxy, NetConfig, Sandbox};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let proxy = EgressProxy::new("https://egress.internal:8443")?
+        .with_authorization("Bearer <token>");
+    let _sandbox = Sandbox::embedded()
+        .with_network(NetConfig::default().with_egress_proxy(proxy))
+        .build()?;
+    Ok(())
+}
+```
+<!-- langtabs-end -->
+
+The proxy is reached over TLS for an `https://` URL, verified against the
+system roots and any added with `EgressProxy::with_root_cert` or
+`with_root_certs_pem`, and over plain TCP for `http://` (for one on the same
+host, say).
+
+Only what the proxy can read goes out: HTTP/1.1 requests naming the host they
+were sent to. Other protocols (a database's, say), HTTP/2, and `CONNECT` and
+`Upgrade` requests (WebSockets) are refused, and so are a shell command's
+blind tunnels.
+
+The proxy is the whole policy, so nothing that would be a second one goes
+with it: the config refuses allowed or blocked hosts and networks (other than
+the defaults), internal hosts, a resolver, root certificates for the hosts,
+plaintext secrets and method and path rules, and the sandbox refuses
+[secrets](./secrets.md) and credentials (the proxy substitutes its own: give
+the code its placeholders, as ordinary environment variables) and a narrowed
+child network. The limits still apply: connections, bytes and timeouts.
+
 ## Permissive Configuration
 
 For testing or trusted environments, use permissive mode:

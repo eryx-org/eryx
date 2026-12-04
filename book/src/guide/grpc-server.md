@@ -68,6 +68,8 @@ Every flag also has an environment variable, so the server is easy to configure 
 | `--max-mount-write-bytes` | `ERYX_MAX_MOUNT_WRITE_BYTES` | `67108864` (64 MiB) | Most host memory one execution's changes to its [writable mounts](#writable-mounts) may hold, all together; past it, writes fail with `ENOSPC`. A mount's `max_write_bytes` can lower it for that mount. |
 | `--max-mount-access-entries` | `ERYX_MAX_MOUNT_ACCESS_ENTRIES` | `10000` | Most paths one execution [reports as used](#reporting-what-the-code-used) on its mounts, all together; past it, the report is marked truncated. |
 | `--allow-plaintext-secrets` | `ERYX_ALLOW_PLAINTEXT_SECRETS` | *(off)* | Let requests set `network_config.allow_plaintext_secrets`, which sends real secret values over unencrypted connections. Off by default: such requests are rejected with `INVALID_ARGUMENT`, so secrets are only substituted over TLS. See [Plain HTTP](./secrets.md#plain-http). |
+| `--egress-proxy` | `ERYX_EGRESS_PROXY` | *(off)* | Send every request's network through this HTTP proxy (`http://host:port` or `https://host:port`), which decides what it may reach: see [Egress through a proxy](#egress-through-a-proxy). Not with `--shell-command-tunnels`. |
+| `--egress-proxy-ca` | `ERYX_EGRESS_PROXY_CA` | *(none)* | PEM CA certificates to trust for an `https://` `--egress-proxy`, besides the system roots. |
 | `--shell-command` | `ERYX_SHELL_COMMANDS` (`;`-separated) | *(none)* | A shell command, `NAME[,NAME...]=PATH[@sha256:<hex>]`: a `.wasm` or `.cwasm` file, the `.wasm` optionally pinned to its digest. Repeatable; empty entries and an empty variable mean none. See [Commands from a registry](#commands-from-a-registry) and [External Commands](./sandboxes.md#external-commands). |
 | `--shell-command-tunnels` | `ERYX_SHELL_COMMAND_TUNNELS` (`,`-separated) | *(none)* | Let a `--shell-command` name open blind `CONNECT` tunnels through the child proxy (no secret substitution, no HTTP rules). A request can turn it off (`commands`), not on. |
 | `--shell-command-spawn` | `ERYX_SHELL_COMMAND_SPAWN` (`,`-separated) | *(none)* | Let a `--shell-command` name run commands itself, as git runs `git`. A request can turn it off (`commands`), not on. |
@@ -184,7 +186,7 @@ If the client disconnects, the server cancels the in-flight execution, including
 
 ### What a server supports
 
-An older server ignores fields it doesn't know without an error, so a client that relies on one checks for it. `GetInfo` returns the server's `version` (for logs) and its `capabilities`: mount access reports (`report_access`), write budgets (`max_write_bytes`), nested listings, header injections, redirect redaction (a credentialed request's redirect elsewhere loses its `Location`), and `working_dir`. A server older than `GetInfo` answers `UNIMPLEMENTED` and supports none of them. Every `ExecuteResult` lists the same `capabilities`, from the server that ran the code: behind a load balancer that may not be the one `GetInfo` asked, so check the result before applying a run's changes.
+An older server ignores fields it doesn't know without an error, so a client that relies on one checks for it. `GetInfo` returns the server's `version` (for logs) and its `capabilities`: mount access reports (`report_access`), write budgets (`max_write_bytes`), nested listings, header injections, redirect redaction (a credentialed request's redirect elsewhere loses its `Location`), and `working_dir`. A server older than `GetInfo` answers `UNIMPLEMENTED` and supports none of them. `CAPABILITY_EGRESS_PROXY` means it knows `network_config.proxy_authorization` (see [Egress through a proxy](#egress-through-a-proxy)); an older server ignores the field. Every `ExecuteResult` lists the same `capabilities`, from the server that ran the code: behind a load balancer that may not be the one `GetInfo` asked, so check the result before applying a run's changes.
 
 ## Configuring a request
 
@@ -425,7 +427,17 @@ eryx-server --tls-cert server.pem --tls-key server.key
 eryx-server --tls-cert server.pem --tls-key server.key --tls-client-ca clients-ca.pem
 ```
 
-This matters for [secrets](./secrets.md): a `SecretConfig.value` is transmitted in plaintext within the gRPC message, so the connection must be secured (TLS, mTLS, or a trusted local transport) to protect it in transit.
+This matters for [secrets](./secrets.md): a `SecretConfig.value` is transmitted in plaintext within the gRPC message, so the connection must be secured (TLS, mTLS, or a trusted local transport) to protect it in transit. The same goes for a `network_config.proxy_authorization`.
+
+## Egress through a proxy
+
+A server started with `--egress-proxy` sends every request's network through that HTTP proxy instead of to the hosts the code names, and the proxy decides what each request may reach: one policy, shared with whatever else uses the proxy. The code's TLS still ends on the server (the guest's own, and its shell commands' through the child proxy); each HTTP/1.1 request then goes to the proxy in absolute-form (`GET https://api.example.com/path HTTP/1.1`), with the request's `network_config.proxy_authorization` as its `Proxy-Authorization` (e.g. `Bearer <token>`, minted by the client for the proxy). The code never sees it, and any `Proxy-Authorization` the code sends is dropped. See [Egress Through a Proxy](./networking.md#egress-through-a-proxy) for what goes out.
+
+```bash
+eryx-server --egress-proxy https://egress.internal:8443 --egress-proxy-ca egress-ca.pem
+```
+
+Such a server takes no other network policy: a request's `network_config` may set `max_connections`, `connect_timeout_ms`, `io_timeout_ms`, `child_network` (`MODE_NONE` or `MODE_INHERIT`) and `proxy_authorization`, and anything else (allowed or blocked hosts and networks, `internal_hosts`, `allow_plaintext_secrets`, `http_rules`, `header_injections`), `secrets` (the proxy substitutes its own: pass its placeholders in `env`), and a narrowed network for children or a command are `INVALID_ARGUMENT`. A request without `proxy_authorization` still goes through the proxy, without one. A server without `--egress-proxy` rejects `proxy_authorization` with `INVALID_ARGUMENT`.
 
 ## Observability
 

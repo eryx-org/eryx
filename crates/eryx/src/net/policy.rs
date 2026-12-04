@@ -21,7 +21,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -35,6 +37,7 @@ use tokio_rustls::client::TlsStream;
 
 use super::count::{self, Denial, refuse};
 use super::credential::Credential;
+use super::egress::{self, Egress, Forward};
 use super::response::{self, CARRY_GRACE, CLOSED, RequestKind, SentRequest, UNSOLICITED};
 use super::{
     Body, IpNet, MAX_HEADER_LEN, NetConfig, TcpError, TlsError, embedded_ipv4, find_header_end,
@@ -54,6 +57,10 @@ pub(crate) struct NetPolicy {
     /// The policy this one narrows (see [`NetPolicy::narrowed`]): every check
     /// must pass it too.
     parent: Option<Arc<NetPolicy>>,
+    /// The proxy every connection goes to instead of its host, which decides
+    /// what it may reach (see [`NetConfig::with_egress_proxy`]). This policy
+    /// then checks nothing but that a host can be named in a URL.
+    egress: Option<Arc<Egress>>,
 }
 
 impl NetPolicy {
@@ -84,11 +91,21 @@ impl NetPolicy {
             .with_root_certificates(root_store)
             .with_no_client_auth();
 
+        let egress = match &config.egress_proxy {
+            Some(proxy) => {
+                if !secrets.is_empty() {
+                    return Err(EGRESS_SECRETS.into());
+                }
+                Some(Arc::new(Egress::new(proxy)?))
+            }
+            None => None,
+        };
         Ok(Self {
             config,
             secrets,
             tls_config: Arc::new(tls_config),
             parent: None,
+            egress,
         })
     }
 
@@ -106,12 +123,25 @@ impl NetPolicy {
     /// Fails, as [`NetConfig::validate`] does, if `config` is invalid.
     pub(crate) fn narrowed(self: &Arc<Self>, config: NetConfig) -> Result<Self, String> {
         config.validate()?;
+        // Narrowing would be a second policy, next to the proxy's.
+        if self.egress.is_some() {
+            return Err(EGRESS_NARROWED.into());
+        }
+        if config.egress_proxy.is_some() {
+            return Err("a narrowed network can't have an egress proxy of its own".into());
+        }
         Ok(Self {
             config,
             secrets: self.secrets.clone(),
             tls_config: Arc::clone(&self.tls_config),
             parent: Some(Arc::clone(self)),
+            egress: None,
         })
+    }
+
+    /// Whether connections go to an egress proxy instead of their hosts.
+    pub(crate) fn is_proxied(&self) -> bool {
+        self.egress.is_some()
     }
 
     /// The outermost policy, which owns the secrets' settings.
@@ -171,6 +201,13 @@ impl NetPolicy {
     /// Passing doesn't make a host reachable: [`NetPolicy::connect`] checks
     /// it again, along with the addresses it resolves to.
     pub(crate) fn check_host(&self, host: &str, port: u16) -> Result<(), TcpError> {
+        // The proxy checks hosts; it can only be sent one a URL can name.
+        if self.egress.is_some() {
+            return match egress::destination_authority(host, port, 0) {
+                Some(_) => Ok(()),
+                None => Err(TcpError::HostNotFound),
+            };
+        }
         // Check blocked first (always enforced).
         for pattern in &self.config.blocked_hosts {
             if host_matches_pattern(host, port, pattern) {
@@ -297,6 +334,13 @@ impl NetPolicy {
         timeout: Duration,
     ) -> Result<CheckedTcp, TcpError> {
         self.check_host(host, port)?;
+        // The proxy resolves the host, if its policy lets the request go.
+        if let Some(egress) = &self.egress {
+            return Ok(CheckedTcp {
+                stream: egress.dial(timeout).await?,
+                host: host.to_string(),
+            });
+        }
         let addrs = tokio::time::timeout(timeout, self.resolve_allowed(host, port))
             .await
             .map_err(|_| TcpError::TimedOut)??;
@@ -312,7 +356,7 @@ impl NetPolicy {
                 _ => TcpError::IoError(e.to_string()),
             })?;
         Ok(CheckedTcp {
-            stream,
+            stream: Wire::Tcp(stream),
             host: host.to_string(),
         })
     }
@@ -321,14 +365,21 @@ impl NetPolicy {
     ///
     /// The certificate is checked against `server_name`, and secrets against
     /// the host `tcp` was connected to, so the two must be the same host.
+    ///
+    /// Through an egress proxy there's no handshake here: the connection's
+    /// requests go to the proxy as `https://` URLs, and the proxy makes the
+    /// TLS connection to their host and verifies it.
     pub(crate) async fn tls_connect(
         &self,
         tcp: CheckedTcp,
         server_name: &str,
         timeout: Duration,
-    ) -> Result<TlsStream<TcpStream>, TlsError> {
+    ) -> Result<Wire, TlsError> {
         let connected = self.tls_connect_uncounted(tcp, server_name, timeout).await;
-        count::handshaken(&connected);
+        // Through an egress proxy there was no handshake to count.
+        if self.egress.is_none() {
+            count::handshaken(&connected);
+        }
         connected
     }
 
@@ -337,14 +388,22 @@ impl NetPolicy {
         tcp: CheckedTcp,
         server_name: &str,
         timeout: Duration,
-    ) -> Result<TlsStream<TcpStream>, TlsError> {
-        let CheckedTcp { stream: tcp, host } = tcp;
+    ) -> Result<Wire, TlsError> {
+        let CheckedTcp { stream, host } = tcp;
         if !same_host(&host, server_name) {
             return Err(TlsError::Tcp(refuse(
                 Denial::TlsNameMismatch,
                 format!("TLS hostname '{server_name}' does not match the connected host"),
             )));
         }
+        if self.egress.is_some() {
+            return Ok(stream);
+        }
+        let Wire::Tcp(tcp) = stream else {
+            return Err(TlsError::HandshakeFailed(
+                "the connection is already TLS".into(),
+            ));
+        };
 
         let connector = TlsConnector::from(self.tls_config.clone());
         let name: ServerName<'static> = server_name
@@ -355,6 +414,7 @@ impl NetPolicy {
         tokio::time::timeout(timeout, connector.connect(name, tcp))
             .await
             .map_err(|_| TlsError::Tcp(TcpError::TimedOut))?
+            .map(|tls| Wire::Tls(Box::new(tls)))
             .map_err(|e| TlsError::HandshakeFailed(e.to_string()))
     }
 
@@ -369,7 +429,7 @@ impl NetPolicy {
     /// all: with no secrets to substitute and no HTTP rules, its bytes can
     /// be sent as written.
     pub(crate) fn frames_requests(&self, over_tls: bool) -> bool {
-        self.any_http_rules() || self.substitutes_secrets(over_tls)
+        self.egress.is_some() || self.any_http_rules() || self.substitutes_secrets(over_tls)
     }
 
     /// A framer for the requests written to a connection to `host` on
@@ -380,6 +440,10 @@ impl NetPolicy {
         port: u16,
         over_tls: bool,
     ) -> RequestFramer {
+        let forward = self
+            .egress
+            .as_ref()
+            .map(|egress| egress.forward(host, port, over_tls));
         RequestFramer {
             policy: Arc::clone(self),
             host: host.to_string(),
@@ -387,8 +451,10 @@ impl NetPolicy {
             over_tls,
             credentials: Vec::new(),
             substitute: self.substitutes_secrets(over_tls),
-            http_only: false,
+            // The proxy gets nothing it can't read as a request.
+            http_only: forward.is_some(),
             authority: String::new(),
+            forward,
             state: Arc::default(),
         }
     }
@@ -690,21 +756,30 @@ impl NetPolicy {
     }
 }
 
+/// What the secrets' refusal through an egress proxy says.
+const EGRESS_SECRETS: &str =
+    "secrets can't be substituted through an egress proxy: the proxy substitutes its own";
+
+/// What narrowing a network sent through an egress proxy says.
+const EGRESS_NARROWED: &str =
+    "a network sent through an egress proxy can't be narrowed: the proxy decides what it may reach";
+
 /// A TCP connection [`NetPolicy::connect`] made, with the host it checked,
 /// which [`NetPolicy::tls_connect`] binds the TLS server name to.
 #[derive(Debug)]
 pub(crate) struct CheckedTcp {
-    stream: TcpStream,
+    /// To the host, or to the egress proxy (over TLS, for an `https://` one).
+    stream: Wire,
     host: String,
 }
 
 impl CheckedTcp {
-    pub(crate) fn stream(&mut self) -> &mut TcpStream {
+    pub(crate) fn stream(&mut self) -> &mut Wire {
         &mut self.stream
     }
 
     /// The stream, for a caller done with the checked host.
-    pub(crate) fn into_stream(self) -> TcpStream {
+    pub(crate) fn into_stream(self) -> Wire {
         self.stream
     }
 
@@ -712,8 +787,56 @@ impl CheckedTcp {
     #[cfg(test)]
     pub(super) fn unchecked(stream: TcpStream, host: &str) -> Self {
         Self {
-            stream,
+            stream: Wire::Tcp(stream),
             host: host.to_string(),
+        }
+    }
+}
+
+/// A connection's bytes on the wire: plain TCP, or TLS over it (the code's,
+/// made by [`NetPolicy::tls_connect`], or the host's own to an egress proxy).
+#[derive(Debug)]
+pub(crate) enum Wire {
+    Tcp(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl tokio::io::AsyncRead for Wire {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for Wire {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -776,6 +899,9 @@ pub(crate) struct RequestFramer {
     /// For the child proxy, the `host[:port]` the connection was made to,
     /// for requests forwarded with no `Host` header.
     authority: String,
+    /// How requests go to the egress proxy, if the connection is to one:
+    /// in absolute-form, with its `Proxy-Authorization`.
+    forward: Option<Forward>,
     /// Shared with the connection's [`ResponseMasker`], which frames the
     /// responses by the requests framed here.
     state: Arc<Mutex<HttpParsingState>>,
@@ -972,6 +1098,17 @@ impl RequestFramer {
                         ));
                     }
 
+                    // The proxy would take what follows a CONNECT or a 101
+                    // for requests.
+                    if self.forward.is_some() && switches_protocols(&headers) {
+                        return Err(refuse(
+                            Denial::UpgradeRefused,
+                            "CONNECT and Upgrade requests (WebSockets, say) can't be sent \
+                             through the egress proxy"
+                                .into(),
+                        ));
+                    }
+
                     // What follows a CONNECT or a 101 isn't framed or
                     // masked, so a connection carrying a credential takes
                     // neither: the server could send an earlier request's
@@ -1009,7 +1146,9 @@ impl RequestFramer {
                     if let Some(sent) = state.requests.back_mut() {
                         sent.credentialed = substituted || injected;
                     }
-                    if self.http_only {
+                    if let Some(forward) = &self.forward {
+                        out.extend(forward.absolute_form(&headers)?);
+                    } else if self.http_only {
                         out.extend(to_origin_form(&headers, &self.authority));
                     } else {
                         out.extend(headers);

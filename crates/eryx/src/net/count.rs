@@ -9,7 +9,9 @@
 use super::{TcpError, TlsError};
 
 /// Connections dialled, by `transport` (`tcp`, or `tls` for a handshake
-/// that completed on one).
+/// that completed on one). Through an egress proxy, each `tcp` one is to
+/// the proxy, and the code's TLS upgrades aren't handshakes, so aren't
+/// counted.
 const CONNECTIONS_TOTAL: &str = "eryx_net_connections_total";
 /// Dials and handshakes that failed, by `reason`.
 const CONNECT_FAILURES_TOTAL: &str = "eryx_net_connect_failures_total";
@@ -63,11 +65,11 @@ pub(crate) enum Denial {
     HttpRuleDenied,
     /// A secret's placeholder where that secret isn't allowed.
     SecretDenied,
-    /// A `CONNECT` or `Upgrade` where they can't be checked or would carry
-    /// a credential.
+    /// A `CONNECT` or `Upgrade` where they can't be checked, would carry a
+    /// credential or would go through an egress proxy.
     UpgradeRefused,
     /// The child proxy refused a `CONNECT` tunnel: its host has HTTP rules
-    /// or a credential.
+    /// or a credential, or the network goes through an egress proxy.
     TunnelRefused,
     /// A credential that's only sent over TLS, on plain HTTP.
     CredentialNeedsTls,

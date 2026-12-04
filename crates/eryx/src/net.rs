@@ -22,16 +22,16 @@ pub use ipnet::IpNet;
 mod count;
 pub use count::register_net_metrics;
 mod credential;
+mod egress;
 mod policy;
 mod proxy;
 mod response;
 pub use credential::Credential;
+pub use egress::EgressProxy;
 use ipnet::{Ipv4Net, Ipv6Net};
-use policy::{CheckedTcp, NetPolicy, RequestFramer, ResponseMasker};
+use policy::{CheckedTcp, NetPolicy, RequestFramer, ResponseMasker, Wire};
 pub use proxy::{ChildNetPolicy, ChildNetwork, ChildProxy};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
 
 /// Largest buffer a single socket read will allocate, regardless of the length
 /// the guest asked for (1 MiB).
@@ -168,6 +168,9 @@ pub struct NetConfig {
     allow_plaintext_secrets: bool,
     /// Method and path rules for HTTP requests: see [`NetConfig::allow_http`].
     http_rules: Vec<HttpRule>,
+    /// The proxy every connection's requests go to instead of their hosts:
+    /// see [`NetConfig::with_egress_proxy`].
+    egress_proxy: Option<EgressProxy>,
 }
 
 /// The default [`NetConfig::blocked_networks`]: every range that isn't
@@ -265,6 +268,7 @@ impl Default for NetConfig {
             max_bytes: None,
             allow_plaintext_secrets: false,
             http_rules: vec![],
+            egress_proxy: None,
         }
     }
 }
@@ -413,7 +417,48 @@ impl NetConfig {
             max_bytes: None,
             allow_plaintext_secrets: false,
             http_rules: vec![],
+            egress_proxy: None,
         }
+    }
+
+    /// Send every connection's HTTP requests to `proxy` instead of to their
+    /// hosts, and leave what they may reach to it: the proxy is the policy.
+    ///
+    /// The code's TLS still ends on the host (the guest's own, and its
+    /// child processes' through the child proxy), but instead of connecting
+    /// to the host the code named, the sandbox connects to the proxy, one
+    /// connection for each of the code's, and sends each request there in
+    /// absolute-form (`GET https://api.example.com/path HTTP/1.1`, RFC 9112
+    /// section 3.2.2): its scheme, host and port the connection's, and so its
+    /// `Host` header, with the proxy's `Proxy-Authorization` (see
+    /// [`EgressProxy::with_authorization`]) and without any the code sent.
+    /// The code sees the proxy's responses as
+    /// the host's, its refusals included. Hosts aren't resolved or checked
+    /// here: the proxy does both.
+    ///
+    /// Only what the proxy can read goes out: HTTP/1.1 requests naming the
+    /// host they were sent to. Other protocols, HTTP/2, and `CONNECT` and
+    /// `Upgrade` requests (WebSockets) are refused.
+    ///
+    /// The settings that decide what may be reached can't be combined with
+    /// it, so that only the proxy decides: [`validate`](Self::validate)
+    /// refuses allowed or blocked hosts or networks (other than the
+    /// defaults), internal hosts, a resolver, root certificates, plaintext
+    /// secrets and HTTP rules, and a sandbox refuses secrets and
+    /// [credentials](Credential) (the proxy substitutes its own), a
+    /// [`ChildNetwork::Narrow`] network, and its children's blind `CONNECT`
+    /// tunnels. The limits still apply: connections, bytes and timeouts.
+    #[must_use]
+    pub fn with_egress_proxy(mut self, proxy: EgressProxy) -> Self {
+        self.egress_proxy = Some(proxy);
+        self
+    }
+
+    /// The proxy every connection's requests go to, if any: see
+    /// [`NetConfig::with_egress_proxy`].
+    #[must_use]
+    pub fn egress_proxy(&self) -> Option<&EgressProxy> {
+        self.egress_proxy.as_ref()
     }
 
     /// Substitute secret placeholders on plain TCP connections as well as TLS;
@@ -594,6 +639,13 @@ impl NetConfig {
         &self,
         secrets: &HashMap<String, crate::secrets::SecretConfig>,
     ) -> Result<(), String> {
+        if self.egress_proxy.is_some() && !secrets.is_empty() {
+            return Err(
+                "secrets can't be used with an egress proxy, which substitutes its own: \
+                 give the code the proxy's placeholders instead"
+                    .into(),
+            );
+        }
         let mut secrets: Vec<_> = secrets.iter().collect();
         secrets.sort_by_key(|(name, _)| *name);
         for (name, secret) in secrets {
@@ -630,7 +682,9 @@ impl NetConfig {
 
     /// Fail if a setting can't work: a zero connect or I/O timeout would
     /// make every connection time out immediately, an HTTP rule's path
-    /// must be one a request can match, and its query patterns must compile.
+    /// must be one a request can match, and its query patterns must compile;
+    /// or if, with an egress proxy, a setting would decide what may be
+    /// reached alongside it (see [`NetConfig::with_egress_proxy`]).
     ///
     /// [`SandboxBuilder::build`](crate::SandboxBuilder::build) runs this
     /// check when networking is enabled, and every network policy (e.g.
@@ -645,6 +699,15 @@ impl NetConfig {
         }
         if self.io_timeout.is_zero() {
             return Err("NetConfig io_timeout must be greater than zero".to_string());
+        }
+        if let Some(proxy) = &self.egress_proxy {
+            proxy.validate()?;
+            if let Some(setting) = self.policy_settings().next() {
+                return Err(format!(
+                    "NetConfig {setting} can't be set with an egress proxy: the proxy decides \
+                     what connections may reach"
+                ));
+            }
         }
         for rule in &self.http_rules {
             rule.validate()?;
@@ -670,6 +733,35 @@ impl NetConfig {
             }
         }
         Ok(())
+    }
+
+    /// The settings deciding what connections may reach that differ from
+    /// [`NetConfig::default`]'s (or [`NetConfig::permissive`]'s empty
+    /// lists), by name: what an egress proxy decides instead.
+    fn policy_settings(&self) -> impl Iterator<Item = &'static str> {
+        let defaults = Self::default();
+        [
+            ("allow_all_hosts", self.allow_all_hosts),
+            ("allowed_hosts", !self.allowed_hosts.is_empty()),
+            (
+                "blocked_hosts",
+                !self.blocked_hosts.is_empty() && self.blocked_hosts != defaults.blocked_hosts,
+            ),
+            (
+                "blocked_networks",
+                !self.blocked_networks.is_empty()
+                    && self.blocked_networks != defaults.blocked_networks,
+            ),
+            ("allowed_networks", !self.allowed_networks.is_empty()),
+            ("internal_hosts", !self.internal_hosts.is_empty()),
+            ("resolver", self.resolver.is_some()),
+            ("custom_root_certs", !self.custom_root_certs.is_empty()),
+            ("allow_plaintext_secrets", self.allow_plaintext_secrets),
+            ("http_rules", !self.http_rules.is_empty()),
+        ]
+        .into_iter()
+        .filter(|(_, set)| *set)
+        .map(|(name, _)| name)
     }
 
     /// Add a custom root certificate (DER-encoded) to trust.
@@ -1694,7 +1786,9 @@ pub struct ConnectionManager {
     /// Each open connection's share of `budget`, by handle.
     permits: HashMap<u32, tokio::sync::OwnedSemaphorePermit>,
     tcp_connections: HashMap<u32, CheckedTcp>,
-    tls_connections: HashMap<u32, TlsStream<TcpStream>>,
+    /// After the code's TLS upgrade: TLS to the host, or (through an egress
+    /// proxy) the connection to the proxy it had.
+    tls_connections: HashMap<u32, Wire>,
     next_handle: u32,
     /// Request framing per connection handle, created on first write.
     http_states: HashMap<u32, RequestFramer>,
@@ -1816,6 +1910,14 @@ impl ConnectionManager {
         mut self,
         credentials: impl IntoIterator<Item = Credential>,
     ) -> Result<Self, String> {
+        let mut credentials = credentials.into_iter().peekable();
+        if self.policy.is_proxied() && credentials.peek().is_some() {
+            return Err(
+                "credentials can't be added through an egress proxy, which adds its own: \
+                 give the code the proxy's placeholders instead"
+                    .into(),
+            );
+        }
         for credential in credentials {
             credential.validate()?;
             if credential.is_for_script() {
@@ -2075,7 +2177,8 @@ impl ConnectionManager {
         let Some(connection) = self.tcp_connections.get_mut(&handle) else {
             return (0, Err(TcpError::InvalidHandle));
         };
-        let (accepted, written) = write_counted(connection.stream(), data, io_timeout, false).await;
+        // Flushed, for a connection to an egress proxy over TLS.
+        let (accepted, written) = write_counted(connection.stream(), data, io_timeout, true).await;
         let written = written.map_err(|e| match e {
             None => TcpError::TimedOut,
             Some(e) => match e.kind() {
@@ -5058,6 +5161,35 @@ mod tests {
             );
         }
         assert!(!rendered.contains("blocked.example"), "{rendered}");
+    }
+
+    /// Through an egress proxy, the dial to the proxy is the connection
+    /// counted, and the code's TLS upgrade isn't counted as a handshake: the
+    /// proxy makes the TLS connection, if any.
+    #[tokio::test]
+    async fn proxied_tls_upgrades_are_not_handshakes() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = EgressProxy::new(&format!("http://127.0.0.1:{port}")).unwrap();
+        let config = NetConfig::default().with_egress_proxy(proxy);
+        let mut m = ConnectionManager::new(config, HashMap::new()).unwrap();
+
+        let (connected, _proxy) = tokio::join!(m.tcp_connect("api.example.com", 443, 0), async {
+            listener.accept().await.unwrap().0
+        });
+        m.tls_upgrade(connected.unwrap(), "api.example.com", 0)
+            .await
+            .unwrap();
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"eryx_net_connections_total{transport="tcp"} 1"#),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(r#"transport="tls""#), "{rendered}");
     }
 
     /// A write reports the guest's own length, all of the (substituted) bytes
