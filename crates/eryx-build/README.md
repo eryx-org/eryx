@@ -168,6 +168,7 @@ The manifest's `[output] dir` gets:
 | `patches` | The repo files the build applies, compiles or links (`build.vendor_patch`, `build.shims`, the `build.wit` file or every file in that directory, each dep's `config_patch` and `shims`), with their sha256. |
 | `artifacts` | The built files, with their sha256. |
 | `imports` | The WIT packages `component.wasm` imports, with versions, sorted: `wasi:cli@0.2.12`, `eryx:process@0.1.0`, `wasi:cli@0.3.0-rc-…`. This is what a host must provide to run it, and tells a WASI 0.2 command from a 0.3 one. |
+| `features` | The component-model proposals `component.wasm` needs, by `wasm-tools validate --features` name: `cm-threading` for a `[build] threads` command, `cm-async` for a WASI 0.3 one, `cm-more-async-builtins` for the Go lane's. Each is one of wasmparser's component-model features it fails to validate without, so one another implies can be listed too. A host must turn these on to load it. Absent when the component isn't valid even with every feature on. |
 
 ## Revisions of a built command
 

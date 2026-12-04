@@ -41,6 +41,14 @@ struct Provenance<'a> {
     /// (`wasi:cli@0.2.12`, `eryx:process@0.1.0`), sorted: what a host needs
     /// to provide to run it.
     imports: Vec<String>,
+    /// The component-model proposals `component.wasm` needs (see
+    /// [`features`]), by wasmparser's and `wasm-tools`' names, such as
+    /// `cm-threading` for a command built with `[build] threads`: what a
+    /// host must turn on to load it, beyond its imports. Absent when the
+    /// component doesn't validate even with every feature on, so this
+    /// couldn't be worked out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    features: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +102,17 @@ pub fn write(manifest: &Manifest, manifest_path: &Path) -> Result<()> {
         .map(|n| file(&output_dir, Path::new(n)))
         .collect::<Result<_>>()?;
     let imports = imports(&output_dir.join("component.wasm"))?;
+    let component = output_dir.join("component.wasm");
+    let bytes =
+        std::fs::read(&component).with_context(|| format!("reading {}", component.display()))?;
+    let features = features(&bytes);
+    if features.is_none() {
+        eprintln!(
+            "  warning: {} isn't valid with every wasm feature on, so provenance.json \
+             doesn't list the component-model features it needs",
+            component.display()
+        );
+    }
 
     let provenance = Provenance {
         format: FORMAT,
@@ -120,6 +139,7 @@ pub fn write(manifest: &Manifest, manifest_path: &Path) -> Result<()> {
         patches,
         artifacts,
         imports,
+        features,
     };
     let out = output_dir.join("provenance.json");
     let json = serde_json::to_string_pretty(&provenance)?;
@@ -221,6 +241,29 @@ fn imports(component: &Path) -> Result<Vec<String>> {
         );
     }
     Ok(imported_packages(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The component-model proposals `component` needs: wasmparser's `CM*`
+/// features it isn't valid without, each checked with every other feature
+/// on, named as `wasm-tools validate --features` names them (`CM_ASYNC` is
+/// `cm-async`). A feature another implies can be listed too. None if it
+/// isn't valid even with every feature on.
+fn features(component: &[u8]) -> Option<Vec<String>> {
+    let valid = |features| {
+        wasmparser::Validator::new_with_features(features)
+            .validate_all(component)
+            .is_ok()
+    };
+    let all = wasmparser::WasmFeatures::all();
+    if !valid(all) {
+        return None;
+    }
+    Some(
+        all.iter_names()
+            .filter(|(name, feature)| name.starts_with("CM") && !valid(all.difference(*feature)))
+            .map(|(name, _)| name.to_lowercase().replace('_', "-"))
+            .collect(),
+    )
 }
 
 /// The packages named by the `import ns:pkg/iface@ver;` lines of a
@@ -416,5 +459,25 @@ package wasi:io@0.2.12 {
             ]
         );
         assert!(imported_packages("").is_empty());
+    }
+
+    /// A component using the threading builtins needs `cm-threading`; one
+    /// using none of the proposals' builtins needs nothing.
+    #[test]
+    fn features_are_what_the_component_needs() -> Result<()> {
+        let threaded = wat::parse_str(
+            r#"(component
+                (core module $m
+                    (import "" "thread.index" (func (result i32))))
+                (core func $index (canon thread.index))
+                (core instance (instantiate $m (with "" (instance
+                    (export "thread.index" (func $index))))))
+            )"#,
+        )?;
+        assert_eq!(features(&threaded), Some(vec!["cm-threading".to_string()]));
+        let plain = wat::parse_str("(component (core module))")?;
+        assert_eq!(features(&plain), Some(vec![]));
+        assert_eq!(features(b"not wasm"), None);
+        Ok(())
     }
 }

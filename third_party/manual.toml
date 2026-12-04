@@ -50,7 +50,7 @@ files = [
 ]
 artifacts = ["runtime-python"]
 covers = [
-    { path = "crates/eryx-runtime/libs/libpython3.14.so.zst", sha256 = "902081a1bf6572c74e88516fda9fc8e9f2008df003e572727494cf13abdc028a" },
+    { path = "crates/eryx-runtime/libs/libpython3.14.so.zst", sha256 = "556255b773990926474a56ba1fb097e5da66c3080d363e387e92cb5d7832fbda" },
 ]
 version_strings = [
     { path = "crates/eryx-runtime/libs/libpython3.14.so.zst", strings = ["3.14.0"] },
@@ -299,9 +299,9 @@ stdlib = ["componentize_py_runtime", "componentize_py_types"]
 
 [[component]]
 name = "wasi-libc"
-version = "wasi-sdk-33 (161b3195)"
+version = "wasi-sdk-34 (2e6fb9d8)"
 license = "Apache-2.0 WITH LLVM-exception AND Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause AND CC0-1.0"
-url = "https://github.com/WebAssembly/wasi-libc/tree/161b3195fc2558d2b1ba3eb9ffae3b2b47407623"
+url = "https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13"
 # wasi-libc itself (its LICENSE lists the parts it derives from), the musl
 # code in it, cloudlibc and musl-fts; dlmalloc is CC0. This is the one in
 # libs/ and the WASI SDK, which the Python and JavaScript guests link; the
@@ -311,23 +311,23 @@ files = [
     "third_party/licenses/wasi-libc-LICENSE-APACHE-LLVM",
     "third_party/licenses/wasi-libc-LICENSE-APACHE",
     "third_party/licenses/wasi-libc-LICENSE-MIT",
-    "third_party/licenses/wasi-libc-musl-COPYRIGHT",
+    "third_party/licenses/wasi-libc-wasi-sdk-34-musl-COPYRIGHT",
     "third_party/licenses/wasi-libc-cloudlibc-LICENSE",
     "third_party/licenses/wasi-libc-musl-fts-COPYING",
 ]
 # The libs are built against this WASI SDK (crates/eryx-runtime/README.md),
 # which mise.toml's `wasi_sdk_version` pins.
-wasi_sdk = "wasi-sdk-33"
+wasi_sdk = "wasi-sdk-34"
 artifacts = [
     "runtime-python",
     "runtime-javascript",
 ]
 covers = [
-    { path = "crates/eryx-runtime/libs/libc.so.zst", sha256 = "55eecf0ff724dbaad24d29abd01f709fa294164152448be657fb9854d5865436" },
-    { path = "crates/eryx-runtime/libs/libwasi-emulated-getpid.so.zst", sha256 = "3a9aabb5b77f622b36b31f6d66e27a80500ddffb793b69eaf12499ee8899bfcb" },
-    { path = "crates/eryx-runtime/libs/libwasi-emulated-mman.so.zst", sha256 = "6bca342a02f99d0581591dd7c0aa69adf91feb846a8a2719eff55a8af5df332b" },
-    { path = "crates/eryx-runtime/libs/libwasi-emulated-process-clocks.so.zst", sha256 = "421ef01ec3b17760417d24aa1106f20c1eca75818270a491bfe58ab7a935ab21" },
-    { path = "crates/eryx-runtime/libs/libwasi-emulated-signal.so.zst", sha256 = "d068a4b77a2a71d0a8c473fac1009a189370bafb407415ae1c5884614273a934" },
+    { path = "crates/eryx-runtime/libs/libc.so.zst", sha256 = "9913e81171379c29676f37615460c741c844004b3f337dfafbc1460a41ad85e6" },
+    { path = "crates/eryx-runtime/libs/libwasi-emulated-getpid.so.zst", sha256 = "c552c225fb118c9ab0b830fd349b6be64bce2e041bf04834460ed0be6669e97a" },
+    { path = "crates/eryx-runtime/libs/libwasi-emulated-mman.so.zst", sha256 = "29d4d3d3a02b93a6ee69f950c9c0d2d2acb697d7899bb989eebd448637c6f51a" },
+    { path = "crates/eryx-runtime/libs/libwasi-emulated-process-clocks.so.zst", sha256 = "91cf40ee3913327e715a3ac4757dc54a2689802e515f27eec1ffdc23450e262a" },
+    { path = "crates/eryx-runtime/libs/libwasi-emulated-signal.so.zst", sha256 = "139831d7a2e9cbce1ce1bd6ffdf628943a2424a52d7690ad3f1c8935627bdba9" },
 ]
 
 [[component]]
@@ -339,8 +339,8 @@ url = "https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8a
 # artifacts built with the pinned stable toolchain link. Rust 1.100.1 builds
 # those targets with wasi-sdk-34 (src/ci/docker/host-x86_64/dist-various-2/
 # Dockerfile at its tag), whose src/wasi-libc is at the commit above; its
-# libc.a reports clang 23.1.0-wasi-sdk (llvm 895aa2c8). Only musl's COPYRIGHT
-# differs from wasi-sdk-33's. On a toolchain bump, look both up again; the
+# libc.a reports clang 23.1.0-wasi-sdk (llvm 895aa2c8): the same wasi-libc
+# as the libs' above, since both are wasi-sdk-34's. On a toolchain bump, look both up again; the
 # check below fails when the sysroot's libc.a no longer carries that LLVM.
 files = [
     "third_party/licenses/wasi-libc-LICENSE",
@@ -395,9 +395,9 @@ artifacts = ["runtime-python", "runtime-javascript"]
 
 [[component]]
 name = "libc++ and libc++abi"
-version = "wasi-sdk-33 (llvm-project 4434dabb)"
+version = "wasi-sdk-34 (llvm-project 895aa2c8)"
 license = "Apache-2.0 WITH LLVM-exception"
-url = "https://github.com/llvm/llvm-project/tree/4434dabb69916856b824f68a64b029c67175e532"
+url = "https://github.com/llvm/llvm-project/tree/895aa2c896ada719451be2e3673c83da8ddf1141"
 files = [
     "third_party/licenses/llvm-libcxx-LICENSE.TXT",
     "third_party/licenses/llvm-libcxxabi-LICENSE.TXT",
@@ -405,21 +405,21 @@ files = [
 # Only CPython links them; the JavaScript guest links libc alone.
 artifacts = ["runtime-python"]
 covers = [
-    { path = "crates/eryx-runtime/libs/libc++.so.zst", sha256 = "a334e6a01bb69c1207f240385dc639bfa5603f9048b6d881cc04ac46c4bc4d84" },
-    { path = "crates/eryx-runtime/libs/libc++abi.so.zst", sha256 = "4c30c9aa8163e233476d222eb3737ee07905226463cca6d49bd887299fa964a1" },
+    { path = "crates/eryx-runtime/libs/libc++.so.zst", sha256 = "5f272ab18eac17949956648170fd8fd254ddf5af44fe759fcf2b30130fe32705" },
+    { path = "crates/eryx-runtime/libs/libc++abi.so.zst", sha256 = "17b3c82c6196f44059d279d9dca96d3968865704fae779e5d5a2ee85cf55d877" },
 ]
 
 [[component]]
 name = "LLVM compiler-rt builtins (WASI SDK)"
-version = "wasi-sdk-33 (llvm-project 4434dabb)"
+version = "wasi-sdk-34 (llvm-project 895aa2c8)"
 license = "Apache-2.0 WITH LLVM-exception"
-url = "https://github.com/llvm/llvm-project/tree/4434dabb69916856b824f68a64b029c67175e532/compiler-rt"
+url = "https://github.com/llvm/llvm-project/tree/895aa2c896ada719451be2e3673c83da8ddf1141/compiler-rt"
 # clang links libclang_rt.builtins into every library it links: libs/libc.so
 # and libc++.so define its 128-bit integer and long-double helpers (__multi3,
 # __udivti3, __addtf3, __trunctfdf2, ...), and both guests load libc.so. The
 # Rust-built guest libraries get theirs from Rust's compiler_builtins instead.
 files = ["third_party/licenses/llvm-compiler-rt-LICENSE.TXT"]
-wasi_sdk = "wasi-sdk-33"
+wasi_sdk = "wasi-sdk-34"
 artifacts = ["runtime-python", "runtime-javascript"]
 
 [[component]]
