@@ -125,6 +125,14 @@ const MAX_CHILD_HANDLES: usize = 16 * 1024;
 /// [`MAX_EXECUTION_SOCKETS`] and the process-wide limit, keeps a script from
 /// exhausting the host's file descriptors.
 const MAX_CHILD_SOCKETS: usize = 32;
+/// Fibers one child's store may hold at once: wasmtime's default, pinned
+/// here so it can't change under us. Every thread of a command built with
+/// cooperative threads (eryx-build's `[build] threads`) runs on a fiber of
+/// its own, as does each guest task, and each fiber's stack comes from the
+/// allocator: with the pooling one, from the pool every sandbox shares.
+/// Past this the command fails, not the thread's spawn. pnpm 12 needs 49 at
+/// its peak (a 72-package install fails at 48).
+const MAX_CHILD_FIBERS: u32 = 64;
 /// TCP sockets an execution's children may hold open at once, together.
 const MAX_EXECUTION_SOCKETS: usize = 128;
 /// TCP sockets children may hold open at once across the process.
@@ -1865,6 +1873,7 @@ impl Command {
             },
         );
         store.limiter(|s| &mut s.limits);
+        store.set_max_fibers(MAX_CHILD_FIBERS);
         store
             .set_fuel(limits.fuel)
             .map_err(|e| fail(format!("setting fuel: {e}")))?;
@@ -2757,6 +2766,7 @@ impl ChildRun {
             },
         );
         store.limiter(|s| &mut s.limits);
+        store.set_max_fibers(MAX_CHILD_FIBERS);
         let mut store = match meter_child(store, self.fuel, self.fuel_used) {
             Ok(store) => store,
             Err(e) => return (Err(e), 0, count::Outcome::SpawnFailed),
@@ -2830,6 +2840,7 @@ impl ChildRun {
         state.published_fuel = Some((self.fuel, Arc::clone(&self.fuel_used)));
         let mut store = Store::new(executor.engine(), state);
         store.limiter(|s| &mut s.memory_tracker);
+        store.set_max_fibers(MAX_CHILD_FIBERS);
         let mut store = match meter_child(store, self.fuel, self.fuel_used) {
             Ok(store) => store,
             Err(e) => return (Err(e), 0, count::Outcome::SpawnFailed),
@@ -3810,6 +3821,35 @@ pub(crate) mod tests {
         let engine = crate::Executor::child_engine().unwrap();
         let empty = Component::new(&engine, "(component)").unwrap();
         assert!(Command::from_component(&engine, &empty, 0).is_err());
+    }
+
+    /// A command using the component model's threading builtins loads:
+    /// wasip3 commands built against wasi-libc's cooperative-threads sysroot
+    /// (`eryx-build`'s `[build] threads`) use them for `std::thread`, and
+    /// the engine refuses them unless its config turns them on.
+    #[test]
+    fn commands_using_threads_load() {
+        let wasm = wat::parse_str(
+            r#"(component
+                (core module $m
+                    (import "" "thread.index" (func $index (result i32)))
+                    (import "" "thread.yield" (func $yield (result i32)))
+                    (func (export "run") (result i32)
+                        (drop (call $index))
+                        (drop (call $yield))
+                        (i32.const 0)))
+                (core func $index (canon thread.index))
+                (core func $yield (canon thread.yield))
+                (core instance $i (instantiate $m (with "" (instance
+                    (export "thread.index" (func $index))
+                    (export "thread.yield" (func $yield))))))
+                (func $run (result (result)) (canon lift (core func $i "run")))
+                (instance $cli (export "run" (func $run)))
+                (export "wasi:cli/run@0.2.0" (instance $cli))
+            )"#,
+        )
+        .unwrap();
+        Command::from_bytes(&wasm).unwrap();
     }
 
     /// A command importing what children don't get is refused at load with

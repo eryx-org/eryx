@@ -3839,7 +3839,8 @@ impl Executor {
     /// - v2: Added epoch_interruption(true) for execution timeouts
     /// - v3: Added consume_fuel(true) for instruction tracking/limiting
     /// - v4: Store eryx's version in precompiled components
-    pub const ENGINE_CONFIG_VERSION: u32 = 4;
+    /// - v5: Added wasm_component_model_threading(true) for cooperative threads
+    pub const ENGINE_CONFIG_VERSION: u32 = 5;
 
     /// Stack the guest's wasm code may use: wasmtime's default.
     const MAX_WASM_STACK: usize = 512 * 1024;
@@ -4007,6 +4008,16 @@ impl Executor {
         // commands. Only validation gates them: wasmparser refuses those
         // canonical builtins unless this is on.
         config.wasm_component_model_more_async_builtins(true);
+        // Cooperative threads (`thread.new-indirect` and friends), which
+        // wasip3 commands built against wasi-libc's cooperative-threads
+        // sysroot use for `std::thread` (eryx-build's `[build] threads`:
+        // pnpm). An instance's threads take turns, switching only where one
+        // blocks or yields, so they add no parallelism, and they share its
+        // store's fuel, epoch deadline and memory. Each is a fiber, though,
+        // with a stack of its own on the host: wasmtime allows a store 64
+        // (`Store::set_max_fibers`'s default) and fails the call, not the
+        // spawn, past that.
+        config.wasm_component_model_threading(true);
 
         // Enable epoch-based interruption for execution timeouts.
         // This allows us to interrupt WASM execution even in tight loops
