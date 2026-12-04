@@ -107,6 +107,7 @@ pub fn vfs_error_to_error_code(err: &crate::VfsError) -> types::ErrorCode {
         crate::VfsError::Unsupported(_) => types::ErrorCode::Unsupported,
         // ENOSPC: indistinguishable from a full disk from the guest's side.
         crate::VfsError::QuotaExceeded(_) => types::ErrorCode::InsufficientSpace,
+        crate::VfsError::Plugin(code) => *code,
     }
 }
 

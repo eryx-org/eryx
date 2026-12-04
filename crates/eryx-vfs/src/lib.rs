@@ -40,6 +40,8 @@ mod disk;
 mod error;
 mod file_io;
 mod fork_local;
+mod fs_plugin;
+mod guest_common;
 #[cfg(feature = "guest-fs")]
 mod guest_fs;
 mod host;
@@ -56,6 +58,7 @@ mod streams;
 mod wasi_impl;
 
 pub use error::{VfsError, VfsResult};
+pub use fs_plugin::{FsPlugin, PluginCommit, PluginMount, PluginMountOptions, PluginObjects};
 #[cfg(feature = "guest-fs")]
 pub use guest_fs::{
     GuestFs, GuestFsBacking, GuestFsOptions, GuestFsState, GuestFsStorage, GuestFsUsage, Unmounted,
