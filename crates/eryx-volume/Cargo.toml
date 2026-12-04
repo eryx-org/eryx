@@ -11,15 +11,25 @@ description = "Volumes for the eryx sandbox: numbered arrays of opaque chunks ke
 [features]
 default = ["http"]
 ## Objects behind signed URLs (`HttpObjects`) and an S3 signer (`S3Signer`).
-http = ["dep:base64", "dep:hmac", "dep:reqwest", "dep:url"]
+http = [
+    "dep:aws-credential-types",
+    "dep:aws-sigv4",
+    "dep:base64",
+    "dep:http",
+    "dep:reqwest",
+    "dep:url",
+]
 
 [dependencies]
 async-trait.workspace = true
+# S3Signer signs with the AWS SDK's signer.
+aws-credential-types = { workspace = true, optional = true }
+aws-sigv4 = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytes.workspace = true
 futures.workspace = true
 hex.workspace = true
-hmac = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 sha2.workspace = true
 thiserror.workspace = true

@@ -25,6 +25,9 @@ authors = ["Ben Sully <ben.sully88@gmail.com>"]
 # Self-explanatory crates are left unannotated.
 anyhow = "1.0"
 async-trait = "0.1"
+# S3 request signing for volumes (eryx-volume): the AWS SDK's own signer.
+aws-credential-types = "1.2"
+aws-sigv4 = { version = "1.6", default-features = false, features = ["sign-http", "http1"] }
 base64 = "0.23"
 bytes = "1"
 blake3 = "1.8"

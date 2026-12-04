@@ -184,7 +184,21 @@ A volume asks for a batch's URLs once (`ObjectStore::prepare`), before it
 fetches or stores the batch, and not at all for what its cache holds. An
 object to store is asked for with its length (`ObjectRef`), so a signer can
 sign for it; `S3Config::bind_content` makes `S3Signer` do so, with the
-object's hash as `x-amz-checksum-sha256`.
+object's hash as `x-amz-checksum-sha256`. A URL signed ahead is used within
+a minute, and within half of what its signer gave it if the signer says; if
+the store refuses one all the same, it is signed again and the request made
+once more.
+
+`S3Signer` does not sign by itself: the signature is `aws-sigv4`'s, the
+signer of the AWS SDK for Rust. What is ours is where an object is (the
+URL its key makes) and which headers a request for it carries.
+
+The store over signed URLs is ours, and not `object_store` or an S3 client,
+because of the first signer: a server that is only ever handed URLs holds
+no credentials and can reach nothing that was not signed for it, and
+neither of those can work from URLs alone. With that store in place,
+credentials are one more way to get the same URLs, so both paths fetch,
+retry and check an object the same way.
 
 `Cache` is a directory of objects with a bound, least recently used first
 out. `Cache::scope(key)` is a view of it that finds only what the same key

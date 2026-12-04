@@ -1,10 +1,17 @@
 //! Signing S3 requests from credentials the caller sent.
+//!
+//! The signing itself is the AWS SDK's (`aws-sigv4`). What is here is where
+//! an object is: the URL its key makes, and the headers a request for it
+//! carries.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::{Digest, Sha256};
-
+use aws_credential_types::Credentials;
+use aws_sigv4::http_request::{
+    PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation, SigningSettings,
+    UriPathNormalizationMode, sign,
+};
+use aws_sigv4::sign::v4;
 use base64::Engine as _;
 
 use crate::http::{SignedRequest, UrlSigner};
@@ -12,6 +19,8 @@ use crate::objects::{Access, ObjectError, ObjectRef};
 
 /// The longest S3 lets a presigned URL live.
 const MAX_EXPIRES: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The shortest a presigned URL can be asked to live.
+const MIN_EXPIRES: Duration = Duration::from_secs(1);
 
 /// Where a volume's objects are in S3, and the credentials to reach them.
 ///
@@ -63,14 +72,14 @@ impl std::fmt::Debug for S3Config {
     }
 }
 
-/// Signs S3 requests itself (AWS Signature Version 4, in the query string),
+/// Signs S3 requests here (AWS Signature Version 4, in the query string),
 /// for a caller that sends credentials instead of signed URLs.
 pub struct S3Signer {
     config: S3Config,
-    scheme: String,
-    /// The `Host` of every request: the endpoint's, with the bucket in front
-    /// unless it goes in the path.
-    host: String,
+    credentials: Credentials,
+    /// The scheme and the `Host` of every request: the endpoint's, with the
+    /// bucket in front unless it goes in the path.
+    origin: String,
     /// What comes before an object's key in the path.
     path: String,
     clock: Box<dyn Fn() -> SystemTime + Send + Sync>,
@@ -111,10 +120,17 @@ impl S3Signer {
         } else {
             (format!("{}.{authority}", config.bucket), "/".to_string())
         };
+        let credentials = Credentials::new(
+            &config.access_key_id,
+            &config.secret_access_key,
+            config.session_token.clone(),
+            None,
+            "eryx-volume",
+        );
         Ok(Self {
-            scheme: endpoint.scheme().to_string(),
-            host,
+            origin: format!("{}://{host}", endpoint.scheme()),
             path,
+            credentials,
             config,
             clock: Box::new(SystemTime::now),
         })
@@ -127,6 +143,11 @@ impl S3Signer {
         self
     }
 
+    /// How long a request signed here can be made for.
+    fn expires(&self) -> Duration {
+        self.config.expires.clamp(MIN_EXPIRES, MAX_EXPIRES)
+    }
+
     /// The URL that makes `method` on the object at `key` valid from `now`,
     /// for a request that carries `headers` (lowercase names, with their
     /// values) beside `Host`.
@@ -136,55 +157,48 @@ impl S3Signer {
         key: &str,
         headers: &[(String, String)],
         now: SystemTime,
-    ) -> String {
-        let (date, time) = timestamp(now);
-        let scope = format!("{date}/{}/s3/aws4_request", self.config.region);
-        let expires = self.config.expires.min(MAX_EXPIRES).as_secs().max(1);
-        let path = encode(&format!("{}{key}", self.path), true);
+    ) -> Result<String, ObjectError> {
+        // Not the signer's own words: they may quote what was signed.
+        let failed = || ObjectError::Failed("S3: the request could not be signed".to_string());
+        let path = encode_path(&format!("{}{key}", self.path));
+        let url = format!("{}{path}", self.origin);
 
-        // The headers the signature covers, as S3 sorts them: by name.
-        let mut signed: Vec<(&str, &str)> = headers
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .collect();
-        signed.push(("host", &self.host));
-        signed.sort_unstable();
-        let names: Vec<&str> = signed.iter().map(|(name, _)| *name).collect();
-        let names = names.join(";");
-        let canonical: String = signed
-            .iter()
-            .map(|(name, value)| format!("{name}:{value}\n"))
-            .collect();
-
-        // In the order S3 sorts them: by name.
-        let mut query = format!(
-            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={date}T{time}Z&X-Amz-Expires={expires}",
-            encode(&format!("{}/{scope}", self.config.access_key_id), false),
-        );
-        if let Some(token) = &self.config.session_token {
-            query.push_str("&X-Amz-Security-Token=");
-            query.push_str(&encode(token, false));
-        }
-        query.push_str("&X-Amz-SignedHeaders=");
-        query.push_str(&encode(&names, false));
-
-        let request = format!("{method}\n{path}\n{query}\n{canonical}\n{names}\nUNSIGNED-PAYLOAD");
-        let to_sign = format!(
-            "AWS4-HMAC-SHA256\n{date}T{time}Z\n{scope}\n{}",
-            hex::encode(Sha256::digest(request.as_bytes()))
-        );
-        let mut key = hmac(
-            format!("AWS4{}", self.config.secret_access_key).as_bytes(),
-            date.as_bytes(),
-        );
-        for part in [self.config.region.as_str(), "s3", "aws4_request"] {
-            key = hmac(&key, part.as_bytes());
-        }
-        let signature = hex::encode(hmac(&key, to_sign.as_bytes()));
-        format!(
-            "{}://{}{path}?{query}&X-Amz-Signature={signature}",
-            self.scheme, self.host
+        let mut settings = SigningSettings::default();
+        settings.signature_location = SignatureLocation::QueryParams;
+        settings.expires_in = Some(self.expires());
+        // As S3 wants its paths: as they are sent, neither encoded a second
+        // time nor tidied.
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+        let identity = self.credentials.clone().into();
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.config.region)
+            .name("s3")
+            .time(now)
+            .settings(settings)
+            .build()
+            .map_err(|_| failed())?
+            .into();
+        let signable = SignableRequest::new(
+            method,
+            url.as_str(),
+            headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+            // A signature in the query string doesn't cover the body.
+            SignableBody::UnsignedPayload,
         )
+        .map_err(|_| failed())?;
+        let (instructions, _signature) =
+            sign(signable, &params).map_err(|_| failed())?.into_parts();
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(url.as_str())
+            .body(())
+            .map_err(|_| failed())?;
+        instructions.apply_to_request_http1x(&mut request);
+        Ok(request.uri().to_string())
     }
 }
 
@@ -200,7 +214,7 @@ impl UrlSigner for S3Signer {
             Access::Put => "PUT",
         };
         let now = (self.clock)();
-        Ok(objects
+        objects
             .iter()
             .map(|object| {
                 let headers = match access {
@@ -214,69 +228,37 @@ impl UrlSigner for S3Signer {
                     _ => Vec::new(),
                 };
                 let key = format!("{}{}", self.config.prefix, hex::encode(object.hash));
-                SignedRequest {
-                    url: self.presign(method, &key, &headers, now),
+                Ok(SignedRequest {
+                    url: self.presign(method, &key, &headers, now)?,
                     headers,
-                    valid_for: Some(self.config.expires.min(MAX_EXPIRES)),
-                }
+                    valid_for: Some(self.expires()),
+                })
             })
-            .collect())
+            .collect()
     }
 }
 
-fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
-    // HMAC takes a key of any length, so this never falls back.
-    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key) else {
-        return [0; 32];
-    };
-    mac.update(data);
-    mac.finalize().into_bytes().into()
-}
-
-/// Percent-encode as Signature Version 4 wants: everything but letters,
-/// digits and `-_.~`, and `/` too unless it separates a path.
-fn encode(s: &str, path: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    for byte in s.bytes() {
+/// Percent-encode a path as S3 wants it in a URL: everything but letters,
+/// digits, `-_.~` and the slashes between its parts.
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
                 out.push(byte as char);
             }
-            b'/' if path => out.push('/'),
             _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
 }
 
-/// `now` in UTC as `YYYYMMDD` and `HHMMSS`.
-fn timestamp(now: SystemTime) -> (String, String) {
-    let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let (days, rest) = (secs / 86400, secs % 86400);
-    // Days since 1970-01-01 to a date in the Gregorian calendar, by Howard
-    // Hinnant's `civil_from_days`, for dates after the epoch.
-    let shifted = days + 719_468;
-    let (era, day_of_era) = (shifted / 146_097, shifted % 146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + u64::from(month <= 2);
-    (
-        format!("{year:04}{month:02}{day:02}"),
-        format!("{:02}{:02}{:02}", rest / 3600, rest % 3600 / 60, rest % 60),
-    )
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::time::UNIX_EPOCH;
+
     use super::*;
 
     fn config() -> S3Config {
@@ -300,19 +282,46 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(1_369_353_600)
     }
 
+    /// A signed URL without its query, and the query's parameters, decoded.
+    fn parts(url: &str) -> (String, BTreeMap<String, String>) {
+        let parsed = url::Url::parse(url).unwrap();
+        let query = parsed
+            .query_pairs()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+        (url.split('?').next().unwrap().to_string(), query)
+    }
+
     /// The example in "Authenticating Requests: Using Query Parameters (AWS
-    /// Signature Version 4)" of the Amazon S3 API reference.
+    /// Signature Version 4)" of the Amazon S3 API reference: the same URL,
+    /// parameter for parameter, and the same signature.
     #[test]
     fn signs_the_published_example() {
         let signer = S3Signer::new(config()).unwrap();
-        assert_eq!(
-            signer.presign("GET", "test.txt", &[], example_time()),
-            "https://examplebucket.s3.amazonaws.com/test.txt\
-             ?X-Amz-Algorithm=AWS4-HMAC-SHA256\
-             &X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request\
-             &X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host\
-             &X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
-        );
+        let url = signer
+            .presign("GET", "test.txt", &[], example_time())
+            .unwrap();
+        let (base, query) = parts(&url);
+        assert_eq!(base, "https://examplebucket.s3.amazonaws.com/test.txt");
+        let expected = [
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+            (
+                "X-Amz-Credential",
+                "AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request",
+            ),
+            ("X-Amz-Date", "20130524T000000Z"),
+            ("X-Amz-Expires", "86400"),
+            ("X-Amz-SignedHeaders", "host"),
+            (
+                "X-Amz-Signature",
+                "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404",
+            ),
+        ];
+        let expected: BTreeMap<String, String> = expected
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        assert_eq!(query, expected);
     }
 
     #[tokio::test]
@@ -341,26 +350,27 @@ mod tests {
         let puts = signer.sign(Access::Put, &objects).await.unwrap();
         assert_eq!(gets.len(), 2);
         // The bucket in the path, the port in the host, the key encoded.
-        let start = format!(
-            "http://127.0.0.1:9000/examplebucket/tenant%201/grot/{}?X-Amz-Algorithm=",
-            "ab".repeat(32)
+        let (base, query) = parts(&gets[0].url);
+        assert_eq!(
+            base,
+            format!(
+                "http://127.0.0.1:9000/examplebucket/tenant%201/grot/{}",
+                "ab".repeat(32)
+            )
         );
-        assert!(gets[0].url.starts_with(&start), "{}", gets[0].url);
         assert!(gets[1].url.contains(&"01".repeat(32)));
-        // The token is sent, encoded, between Expires and SignedHeaders.
-        assert!(
-            gets[0].url.contains(
-                "&X-Amz-Expires=86400&X-Amz-Security-Token=to%2Fken%2B%3D&X-Amz-SignedHeaders=host&"
-            ),
-            "{}",
-            gets[0].url
-        );
+        // The session token goes with the request, and survives the URL.
+        assert_eq!(query["X-Amz-Security-Token"], "to/ken+=");
+        assert_eq!(query["X-Amz-Expires"], "86400");
+        assert_eq!(query["X-Amz-SignedHeaders"], "host");
         // The method is signed: a URL to fetch is not one to store.
-        let signature = |url: &str| url.rsplit_once("X-Amz-Signature=").unwrap().1.to_string();
+        let signature = |url: &str| parts(url).1["X-Amz-Signature"].clone();
         assert_ne!(signature(&gets[0].url), signature(&puts[0].url));
         assert_eq!(signature(&gets[0].url).len(), 64);
         assert!(gets[0].headers.is_empty());
         assert!(puts[0].headers.is_empty());
+        // And the signer says how long its requests are good for.
+        assert_eq!(gets[0].valid_for, Some(Duration::from_secs(86400)));
     }
 
     /// With `bind_content`, a `PUT` is signed for the object's length and
@@ -391,13 +401,12 @@ mod tests {
                 ),
             ]
         );
-        assert!(
-            put.url
-                .contains("&X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-checksum-sha256&"),
-            "{}",
-            put.url
+        let signed = |url: &str| parts(url).1["X-Amz-SignedHeaders"].clone();
+        assert_eq!(
+            signed(&put.url),
+            "content-length;host;x-amz-checksum-sha256"
         );
-        let signature = |url: &str| url.rsplit_once("X-Amz-Signature=").unwrap().1.to_string();
+        let signature = |url: &str| parts(url).1["X-Amz-Signature"].clone();
         for other in [
             ObjectRef { len: 8, ..object },
             ObjectRef {
@@ -411,11 +420,7 @@ mod tests {
         // Fetching is not bound to anything: there is nothing to send.
         let get = signer.sign(Access::Get, &[object]).await.unwrap().remove(0);
         assert!(get.headers.is_empty());
-        assert!(
-            get.url.contains("&X-Amz-SignedHeaders=host&"),
-            "{}",
-            get.url
-        );
+        assert_eq!(signed(&get.url), "host");
     }
 
     #[test]
@@ -447,38 +452,18 @@ mod tests {
     }
 
     #[test]
-    fn formats_dates() {
-        let at = |secs: u64| timestamp(UNIX_EPOCH + Duration::from_secs(secs));
-        assert_eq!(at(0), ("19700101".to_string(), "000000".to_string()));
-        assert_eq!(
-            at(951_782_400),
-            ("20000229".to_string(), "000000".to_string())
-        );
-        assert_eq!(
-            at(1_709_251_199),
-            ("20240229".to_string(), "235959".to_string())
-        );
-        assert_eq!(
-            at(1_796_390_645),
-            ("20261204".to_string(), "132405".to_string())
-        );
-        assert_eq!(
-            at(4_102_444_800),
-            ("21000101".to_string(), "000000".to_string())
-        );
-    }
-
-    #[test]
-    fn a_long_expiry_is_cut_to_what_s3_allows() {
-        let signer = S3Signer::new(S3Config {
-            expires: Duration::from_secs(30 * 24 * 3600),
-            ..config()
-        })
-        .unwrap();
-        assert!(
-            signer
-                .presign("GET", "k", &[], example_time())
-                .contains("&X-Amz-Expires=604800&")
-        );
+    fn an_expiry_is_kept_to_what_s3_allows() {
+        let expires = |expires: Duration| {
+            let signer = S3Signer::new(S3Config {
+                expires,
+                ..config()
+            })
+            .unwrap();
+            let url = signer.presign("GET", "k", &[], example_time()).unwrap();
+            parts(&url).1["X-Amz-Expires"].clone()
+        };
+        assert_eq!(expires(Duration::from_secs(30 * 24 * 3600)), "604800");
+        assert_eq!(expires(Duration::ZERO), "1");
+        assert_eq!(expires(Duration::from_secs(900)), "900");
     }
 }
