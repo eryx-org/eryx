@@ -21,6 +21,15 @@ http = [
     "dep:url",
 ]
 
+# CI checks eryx's feature powerset with `cargo check-all-features -- -p eryx`,
+# which runs once per workspace package with that package's features but
+# always `-p eryx`, so `http` (a feature of this package) would be passed to
+# eryx. Leave it out of the powerset. The workspace's builds have it on;
+# without it the crate is two modules shorter (`cargo clippy -p eryx-disk
+# --no-default-features --all-targets`), which no CI job builds.
+[package.metadata.cargo-all-features]
+denylist = ["http"]
+
 [dependencies]
 async-trait.workspace = true
 # S3Signer signs with the AWS SDK's signer.

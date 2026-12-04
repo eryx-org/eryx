@@ -300,7 +300,7 @@ struct Args {
     /// Most host memory the filesystem of one mounted disk may use, on top
     /// of the execution's own `--max-memory-bytes`. It holds what it read
     /// last of the disk's names and file data, up to 112 MiB of them (a
-    /// clone of 25,000 files took 74 MiB); one that needs more than it may
+    /// clone of 25,000 files took 71 MiB); one that needs more than it may
     /// have stops, and its run's changes to the disk are lost.
     #[arg(long, default_value_t = DiskLimits::default().max_memory_bytes, env = "ERYX_MAX_DISK_MEMORY_BYTES")]
     max_disk_memory_bytes: usize,
