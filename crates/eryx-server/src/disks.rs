@@ -148,18 +148,7 @@ impl DiskService {
         // more (WASI, say) would fail every mount: better to say so now.
         fs.runs_on::<Chunks>()
             .map_err(|e| format!("the filesystem guest can't run on a disk: {e:#}"))?;
-        // reqwest is built without a TLS provider and makes no client until
-        // the process has one.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let client = reqwest::Client::builder()
-            // A signature is for one host: a redirect leads to a request
-            // that isn't signed, and maybe somewhere the objects shouldn't
-            // go.
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| format!("the disks' HTTP client: {e}"))?;
+        let client = http_client()?;
         Ok(Self {
             fs,
             client,
@@ -198,8 +187,27 @@ impl DiskService {
     }
 }
 
-/// Where a disk's objects are.
-enum Store {
+/// The HTTP client object stores are reached with.
+///
+/// # Errors
+///
+/// If it can't be made.
+pub(crate) fn http_client() -> Result<reqwest::Client, String> {
+    // reqwest is built without a TLS provider and makes no client until
+    // the process has one.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    reqwest::Client::builder()
+        // A signature is for one host: a redirect leads to a request that
+        // isn't signed, and maybe somewhere the objects shouldn't go.
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| format!("the object stores' HTTP client: {e}"))
+}
+
+/// Where a disk's (or a plugin mount's) objects are.
+pub(crate) enum Store {
     /// Behind URLs the client signs when asked.
     SignedUrls,
     /// In S3, signed for here.
@@ -210,7 +218,7 @@ enum Store {
 
 impl Store {
     /// The `store` label of the disks' metrics.
-    fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::SignedUrls => "signed_urls",
             Self::S3(_) => "s3",
@@ -318,32 +326,13 @@ pub fn check(
             },
             None => new_geometry(disk, limits).map_err(|e| invalid(&e))?,
         };
-        let store = match &disk.store {
-            None => return Err(invalid("it needs a store")),
-            Some(disk::Store::SignedUrls(_)) => Store::SignedUrls,
-            Some(disk::Store::S3(s3)) => {
-                Store::S3(Arc::new(s3_signer(s3).map_err(|e| invalid(&e))?))
-            }
-            Some(disk::Store::Server(server)) => {
-                if service.store_dir.is_none() {
-                    return Err(Status::failed_precondition(format!(
-                        "disks: disk {path:?}: this server keeps no disks itself \
-                         (see --disk-store-dir)"
-                    )));
-                }
-                let name = &server.name;
-                let plain = (1..=64).contains(&name.len())
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-                if !plain {
-                    return Err(invalid(
-                        "the server store's name must be 1 to 64 of [A-Za-z0-9_-]",
-                    ));
-                }
-                Store::Server(name.clone())
-            }
-        };
+        let store = parse_store(
+            disk.store.as_ref(),
+            service.store_dir.is_some(),
+            "disks",
+            "disk",
+            path,
+        )?;
         specs.push(DiskSpec {
             path: path.clone(),
             root,
@@ -355,6 +344,49 @@ pub fn check(
         });
     }
     Ok(specs)
+}
+
+/// Where a request's disk or plugin mount at `path` keeps its objects, checked.
+/// `what` names the request's field in errors, and `noun` one of its
+/// entries.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` for a store that is missing or malformed, and
+/// `FAILED_PRECONDITION` for a server store on a server without one.
+pub(crate) fn parse_store(
+    store: Option<&disk::Store>,
+    has_store_dir: bool,
+    what: &str,
+    noun: &str,
+    path: &str,
+) -> Result<Store, Status> {
+    let invalid =
+        |message: &str| Status::invalid_argument(format!("{what}: {noun} {path:?}: {message}"));
+    Ok(match store {
+        None => return Err(invalid("it needs a store")),
+        Some(disk::Store::SignedUrls(_)) => Store::SignedUrls,
+        Some(disk::Store::S3(s3)) => Store::S3(Arc::new(s3_signer(s3).map_err(|e| invalid(&e))?)),
+        Some(disk::Store::Server(server)) => {
+            if !has_store_dir {
+                return Err(Status::failed_precondition(format!(
+                    "{what}: {noun} {path:?}: this server keeps no disks itself \
+                     (see --disk-store-dir)"
+                )));
+            }
+            let name = &server.name;
+            let plain = (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            if !plain {
+                return Err(invalid(
+                    "the server store's name must be 1 to 64 of [A-Za-z0-9_-]",
+                ));
+            }
+            Store::Server(name.clone())
+        }
+    })
 }
 
 /// The geometry of the new disk a request asks for.
@@ -464,6 +496,26 @@ fn refused(why: impl std::fmt::Display) -> ObjectError {
 }
 
 impl UrlRequests {
+    /// The requests of a run, asked on `requests` until `closed`, each
+    /// answered within `timeout`.
+    pub(crate) fn new(
+        requests: mpsc::WeakSender<ServerMessage>,
+        closed: CancellationToken,
+        timeout: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            requests,
+            closed,
+            pending: Mutex::default(),
+            timeout,
+        })
+    }
+
+    /// Whether the request `op_id` is waiting for its answer here.
+    pub fn waiting_for(&self, op_id: &str) -> bool {
+        lock(&self.pending).contains_key(op_id)
+    }
+
     /// Take the client's answer to a request.
     pub fn reply(&self, response: DiskUrlResponse) {
         let Some(tx) = lock(&self.pending).remove(&response.op_id) else {
@@ -681,12 +733,7 @@ impl Disks {
         requests: mpsc::WeakSender<ServerMessage>,
         closed: CancellationToken,
     ) -> Self {
-        let urls = Arc::new(UrlRequests {
-            requests,
-            closed,
-            pending: Mutex::default(),
-            timeout: service.limits.sign_timeout,
-        });
+        let urls = UrlRequests::new(requests, closed, service.limits.sign_timeout);
         Self {
             service,
             urls,
@@ -812,29 +859,13 @@ async fn open(
     spec: &DiskSpec,
 ) -> Result<Arc<GuestFsStorage<Chunks>>, String> {
     let limits = &service.limits;
-    let http = |signer: Arc<dyn UrlSigner>| -> Arc<dyn ObjectStore> {
-        Arc::new(
-            HttpObjects::new(service.client.clone(), signer)
-                .with_max_object_bytes(MAX_OBJECT_BYTES),
-        )
-    };
-    let objects = match &spec.store {
-        Store::SignedUrls => http(Arc::new(ClientSigner {
-            urls: Arc::clone(urls),
-            disk: spec.path.clone(),
-        })),
-        Store::S3(signer) => http(Arc::clone(signer) as _),
-        Store::Server(name) => {
-            // `check` refuses a server store on a server without the
-            // directory.
-            let Some(dir) = &service.store_dir else {
-                return Err("this server keeps no disks itself".to_string());
-            };
-            let objects = DirObjects::new(dir.join(name))
-                .map_err(|e| format!("the server's store could not be opened: {}", e.kind()))?;
-            Arc::new(objects)
-        }
-    };
+    let objects = object_store(
+        &service.client,
+        service.store_dir.as_deref(),
+        urls,
+        &spec.store,
+        &spec.path,
+    )?;
     let cache = match (&service.cache, spec.cache_key.is_empty()) {
         (Some(cache), false) => Some(Arc::new(cache.scope(spec.cache_key.as_bytes()))),
         _ => None,
@@ -882,6 +913,41 @@ async fn open(
         .await
         .map(Arc::new)
         .map_err(vfs_reason)
+}
+
+/// The object store `store` names, for the disk or plugin mount at `path`:
+/// its signed URLs are asked for on `urls`.
+///
+/// # Errors
+///
+/// If it is the server's own and can't be opened.
+pub(crate) fn object_store(
+    client: &reqwest::Client,
+    store_dir: Option<&std::path::Path>,
+    urls: &Arc<UrlRequests>,
+    store: &Store,
+    path: &str,
+) -> Result<Arc<dyn ObjectStore>, String> {
+    let http = |signer: Arc<dyn UrlSigner>| -> Arc<dyn ObjectStore> {
+        Arc::new(HttpObjects::new(client.clone(), signer).with_max_object_bytes(MAX_OBJECT_BYTES))
+    };
+    Ok(match store {
+        Store::SignedUrls => http(Arc::new(ClientSigner {
+            urls: Arc::clone(urls),
+            disk: path.to_string(),
+        })),
+        Store::S3(signer) => http(Arc::clone(signer) as _),
+        Store::Server(name) => {
+            // `check` refuses a server store on a server without the
+            // directory.
+            let Some(dir) = store_dir else {
+                return Err("this server keeps no disks itself".to_string());
+            };
+            let objects = DirObjects::new(dir.join(name))
+                .map_err(|e| format!("the server's store could not be opened: {}", e.kind()))?;
+            Arc::new(objects)
+        }
+    })
 }
 
 /// Stop one disk's filesystem, store what the run changed if `store`, and

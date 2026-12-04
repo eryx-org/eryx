@@ -10,6 +10,7 @@ pub mod callbacks;
 pub mod disks;
 pub mod metrics;
 pub mod mounts;
+pub mod plugin_mounts;
 pub mod replay;
 pub mod service;
 pub mod telemetry;
