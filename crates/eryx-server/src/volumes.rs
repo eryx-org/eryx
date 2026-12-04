@@ -608,6 +608,9 @@ fn signed_request(url: VolumeUrl) -> Result<SignedRequest, ObjectError> {
     Ok(SignedRequest {
         url: url.url,
         headers,
+        // The client doesn't say; its URLs are asked for as they are needed
+        // and used within the minute, or asked for again.
+        valid_for: None,
     })
 }
 

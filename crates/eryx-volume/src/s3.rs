@@ -217,6 +217,7 @@ impl UrlSigner for S3Signer {
                 SignedRequest {
                     url: self.presign(method, &key, &headers, now),
                     headers,
+                    valid_for: Some(self.config.expires.min(MAX_EXPIRES)),
                 }
             })
             .collect())

@@ -8,8 +8,11 @@ use bytes::{Bytes, BytesMut};
 
 use crate::objects::{Access, Hash, ObjectError, ObjectRef, ObjectStore};
 
-/// How long a signed request is kept for use after it was handed out.
-const KEEP: Duration = Duration::from_secs(300);
+/// The longest a request signed ahead of its use is kept for. A batch is
+/// signed just before it is made, so this is far more than one waits; a
+/// signer that says its requests run out sooner is taken at its word (see
+/// [`SignedRequest::valid_for`]).
+const KEEP: Duration = Duration::from_secs(60);
 /// Tries for a request the store may have failed by chance.
 const ATTEMPTS: u32 = 3;
 
@@ -24,6 +27,17 @@ pub struct SignedRequest {
     /// `Content-Length` are not sent from here: they are the URL's and the
     /// body's.
     pub headers: Vec<(String, String)>,
+    /// How long the request can be made for, from when it was signed, if
+    /// the signer knows. One signed ahead of its use is kept for half of
+    /// that at most, and for a minute at most either way.
+    pub valid_for: Option<Duration>,
+}
+
+impl SignedRequest {
+    /// Whether a request signed `age` ago can still be counted on.
+    fn fresh(&self, age: Duration) -> bool {
+        age < self.valid_for.map_or(KEEP, |valid| KEEP.min(valid / 2))
+    }
 }
 
 impl std::fmt::Debug for SignedRequest {
@@ -105,19 +119,8 @@ impl HttpObjects {
         self.signed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The request for one object: one signed ahead of time if it is still
-    /// fresh, or a new one.
-    async fn request(
-        &self,
-        access: Access,
-        object: ObjectRef,
-    ) -> Result<SignedRequest, ObjectError> {
-        let ready = self.signed().remove(&(access, object.hash));
-        if let Some((request, at)) = ready
-            && at.elapsed() < KEEP
-        {
-            return Ok(request);
-        }
+    /// A request signed now for one object.
+    async fn sign(&self, access: Access, object: ObjectRef) -> Result<SignedRequest, ObjectError> {
         let mut signed = self.signer.sign(access, &[object]).await?;
         match (signed.pop(), signed.is_empty()) {
             (Some(request), true) => Ok(request),
@@ -127,13 +130,42 @@ impl HttpObjects {
         }
     }
 
+    /// Make the request for one object and return the store's answer.
+    ///
+    /// A request that was signed ahead of time is used if it is still
+    /// fresh. If the store refuses that one, it is signed again and made
+    /// once more: a signature can run out between its signing and its use,
+    /// by the store's clock if not by this one.
+    async fn exchange(
+        &self,
+        access: Access,
+        object: ObjectRef,
+        build: impl Fn(&SignedRequest) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ObjectError> {
+        let verb = match access {
+            Access::Get => "GET",
+            Access::Put => "PUT",
+        };
+        let ahead = self.signed().remove(&(access, object.hash));
+        if let Some((signed, at)) = ahead
+            && signed.fresh(at.elapsed())
+        {
+            match self.send(verb, || build(&signed)).await {
+                Err(Failure::Refused(_)) => {}
+                answer => return answer.map_err(ObjectError::from),
+            }
+        }
+        let signed = self.sign(access, object).await?;
+        Ok(self.send(verb, || build(&signed)).await?)
+    }
+
     /// Send what `build` makes, again if the store fails in a way that
     /// another try may fix.
     async fn send(
         &self,
         verb: &'static str,
         build: impl Fn() -> reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, ObjectError> {
+    ) -> Result<reqwest::Response, Failure> {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -143,14 +175,19 @@ impl HttpObjects {
                     if status.is_success() {
                         return Ok(response);
                     }
-                    if status == reqwest::StatusCode::NOT_FOUND {
-                        return Err(ObjectError::NotFound);
+                    // Not the body: it is the store's to word, and may quote
+                    // the request.
+                    let message = format!("{verb}: HTTP {}", status.as_u16());
+                    match status {
+                        reqwest::StatusCode::NOT_FOUND => return Err(Failure::NotFound),
+                        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                            return Err(Failure::Refused(message));
+                        }
+                        _ => {}
                     }
                     let again = status.is_server_error()
                         || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-                    // Not the body: it is the store's to word, and may quote
-                    // the request.
-                    (format!("{verb}: HTTP {}", status.as_u16()), again)
+                    (message, again)
                 }
                 // Not the error's own text: it includes the URL, which is a
                 // credential.
@@ -160,8 +197,27 @@ impl HttpObjects {
                 (_, true) if attempt < ATTEMPTS => {
                     tokio::time::sleep(Duration::from_millis(100 << (2 * (attempt - 1)))).await;
                 }
-                (message, _) => return Err(ObjectError::Failed(message)),
+                (message, _) => return Err(Failure::Failed(message)),
             }
+        }
+    }
+}
+
+/// How a request to the store failed.
+enum Failure {
+    /// The store has no such object.
+    NotFound,
+    /// The store would not take the request's authorization.
+    Refused(String),
+    /// Anything else.
+    Failed(String),
+}
+
+impl From<Failure> for ObjectError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::NotFound => ObjectError::NotFound,
+            Failure::Refused(message) | Failure::Failed(message) => ObjectError::Failed(message),
         }
     }
 }
@@ -197,10 +253,9 @@ fn with_headers(
 #[async_trait::async_trait]
 impl ObjectStore for HttpObjects {
     async fn get(&self, hash: &Hash) -> Result<Bytes, ObjectError> {
-        let signed = self.request(Access::Get, ObjectRef::to_get(*hash)).await?;
         let mut response = self
-            .send("GET", || {
-                with_headers(self.client.get(&signed.url), &signed)
+            .exchange(Access::Get, ObjectRef::to_get(*hash), |signed| {
+                with_headers(self.client.get(&signed.url), signed)
             })
             .await?;
         let mut data = BytesMut::new();
@@ -219,12 +274,9 @@ impl ObjectStore for HttpObjects {
     }
 
     async fn put(&self, hash: &Hash, data: Bytes) -> Result<(), ObjectError> {
-        let signed = self
-            .request(Access::Put, ObjectRef::to_put(*hash, &data))
-            .await?;
-        self.send("PUT", || {
+        self.exchange(Access::Put, ObjectRef::to_put(*hash, &data), |signed| {
             // A body of known length is sent with Content-Length.
-            with_headers(self.client.put(&signed.url), &signed).body(data.clone())
+            with_headers(self.client.put(&signed.url), signed).body(data.clone())
         })
         .await?;
         Ok(())
@@ -242,7 +294,7 @@ impl ObjectStore for HttpObjects {
         }
         let now = Instant::now();
         let mut signed = self.signed();
-        signed.retain(|_, (_, at)| at.elapsed() < KEEP);
+        signed.retain(|_, (request, at)| request.fresh(at.elapsed()));
         for (object, request) in objects.iter().zip(requests) {
             signed.insert((access, object.hash), (request, now));
         }
@@ -268,6 +320,8 @@ mod tests {
         seen: Mutex<Vec<String>>,
         /// Fail this many requests with a 503 first.
         fail: AtomicU64,
+        /// Refuse this many requests with a 403 first.
+        refuse: AtomicU64,
     }
 
     /// A store that keeps what is `PUT` to a path and serves it to a `GET`.
@@ -330,12 +384,16 @@ mod tests {
                             .fail
                             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                             .is_ok();
+                        let refusing = server
+                            .refuse
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                            .is_ok();
                         let (status, answer) = if failing {
                             (
                                 "503 Service Unavailable",
                                 b"the request was for a secret".to_vec(),
                             )
-                        } else if path.starts_with("/forbidden/") {
+                        } else if refusing || path.starts_with("/forbidden/") {
                             ("403 Forbidden", b"no".to_vec())
                         } else if method == "PUT" {
                             server.objects.lock().unwrap().insert(path, body);
@@ -369,6 +427,8 @@ mod tests {
         prefix: &'static str,
         calls: AtomicU64,
         signed: AtomicU64,
+        /// How long it says its requests can be made for.
+        valid_for: Option<Duration>,
     }
 
     #[async_trait::async_trait]
@@ -397,6 +457,7 @@ mod tests {
                         ("Content-Length".to_string(), "1".to_string()),
                         ("host".to_string(), "elsewhere".to_string()),
                     ],
+                    valid_for: self.valid_for,
                 })
                 .collect())
         }
@@ -410,12 +471,21 @@ mod tests {
     }
 
     async fn store(prefix: &'static str) -> (HttpObjects, Arc<TestSigner>, Arc<Server>) {
+        store_signing_for(prefix, None).await
+    }
+
+    /// A store whose signer says its requests can be made for `valid_for`.
+    async fn store_signing_for(
+        prefix: &'static str,
+        valid_for: Option<Duration>,
+    ) -> (HttpObjects, Arc<TestSigner>, Arc<Server>) {
         let server = Arc::new(Server::default());
         let signer = Arc::new(TestSigner {
             base: serve(server.clone()).await,
             prefix,
             calls: AtomicU64::new(0),
             signed: AtomicU64::new(0),
+            valid_for,
         });
         (HttpObjects::new(client(), signer.clone()), signer, server)
     }
@@ -477,6 +547,53 @@ mod tests {
         assert_eq!(signer.calls.load(Ordering::Relaxed), 3);
     }
 
+    /// A request signed ahead of its use may have run out by then. One the
+    /// signer says is short-lived is not used once half its time is gone,
+    /// and one the store refuses anyway is signed again, once.
+    #[tokio::test]
+    async fn a_request_signed_ahead_is_not_trusted_to_last() {
+        let chunks: Vec<Bytes> = (0..3u8).map(|i| Bytes::from(vec![i; 100])).collect();
+        let hashes: Vec<Hash> = chunks.iter().map(|c| hash(c)).collect();
+        let gets: Vec<ObjectRef> = hashes.iter().map(|h| ObjectRef::to_get(*h)).collect();
+
+        let (objects, signer, server) = store("bucket").await;
+        for (h, data) in hashes.iter().zip(&chunks) {
+            objects.put(h, data.clone()).await.unwrap();
+        }
+        let (calls, requests) = (
+            || signer.calls.load(Ordering::Relaxed),
+            || server.seen.lock().unwrap().len(),
+        );
+        // Used soon, a request signed ahead is the one that is made.
+        objects.prepare(Access::Get, &gets).await.unwrap();
+        let (signed, made) = (calls(), requests());
+        assert_eq!(objects.get(&hashes[0]).await.unwrap(), chunks[0]);
+        assert_eq!((calls(), requests()), (signed, made + 1));
+        // One that the store refuses all the same is signed again and made
+        // once more.
+        server.refuse.store(1, Ordering::Relaxed);
+        assert_eq!(objects.get(&hashes[1]).await.unwrap(), chunks[1]);
+        assert_eq!((calls(), requests()), (signed + 1, made + 3));
+        // A request signed just now that the store refuses is its answer.
+        server.refuse.store(1, Ordering::Relaxed);
+        let error = objects.get(&hashes[1]).await.unwrap_err();
+        assert_eq!(error.to_string(), "object store: GET: HTTP 403");
+        assert_eq!((calls(), requests()), (signed + 2, made + 4));
+
+        // A signer that gives its requests two milliseconds: past half of
+        // that, one signed ahead is not made at all. It is signed again.
+        let (objects, signer, server) =
+            store_signing_for("bucket", Some(Duration::from_millis(2))).await;
+        objects.put(&hashes[2], chunks[2].clone()).await.unwrap();
+        objects.prepare(Access::Get, &gets).await.unwrap();
+        let signed = signer.calls.load(Ordering::Relaxed);
+        let made = server.seen.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(objects.get(&hashes[2]).await.unwrap(), chunks[2]);
+        assert_eq!(signer.calls.load(Ordering::Relaxed), signed + 1);
+        assert_eq!(server.seen.lock().unwrap().len(), made + 1);
+    }
+
     #[tokio::test]
     async fn failures_name_the_status_and_nothing_else() {
         let (objects, _signer, server) = store("forbidden").await;
@@ -504,6 +621,7 @@ mod tests {
             prefix: "secret-signature",
             calls: AtomicU64::new(0),
             signed: AtomicU64::new(0),
+            valid_for: None,
         });
         let objects = HttpObjects::new(client(), nowhere);
         let error = objects.get(&h).await.unwrap_err().to_string();
