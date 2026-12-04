@@ -323,7 +323,10 @@ fn spawn(
         );
         return Ok(Err(RunError::SpawnFailed));
     };
+    // A piped command's handle holds its live slot, so it's refused at once
+    // rather than waiting for one (see `Spawner::prepare`).
     let prepared = match spawner.prepare(
+        false,
         cmd,
         args,
         env,

@@ -220,6 +220,13 @@ struct Args {
     #[arg(long, default_value_t = 256 * 1024 * 1024, env = "ERYX_MAX_CHILD_MEMORY_BYTES")]
     max_child_memory_bytes: u64,
 
+    /// How long a command a shell execution starts may wait for room, a
+    /// place among its 64 running commands or memory in its pool, before
+    /// it's refused, so `&` and `xargs -P` fan-outs slow down rather than
+    /// fail. 0 refuses at once.
+    #[arg(long, default_value_t = 30, env = "ERYX_MAX_CHILD_SPAWN_WAIT_SECS")]
+    max_child_spawn_wait_secs: u64,
+
     /// Where a request's mounts (`ExecuteRequest.mounts`) may go. A root
     /// with a trailing slash, like the default /mnt/, takes mounts below it;
     /// one without, like /workspace, takes a mount at it too. Repeat for more
@@ -1201,6 +1208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_open_host_files: args.max_open_host_files,
         max_child_host_bytes: args.max_child_host_bytes,
         max_child_memory_bytes: args.max_child_memory_bytes,
+        max_child_spawn_wait: Duration::from_secs(args.max_child_spawn_wait_secs),
         allow_plaintext_secrets: args.allow_plaintext_secrets,
         mounts: MountLimits {
             max_mounts: args.max_mounts,

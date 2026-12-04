@@ -2602,6 +2602,14 @@ impl<'a> ExecuteBuilder<'a> {
         self
     }
 
+    /// Limit how long a child spawn waits for room (default 30 seconds; see
+    /// [`ResourceLimits::max_child_spawn_wait`](crate::ResourceLimits::max_child_spawn_wait)).
+    #[must_use]
+    pub fn with_max_child_spawn_wait(mut self, wait: Option<std::time::Duration>) -> Self {
+        self.child_limits.spawn_wait = wait;
+        self
+    }
+
     /// Give this execution's child processes network, through a proxy that
     /// lives as long as the execution.
     pub(crate) fn with_child_network(mut self, net: crate::process::ChildNet) -> Self {

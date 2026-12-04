@@ -315,12 +315,25 @@ A shell sandbox's commands run as child processes, whose memory is outside
   arguments and environments may hold.
 
 At most 64 commands may be running at once (`eryx: too many commands running
-(limit 64)`), whatever the pool's size. Raising `max_child_memory_bytes` raises
-how much host memory one execution can use, so size it for the host's memory
-and the number of concurrent executions. Neither limit is cleared by
+(limit 64)`), whatever the pool's size.
+
+A command that finds either limit full waits for room, so commands started in
+the background (`&`, `xargs -P`) run a few at a time rather than failing. It
+waits up to `max_child_spawn_wait` (default 30 seconds) for others to finish,
+then is refused with the messages above. Only starting waits: a running command
+whose memory grows past the pool fails at once, as it can't wait on memory it
+might be the one to give back. A command bigger than the whole pool is refused
+at once, and so is one started while 256 others already wait. A pipeline's
+later stages can wait on its earlier ones, so a pipeline too big for the pool
+now fails after the wait rather than at once. Set `max_child_spawn_wait` to
+zero to refuse at once.
+
+Raising `max_child_memory_bytes` raises how much host memory one execution can
+use, so size it for the host's memory and the number of concurrent executions. Neither limit is cleared by
 `ResourceLimits::unlimited()`. pyeryx can't set them yet; the gRPC server takes
 them as `resource_limits.max_child_memory_bytes` and `max_child_host_bytes`,
-capped by `--max-child-memory-bytes` and `--max-child-host-bytes`.
+capped by `--max-child-memory-bytes` and `--max-child-host-bytes`, and sets the
+wait for every request with `--max-child-spawn-wait-secs`.
 
 ```rust
 # extern crate eryx;
