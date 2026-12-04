@@ -95,4 +95,9 @@ pub enum VfsError {
     /// (`OSError` in Python), the same as a full disk.
     #[error("filesystem full: {0}")]
     QuotaExceeded(String),
+
+    /// What a filesystem plugin answered: its own WASI error code, passed to
+    /// the sandbox as it is.
+    #[error("filesystem plugin: {0:?}")]
+    Plugin(crate::hybrid_bindings::types::ErrorCode),
 }

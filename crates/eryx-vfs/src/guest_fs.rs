@@ -2,18 +2,17 @@
 //! storage: see [`GuestFsStorage`].
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use tokio::sync::Mutex;
 use wasmtime::component::{Component, HasSelf, Linker};
-use wasmtime::{Config, Engine, ResourceLimiter, Store};
+use wasmtime::{Config, Engine, Store};
 
 use crate::error::{VfsError, VfsResult};
+use crate::guest_common::{Carried, Memory, stopped};
 use crate::storage::{DirEntry, Metadata, VfsStorage};
 
 mod bindings {
@@ -165,38 +164,6 @@ impl Default for GuestFsOptions {
     }
 }
 
-/// Bounds the guest's memory, and remembers the most it had.
-struct Memory {
-    limit: usize,
-    peak: usize,
-}
-
-impl ResourceLimiter for Memory {
-    fn memory_growing(
-        &mut self,
-        _current: usize,
-        desired: usize,
-        _maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        if desired > self.limit {
-            return Ok(false);
-        }
-        self.peak = self.peak.max(desired);
-        Ok(true)
-    }
-
-    fn table_growing(
-        &mut self,
-        _current: usize,
-        _desired: usize,
-        _maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        // A table's entries are a few bytes each, and the guest's own
-        // maximum bounds them.
-        Ok(true)
-    }
-}
-
 /// What a filesystem guest's store holds. Its backing is all of it that a
 /// [`GuestFsBacking`] sees.
 pub struct GuestFsState<B> {
@@ -249,10 +216,6 @@ fn error(e: Errno) -> VfsError {
         }
         Errno::NotMounted => VfsError::Storage("the filesystem is not mounted".to_string()),
     }
-}
-
-fn stopped() -> VfsError {
-    VfsError::Io("the filesystem has stopped".to_string())
 }
 
 fn time(nanos: u64) -> SystemTime {
@@ -433,57 +396,6 @@ impl<B: GuestFsBacking> Mounted<B> {
 
     async fn sync(&mut self) -> VfsResult<()> {
         call!(self, |fs, store| fs.call_sync(store))
-    }
-}
-
-/// An operation on the filesystem guest that, once begun, is carried to its
-/// end whatever becomes of whoever asked for it.
-///
-/// It runs where it is first polled, and most operations finish there. One
-/// that can't (the guest is busy with another, its storage has to be
-/// waited for, it has computed for a while) is handed to a task of its own
-/// at that point, and what is awaited from then on is the task. So an
-/// operation never depends on its caller to make progress: a caller that
-/// stops polling it, as a stream does between a write and the next time
-/// its program looks, or one that goes away, holds up nothing and leaves
-/// nothing half done. A guest left part-way through a call could not be
-/// used again, and a run that was cut short would lose what it had not
-/// yet synced.
-struct Carried<T: Send + 'static> {
-    /// The operation, until it is first polled.
-    operation: Option<BoxFuture<'static, VfsResult<T>>>,
-    /// The task that took it over, if it did not finish there and then.
-    task: Option<tokio::task::JoinHandle<VfsResult<T>>>,
-    runtime: tokio::runtime::Handle,
-}
-
-impl<T: Send + 'static> Future for Carried<T> {
-    type Output = VfsResult<T>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<VfsResult<T>> {
-        if let Some(mut operation) = self.operation.take() {
-            if let Poll::Ready(result) = operation.as_mut().poll(cx) {
-                return Poll::Ready(result);
-            }
-            self.task = Some(self.runtime.spawn(operation));
-        }
-        let Some(task) = self.task.as_mut() else {
-            // Polled again after it finished.
-            return Poll::Pending;
-        };
-        let joined = match Pin::new(task).poll(cx) {
-            Poll::Ready(joined) => joined,
-            Poll::Pending => return Poll::Pending,
-        };
-        self.task = None;
-        Poll::Ready(match joined {
-            Ok(result) => result,
-            // A bug in the operation is its caller's to hear of, as it
-            // would have been had it run there.
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            // The runtime is shutting down, and the guest with it.
-            Err(_) => Err(stopped()),
-        })
     }
 }
 

@@ -636,6 +636,10 @@ pub enum VolumeSource {
     /// its own writes over files they share: one lower storage for them all,
     /// and a fresh upper layer per run.
     Storage(eryx_vfs::ArcStorage),
+    /// A filesystem plugin's mount: a component that is a filesystem, whose
+    /// descriptors the sandbox's are routed to. The host passes paths to it
+    /// unread; see [`eryx_vfs::PluginMount`].
+    Plugin(eryx_vfs::PluginMount),
 }
 
 #[cfg(feature = "unstable-vfs")]
@@ -676,6 +680,18 @@ impl VolumeMount {
             source: VolumeSource::Storage(eryx_vfs::ArcStorage::new(storage)),
             guest_path: guest_path.into(),
             read_only: false,
+            max_file_size: None,
+        }
+    }
+
+    /// Create a volume served by a filesystem plugin's mount; see
+    /// [`VolumeSource::Plugin`]. It is read-only if the mount is.
+    #[must_use]
+    pub fn plugin(guest_path: impl Into<String>, mount: eryx_vfs::PluginMount) -> Self {
+        Self {
+            read_only: mount.read_only(),
+            source: VolumeSource::Plugin(mount),
+            guest_path: guest_path.into(),
             max_file_size: None,
         }
     }
@@ -1013,6 +1029,11 @@ pub(crate) fn mount_volume(
         VolumeSource::Host(path) => path,
         VolumeSource::Storage(storage) => {
             ctx.add_storage_preopen(&volume.guest_path, storage.clone(), dir_perms, file_perms);
+            return Ok(());
+        }
+        // The mount says whether it is read-only, and enforces it.
+        VolumeSource::Plugin(mount) => {
+            ctx.add_plugin_preopen(&volume.guest_path, mount.clone());
             return Ok(());
         }
     };

@@ -5,7 +5,7 @@ members = ["crates/*"]
 # the bundler (wasm32-wasip2) build only for wasm and pin their dependencies
 # (brush, rolldown) with their own locks. The filesystem guest
 # (wasm32-unknown-unknown) builds only for wasm too.
-exclude = ["crates/eryx-guest-shell", "crates/eryx-bundler", "crates/eryx-guest-fs"]
+exclude = ["crates/eryx-guest-shell", "crates/eryx-bundler", "crates/eryx-guest-fs", "crates/eryx-disk-plugin"]
 
 # Dev tools (install via cargo or mise):
 # - cargo-nextest: Fast test runner (`cargo nextest run`)
