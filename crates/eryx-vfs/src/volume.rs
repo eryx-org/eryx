@@ -439,38 +439,53 @@ impl<D: Device + 'static> Mounted<D> {
 }
 
 /// An operation on the filesystem guest that, once begun, is carried to its
-/// end: by whoever awaits it, or, if they go away, by a task. A guest that
-/// was left half-way through a call could not be used again, and a run that
-/// is cut short would lose what it had not yet synced.
+/// end whatever becomes of whoever asked for it.
+///
+/// It runs where it is first polled, and most operations finish there. One
+/// that can't (the guest is busy with another, its storage has to be
+/// waited for, it has computed for a while) is handed to a task of its own
+/// at that point, and what is awaited from then on is the task. So an
+/// operation never depends on its caller to make progress: a caller that
+/// stops polling it, as a stream does between a write and the next time
+/// its program looks, or one that goes away, holds up nothing and leaves
+/// nothing half done. A guest left part-way through a call could not be
+/// used again, and a run that was cut short would lose what it had not
+/// yet synced.
 struct Carried<T: Send + 'static> {
-    operation: Option<BoxFuture<'static, T>>,
-    begun: bool,
+    /// The operation, until it is first polled.
+    operation: Option<BoxFuture<'static, VfsResult<T>>>,
+    /// The task that took it over, if it did not finish there and then.
+    task: Option<tokio::task::JoinHandle<VfsResult<T>>>,
     runtime: tokio::runtime::Handle,
 }
 
 impl<T: Send + 'static> Future for Carried<T> {
-    type Output = T;
+    type Output = VfsResult<T>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        self.begun = true;
-        let Some(operation) = self.operation.as_mut() else {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<VfsResult<T>> {
+        if let Some(mut operation) = self.operation.take() {
+            if let Poll::Ready(result) = operation.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+            self.task = Some(self.runtime.spawn(operation));
+        }
+        let Some(task) = self.task.as_mut() else {
+            // Polled again after it finished.
             return Poll::Pending;
         };
-        let result = operation.as_mut().poll(cx);
-        if result.is_ready() {
-            self.operation = None;
-        }
-        result
-    }
-}
-
-impl<T: Send + 'static> Drop for Carried<T> {
-    fn drop(&mut self) {
-        if let (true, Some(operation)) = (self.begun, self.operation.take()) {
-            self.runtime.spawn(async move {
-                operation.await;
-            });
-        }
+        let joined = match Pin::new(task).poll(cx) {
+            Poll::Ready(joined) => joined,
+            Poll::Pending => return Poll::Pending,
+        };
+        self.task = None;
+        Poll::Ready(match joined {
+            Ok(result) => result,
+            // A bug in the operation is its caller's to hear of, as it
+            // would have been had it run there.
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // The runtime is shutting down, and the guest with it.
+            Err(_) => Err(stopped()),
+        })
     }
 }
 
@@ -512,9 +527,11 @@ pub struct Unmounted<D> {
 /// again: everything after fails, and what it last flushed is what the
 /// volume has.
 ///
-/// An operation runs where it is awaited, one at a time. Once begun it is
-/// finished even if whoever awaited it goes away: see
-/// [`VfsStorage::runs_to_completion`].
+/// Operations run one at a time, in the order they began. One that has
+/// begun is finished whatever becomes of its caller: where it was first
+/// polled if it can finish there, and otherwise on a task of its own, so a
+/// caller that leaves it unpolled or goes away holds up no other
+/// operation. See [`VfsStorage::runs_to_completion`].
 ///
 /// The files are at their guest paths below `mount_path`, as for any storage
 /// volume: mount it with a volume mount at the same path.
@@ -697,14 +714,14 @@ impl<D: Device + 'static> VolumeStorage<D> {
         .await
     }
 
-    /// Await `operation`, which is finished whether or not this is.
+    /// `operation`, to be finished whether or not what this returns is.
     fn carry<T: Send + 'static>(
         &self,
-        operation: impl Future<Output = T> + Send + 'static,
+        operation: impl Future<Output = VfsResult<T>> + Send + 'static,
     ) -> Carried<T> {
         Carried {
             operation: Some(Box::pin(operation)),
-            begun: false,
+            task: None,
             runtime: self.runtime.clone(),
         }
     }

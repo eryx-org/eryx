@@ -686,6 +686,66 @@ async fn an_operation_is_finished_even_if_nobody_waits_for_it() {
     assert!(!storage.exists("/data/g").await.unwrap());
 }
 
+/// An operation that can't finish when it is first polled goes on by
+/// itself. A caller that then leaves its future alone, as a stream does
+/// between a write and the next time its program looks at it, holds up
+/// nobody: not the operation, and not the ones waiting for the guest
+/// behind it.
+#[tokio::test]
+async fn an_operation_left_unpolled_holds_up_nothing() {
+    use std::task::{Context, Poll, Waker};
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(1000));
+    let device = Unreliable {
+        inner: MemoryDevice::new(GEOMETRY),
+        fail_puts: Arc::default(),
+        hang: Arc::default(),
+        gate: Some(gate.clone()),
+    };
+    let storage = VolumeStorage::mount(guest(), device, "/data", formatting())
+        .await
+        .unwrap();
+    let storage = Arc::new(storage);
+    storage.write("/data/other", b"x").await.unwrap();
+    // From here every chunk the guest stores waits at the gate.
+    let open = gate.available_permits() as u32;
+    gate.acquire_many(open).await.unwrap().forget();
+
+    // More than a chunk of file data, so the guest stores one part-way
+    // through the write. Polled once, without a waker, and then left: what
+    // a stream's `write` does.
+    let data = noise(1, 200_000);
+    let mut write = Box::pin({
+        let (storage, data) = (storage.clone(), data.clone());
+        async move { storage.write_at("/data/big", 0, &data).await }
+    });
+    let polled = write.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(matches!(polled, Poll::Pending));
+
+    // It has the guest, so another caller's operation waits its turn.
+    let stat = tokio::spawn({
+        let storage = storage.clone();
+        async move { storage.stat("/data/other").await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!stat.is_finished());
+
+    // The storage answers again. Nobody polls the write, and still it
+    // finishes and lets the next one in.
+    gate.add_permits(1000);
+    let stat = tokio::time::timeout(Duration::from_secs(10), stat)
+        .await
+        .expect("an unpolled operation held up the next one")
+        .unwrap();
+    assert_eq!(stat.unwrap().size, 1);
+    // Asked again, it has its answer ready.
+    tokio::time::timeout(Duration::from_secs(10), write)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(storage.read("/data/big").await.unwrap(), data);
+}
+
 /// A file is as long as the sandbox says it is, and holes cost it nothing.
 /// What a read returns is held on the host, so a read is bounded whatever
 /// the file claims.

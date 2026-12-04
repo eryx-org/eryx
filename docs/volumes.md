@@ -261,12 +261,15 @@ is taken off the front of a path and the rest is passed on as a string.
 - It gets a memory limit and a time limit for each call. A guest that traps
   or runs out of time is not called again: every operation after that fails,
   and the device still has every state flushed before.
-- Operations run one at a time, where they are awaited. One that has begun
-  is finished even if whoever awaited it goes away (a sandbox that is
-  stopped): a task takes it over. A storage like this can't be asked to
-  start an operation twice, which the file streams did for storages whose
-  operations leave nothing behind when dropped; `VfsStorage::
-  runs_to_completion` tells them to keep the operation and poll it instead.
+- Operations run one at a time, in the order they began. One that has begun
+  is finished whatever becomes of its caller: where it was first polled if
+  it can finish there, and otherwise on a task of its own. So a caller that
+  goes away (a sandbox that is stopped) or leaves its operation unpolled (a
+  stream, between a write and the next time its program looks) holds up no
+  other. A storage like this can't be asked to start an operation twice,
+  which the file streams did for storages whose operations leave nothing
+  behind when dropped; `VfsStorage::runs_to_completion` tells them to keep
+  the operation and poll it instead.
 - Errors name the kind of failure and never the path.
 
 ### What the host still does with a path
