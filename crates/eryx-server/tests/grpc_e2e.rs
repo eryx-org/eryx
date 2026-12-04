@@ -4295,6 +4295,318 @@ async fn plaintext_secrets_are_rejected_by_default() {
     assert!(result.success, "{}", result.error);
 }
 
+/// A fake egress proxy on 127.0.0.1: it answers every request with a 200
+/// whose body is the request's line, and records each request's head.
+async fn fake_egress_proxy() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let received = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let received = Arc::clone(&received);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let line = head.lines().next().unwrap_or_default().to_string();
+                received.lock().unwrap().push(head);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{line}",
+                    line.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// Server limits sending every request's network through the egress proxy
+/// on `port`.
+fn egress_limits(port: u16) -> eryx_server::service::ServerLimits {
+    eryx_server::service::ServerLimits {
+        egress_proxy: Some(eryx::EgressProxy::new(&format!("http://127.0.0.1:{port}")).unwrap()),
+        ..Default::default()
+    }
+}
+
+/// On a server started with --egress-proxy, a request's network goes
+/// through the proxy: the code's requests reach it in absolute-form, for
+/// whatever host they name, with the request's `proxy_authorization`, or
+/// none if it has none. The code never sees it.
+#[tokio::test]
+async fn egress_proxy_carries_every_requests_network() {
+    use eryx_server::proto::eryx::v1::NetworkConfig;
+
+    let (port, seen) = fake_egress_proxy().await;
+    let limits = egress_limits(port);
+    let mut client = EryxClient::new(
+        start_server_with(2, |pool| EryxService::new(pool).with_limits(limits)).await,
+    );
+    let code = "import urllib.request\n\
+                with urllib.request.urlopen('https://api.example.com/x?y=1', timeout=10) as r:\n    \
+                print(r.status, r.read().decode())";
+    for proxy_authorization in ["Bearer grpc-egress-token", ""] {
+        let result = execute_half_closed(
+            &mut client,
+            ExecuteRequest {
+                code: code.to_string(),
+                network_config: Some(NetworkConfig {
+                    proxy_authorization: proxy_authorization.to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(result.success, "{}", result.error);
+        assert!(
+            result
+                .stdout
+                .contains_str("200 GET https://api.example.com/x?y=1 HTTP/1.1"),
+            "{:?}",
+            result.stdout.to_lossy()
+        );
+    }
+    let heads = seen.lock().unwrap().clone();
+    assert_eq!(heads.len(), 2, "{heads:?}");
+    assert!(
+        heads[0].contains("Proxy-Authorization: Bearer grpc-egress-token\r\n"),
+        "{heads:?}"
+    );
+    assert!(
+        !heads[1]
+            .to_ascii_lowercase()
+            .contains("proxy-authorization"),
+        "{heads:?}"
+    );
+}
+
+/// The egress proxy is a server's whole network policy: a request can't set
+/// any other (INVALID_ARGUMENT, naming the field), nor secrets, and a
+/// `proxy_authorization` that isn't a header value is refused without being
+/// echoed. A server without --egress-proxy refuses `proxy_authorization`
+/// rather than ignore it.
+#[tokio::test]
+async fn egress_proxy_requests_set_no_other_policy() {
+    use eryx_server::proto::eryx::v1::{
+        HeaderInjection, HttpHeader, HttpRule, NetworkConfig, SecretConfig,
+    };
+
+    let (port, seen) = fake_egress_proxy().await;
+    let limits = egress_limits(port);
+    let mut client = EryxClient::new(
+        start_server_with(2, |pool| EryxService::new(pool).with_limits(limits)).await,
+    );
+    let rule = || HttpRule {
+        host: "api.example.com".to_string(),
+        ..Default::default()
+    };
+    let cases = [
+        (
+            "allowed_hosts",
+            NetworkConfig {
+                allowed_hosts: vec!["api.example.com".to_string()],
+                ..Default::default()
+            },
+        ),
+        (
+            "allow_all_hosts",
+            NetworkConfig {
+                allow_all_hosts: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "blocked_networks",
+            NetworkConfig {
+                blocked_networks: vec!["10.0.0.0/8".to_string()],
+                ..Default::default()
+            },
+        ),
+        (
+            "internal_hosts",
+            NetworkConfig {
+                internal_hosts: vec!["svc.cluster.local".to_string()],
+                ..Default::default()
+            },
+        ),
+        (
+            "http_rules",
+            NetworkConfig {
+                http_rules: vec![rule()],
+                ..Default::default()
+            },
+        ),
+        (
+            "header_injections",
+            NetworkConfig {
+                header_injections: vec![HeaderInjection {
+                    headers: vec![HttpHeader {
+                        name: "Authorization".to_string(),
+                        value: "Bearer real".to_string(),
+                    }],
+                    http_rules: vec![rule()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ),
+    ];
+    for (field, network_config) in cases {
+        let err = execute_half_closed(
+            &mut client,
+            ExecuteRequest {
+                code: "print('ran')".to_string(),
+                network_config: Some(network_config),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{field}: {err}");
+        assert!(
+            err.message().contains(field) && err.message().contains("egress proxy"),
+            "{field}: {}",
+            err.message()
+        );
+    }
+
+    let err = execute_half_closed(
+        &mut client,
+        ExecuteRequest {
+            code: "print('ran')".to_string(),
+            secrets: vec![SecretConfig {
+                name: "TOKEN".to_string(),
+                value: "real-secret".to_string(),
+                allowed_hosts: vec!["api.example.com".to_string()],
+                ..Default::default()
+            }],
+            network_config: Some(NetworkConfig::default()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    assert!(err.message().contains("egress proxy"), "{}", err.message());
+
+    let err = execute_half_closed(
+        &mut client,
+        ExecuteRequest {
+            code: "print('ran')".to_string(),
+            network_config: Some(NetworkConfig {
+                proxy_authorization: "Bearer t\r\nX-Injected: 1".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    assert!(!err.message().contains("X-Injected"), "{}", err.message());
+    assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());
+
+    let mut plain = EryxClient::new(start_server().await);
+    let err = execute_half_closed(
+        &mut plain,
+        ExecuteRequest {
+            code: "print('ran')".to_string(),
+            network_config: Some(NetworkConfig {
+                proxy_authorization: "Bearer t".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    assert!(
+        err.message().contains("--egress-proxy"),
+        "{}",
+        err.message()
+    );
+}
+
+/// The shell's commands' requests go through the egress proxy too, with the
+/// request's network (MODE_INHERIT); a narrowed one can't be had.
+#[cfg(feature = "shell")]
+#[tokio::test]
+async fn egress_proxy_carries_shell_commands_requests() {
+    use eryx_server::proto::eryx::v1::child_network::Mode;
+    use eryx_server::proto::eryx::v1::{ChildNetwork, Language, NetworkConfig};
+
+    let create: eryx_server::service::PoolFactory = Arc::new(|| {
+        Box::pin(async {
+            let builder = Sandbox::embedded().shell().with_command("tc", test_cmd());
+            Ok(Arc::new(
+                SandboxPool::new(builder, PoolConfig::default().with_max_size(2)).await?,
+            ))
+        })
+    });
+    let (port, seen) = fake_egress_proxy().await;
+    let limits = egress_limits(port);
+    let channel = start_server_with(1, |pool| {
+        EryxService::new(pool)
+            .with_limits(limits)
+            .with_lazy_pool(eryx::Language::Shell, create)
+    })
+    .await;
+    let network = |mode: Mode, narrow: Option<NetworkConfig>| NetworkConfig {
+        proxy_authorization: "Bearer grpc-egress-token".to_string(),
+        child_network: Some(Box::new(ChildNetwork {
+            mode: mode as i32,
+            narrow: narrow.map(Box::new),
+        })),
+        ..Default::default()
+    };
+    let request = |network_config| ExecuteRequest {
+        code: "tc proxy-get http://api.example.com/plain".to_string(),
+        language: Language::Shell as i32,
+        network_config: Some(network_config),
+        ..Default::default()
+    };
+
+    let result = execute_request(channel.clone(), request(network(Mode::Inherit, None)))
+        .await
+        .unwrap();
+    assert!(
+        result.stdout.contains_str(" 200 OK")
+            && result
+                .stdout
+                .contains_str("GET http://api.example.com/plain HTTP/1.1"),
+        "{:?} {:?}",
+        result.stdout.to_lossy(),
+        result.stderr.to_lossy()
+    );
+    let heads = seen.lock().unwrap().clone();
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    assert!(
+        heads[0].contains("Proxy-Authorization: Bearer grpc-egress-token\r\n"),
+        "{heads:?}"
+    );
+
+    let err = execute_request(
+        channel,
+        request(network(Mode::Narrow, Some(NetworkConfig::default()))),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    assert!(err.message().contains("MODE_NARROW"), "{}", err.message());
+}
+
 /// `http_rules` refuse requests they don't allow (by path or query) before
 /// anything is sent, and a rule path that can't match or a query pattern
 /// that doesn't compile is rejected up front.
@@ -5210,6 +5522,7 @@ async fn capabilities_are_reported_by_get_info_and_every_result() {
         Capability::HeaderInjections,
         Capability::RedirectRedaction,
         Capability::WorkingDir,
+        Capability::EgressProxy,
     ]
     .map(|c| c as i32);
     assert_eq!(info.capabilities, want);

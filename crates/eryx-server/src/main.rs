@@ -272,6 +272,22 @@ struct Args {
     #[arg(long, env = "ERYX_ALLOW_PLAINTEXT_SECRETS")]
     allow_plaintext_secrets: bool,
 
+    /// Send every request's network through this HTTP proxy,
+    /// `http://host:port` or `https://host:port`, instead of to the hosts its
+    /// code names: each HTTP/1.1 request goes to the proxy in absolute-form,
+    /// with the request's `network_config.proxy_authorization`, and the
+    /// proxy decides what it may reach. Requests can then set no other
+    /// network policy (hosts, networks, HTTP rules, secrets, header
+    /// injections, narrowed child networks), and nothing but HTTP/1.1 goes
+    /// out. Can't be combined with --shell-command-tunnels.
+    #[arg(long, env = "ERYX_EGRESS_PROXY", value_name = "URL")]
+    egress_proxy: Option<String>,
+
+    /// Path to PEM-encoded CA certificates to trust for an `https://`
+    /// --egress-proxy, besides the system roots.
+    #[arg(long, env = "ERYX_EGRESS_PROXY_CA", requires = "egress_proxy")]
+    egress_proxy_ca: Option<PathBuf>,
+
     /// Path to a PEM-encoded TLS certificate chain.
     ///
     /// Enables TLS for the gRPC transport. Must be provided together with
@@ -610,6 +626,32 @@ fn build_tls_config(args: &Args) -> Result<Option<ServerTlsConfig>, Box<dyn std:
     }
 
     Ok(Some(tls))
+}
+
+/// The --egress-proxy, trusting --egress-proxy-ca's certificates, if one is
+/// configured.
+fn egress_proxy(args: &Args) -> Result<Option<eryx::EgressProxy>, String> {
+    let Some(url) = &args.egress_proxy else {
+        return Ok(None);
+    };
+    // A blind tunnel would carry what the proxy can't read.
+    if !args.shell_command_tunnels.is_empty() {
+        return Err(
+            "--shell-command-tunnels can't be used with --egress-proxy: blind tunnels can't go \
+             through it"
+                .into(),
+        );
+    }
+    let mut proxy = eryx::EgressProxy::new(url).map_err(|e| format!("--egress-proxy: {e}"))?;
+    if let Some(path) = &args.egress_proxy_ca {
+        let pem = std::fs::read(path)
+            .map_err(|e| format!("failed to read --egress-proxy-ca {}: {e}", path.display()))?;
+        proxy = proxy
+            .with_root_certs_pem(&pem)
+            .map_err(|e| format!("--egress-proxy-ca {}: {e}", path.display()))?;
+    }
+    tracing::info!(proxy = %proxy.url(), "sending every request's network through the egress proxy");
+    Ok(Some(proxy))
 }
 
 /// The shell's external commands: the --shell-command ones (and python),
@@ -979,6 +1021,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let addr = args.listen_addr.parse()?;
+    let egress_proxy = egress_proxy(&args)?;
 
     let pool_config = PoolConfig::default()
         .with_max_size(args.pool_max_size)
@@ -1175,6 +1218,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_child_host_bytes: args.max_child_host_bytes,
         max_child_memory_bytes: args.max_child_memory_bytes,
         allow_plaintext_secrets: args.allow_plaintext_secrets,
+        egress_proxy,
         mounts: MountLimits {
             max_mounts: args.max_mounts,
             max_ops: args.max_mount_ops,

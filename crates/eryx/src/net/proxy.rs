@@ -889,6 +889,13 @@ async fn connect(
     port: u16,
 ) -> Result<(), ProxyError> {
     let policy = &shared.policy;
+    // The egress proxy only takes requests it can read.
+    if shared.allow_tunnels && policy.is_proxied() {
+        count::deny(Denial::TunnelRefused);
+        return Err(ProxyError::Refused(
+            "blind tunnels can't go through the egress proxy".into(),
+        ));
+    }
     let upstream = policy.connect(host, port, shared.connect_timeout).await?;
 
     if shared.allow_tunnels {
