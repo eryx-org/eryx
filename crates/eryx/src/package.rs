@@ -443,8 +443,6 @@ impl ExtractedPackage {
     }
 }
 
-/// Extract a tar archive into `dest`, accepting only regular files and
-/// directories that stay inside it, within the size and entry limits.
 /// Refuse packages in `dir` built for another eryx: a `*.dist-info` whose
 /// `ERYX_ABI` isn't [`WHEEL_ABI`]. Their extension modules would fail to link
 /// with an unresolved symbol at best. A package without the marker (pure
@@ -473,6 +471,8 @@ fn check_abi(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Extract a tar archive into `dest`, accepting only regular files and
+/// directories that stay inside it, within the size and entry limits.
 fn unpack_tar<R: Read>(reader: R, dest: &Path) -> Result<(), Error> {
     let extract_error =
         |e: std::io::Error| ErrorKind::Initialization(format!("Failed to extract tar.gz: {e}"));
