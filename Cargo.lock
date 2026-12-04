@@ -1103,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "eryx"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "eryx-build"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -1173,14 +1173,14 @@ dependencies = [
 
 [[package]]
 name = "eryx-guest-call"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "wit-dylib-ffi",
 ]
 
 [[package]]
 name = "eryx-guest-js"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "eryx-guest-call",
  "httparse",
@@ -1190,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "eryx-guest-python"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "eryx-guest-call",
  "pyo3",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "eryx-linker-wasm"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "wasm-bindgen",
  "wit-component",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "eryx-macros"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "eryx",
  "proc-macro2",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "eryx-precompile"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "eryx-python"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "eryx-runtime"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "eryx-server"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "eryx-vfs"
-version = "0.14.6"
+version = "0.14.7"
 dependencies = [
  "ambient-authority",
  "anyhow",
@@ -5532,7 +5532,7 @@ dependencies = [
 
 [[package]]
 name = "wit-dylib-ffi"
-version = "0.16.6"
+version = "0.17.0"
 
 [[package]]
 name = "wit-parser"
