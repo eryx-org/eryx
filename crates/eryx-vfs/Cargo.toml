@@ -19,6 +19,9 @@ async-trait.workspace = true
 bitflags = "2"
 bytes.workspace = true
 cap-primitives = "4"
+# A volume's chunks: what `VolumeStorage` gives its filesystem guest.
+eryx-volume = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
 # /dev/urandom.
 rand.workspace = true
 serde = { workspace = true, optional = true }
@@ -36,6 +39,9 @@ rustix = { workspace = true, features = ["fs", "process"] } #unified
 ## Derive serde `Serialize`/`Deserialize` on the snapshot types, enabling
 ## persistence of an `InMemoryStorage` snapshot to bytes.
 serde = ["dep:serde"]
+## `VolumeStorage`: storage in a volume of opaque chunks (`eryx-volume`),
+## with the filesystem run in the sandbox as a guest of its own.
+volume = ["dep:eryx-volume", "dep:futures", "tokio/rt", "tokio/time"]
 
 # The repo's feature-combinations CI runs `cargo check-all-features -- -p eryx`,
 # which pins `-p eryx` while enumerating every workspace crate's features —
@@ -43,12 +49,22 @@ serde = ["dep:serde"]
 # and errors ("package 'eryx' does not contain this feature"). Exclude it from
 # the powerset; it's exercised directly by eryx-vfs's own tests + downstream.
 [package.metadata.cargo-all-features]
-denylist = ["serde"]
+denylist = ["serde", "volume"]
 
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# tests/volume.rs makes a component of the filesystem guest it builds.
+wit-component.workspace = true
+
+[[test]]
+name = "volume"
+required-features = ["volume"]
+
+[[example]]
+name = "volume_tree"
+required-features = ["volume"]
 
 [lints]
 workspace = true

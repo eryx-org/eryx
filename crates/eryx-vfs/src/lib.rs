@@ -10,6 +10,8 @@
 //! - [`VfsStorage`] - A trait for pluggable storage backends
 //! - [`InMemoryStorage`] - An in-memory implementation for testing
 //! - [`OverlayStorage`] - A copy-on-write overlay of a read-only storage
+//! - `VolumeStorage` (feature `volume`) - files in a volume of opaque
+//!   chunks, served by a filesystem that runs in the sandbox
 //! - WASI host implementations that bridge storage to the component model
 //!
 //! ## Usage
@@ -46,6 +48,8 @@ mod perms;
 pub mod scrubbing;
 mod storage;
 mod streams;
+#[cfg(feature = "volume")]
+mod volume;
 mod wasi_impl;
 
 pub use error::{VfsError, VfsResult};
@@ -65,6 +69,8 @@ pub use storage::{
     ArcStorage, DEFAULT_MAX_BYTES, DirEntry, ENTRY_OVERHEAD_BYTES, InMemorySnapshot,
     InMemoryStorage, MAX_ENTRIES, Metadata, SharedLimit, VfsStorage,
 };
+#[cfg(feature = "volume")]
+pub use volume::{Unmounted, VolumeFs, VolumeMountOptions, VolumeStorage, VolumeUsage};
 pub use wasi_impl::{VfsCtx, VfsState};
 
 // Permission types. Vendored rather than re-exported from wasmtime-wasi, which

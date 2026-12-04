@@ -42,7 +42,16 @@ crates/
 │                          # the `shell-guest-lint` job.
 ├── eryx-python/           # Python bindings (PyO3/maturin)
 ├── eryx-precompile/       # CLI tool for AOT compilation
-└── eryx-vfs/              # Virtual filesystem for WASM
+├── eryx-vfs/              # Virtual filesystem for WASM
+├── eryx-volume/           # Volumes: numbered opaque chunks in an object
+│                          # store (S3, a directory). Host side only, and
+│                          # never reads what a sandbox wrote. docs/volumes.md
+├── eryx-volfs/            # The filesystem kept on a volume: paths, inodes,
+│                          # layout. Plain Rust, tested natively
+└── eryx-guest-fs/         # eryx-volfs as a guest (wasm32-unknown-unknown):
+                           # what eryx-vfs's VolumeStorage runs. Its own
+                           # workspace, like the shell guest; CI lints it in
+                           # the `fs-guest-lint` job
 ```
 
 ## Tooling

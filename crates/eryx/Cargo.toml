@@ -238,6 +238,10 @@ anyhow.workspace = true
 async-trait.workspace = true
 criterion.workspace = true
 crossterm.workspace = true
+# tests/volume_storage.rs: a storage volume whose filesystem runs in the
+# sandbox, on chunks the host only stores.
+eryx-vfs = { workspace = true, features = ["volume"] }
+eryx-volume.workspace = true
 # Renders the command counters in the tests
 metrics-exporter-prometheus.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

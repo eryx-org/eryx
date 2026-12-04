@@ -1,0 +1,37 @@
+[package]
+name = "eryx-volume"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Volumes for the eryx sandbox: numbered arrays of opaque chunks kept in an object store"
+
+[features]
+default = ["http"]
+## Objects behind signed URLs (`HttpObjects`) and an S3 signer (`S3Signer`).
+http = ["dep:hmac", "dep:reqwest", "dep:url"]
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+hex.workspace = true
+hmac = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+# tests/s3.rs makes requests of its own beside the store's.
+reqwest.workspace = true
+# reqwest makes no client without a TLS provider, even for plain HTTP.
+rustls = { workspace = true, features = ["aws-lc-rs"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
+
+[lints]
+workspace = true
