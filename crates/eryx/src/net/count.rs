@@ -9,7 +9,9 @@
 use super::{TcpError, TlsError};
 
 /// Connections dialled, by `transport` (`tcp`, or `tls` for a handshake
-/// that completed on one).
+/// that completed on one). Through an egress proxy, each `tcp` one is to
+/// the proxy, and the code's TLS upgrades aren't handshakes, so aren't
+/// counted.
 const CONNECTIONS_TOTAL: &str = "eryx_net_connections_total";
 /// Dials and handshakes that failed, by `reason`.
 const CONNECT_FAILURES_TOTAL: &str = "eryx_net_connect_failures_total";

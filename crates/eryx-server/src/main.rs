@@ -284,7 +284,8 @@ struct Args {
     egress_proxy: Option<String>,
 
     /// Path to PEM-encoded CA certificates to trust for an `https://`
-    /// --egress-proxy, besides the system roots.
+    /// --egress-proxy, besides the system roots. With an `http://` one,
+    /// which has no TLS to verify, the server refuses to start.
     #[arg(long, env = "ERYX_EGRESS_PROXY_CA", requires = "egress_proxy")]
     egress_proxy_ca: Option<PathBuf>,
 
@@ -1325,6 +1326,35 @@ mod tests {
         assert!(!args.metrics_native_histograms);
         let args = Args::try_parse_from(["eryx-server", "--metrics-native-histograms"]).unwrap();
         assert!(args.metrics_native_histograms);
+    }
+
+    /// The server won't start with an egress proxy setting that can't
+    /// apply: --egress-proxy-ca for an `http://` proxy, which has no TLS to
+    /// verify, or --shell-command-tunnels, which can't go through one.
+    #[test]
+    fn egress_proxy_flags_refuse_what_cant_apply() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(std::iter::once("eryx-server").chain(extra.iter().copied()))
+                .unwrap()
+        };
+        assert_eq!(egress_proxy(&parse(&[])).unwrap(), None);
+        let https = ["--egress-proxy", "https://egress.internal:8443"];
+        let proxy = egress_proxy(&parse(&https)).unwrap().unwrap();
+        assert_eq!(proxy.url(), "https://egress.internal:8443");
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        let cert = rcgen::generate_simple_self_signed(vec!["egress.internal".into()]).unwrap();
+        std::fs::write(&ca, cert.cert.pem()).unwrap();
+        let ca = ca.to_str().unwrap();
+        let with_ca = |url| egress_proxy(&parse(&["--egress-proxy", url, "--egress-proxy-ca", ca]));
+        assert!(with_ca("https://egress.internal").unwrap().is_some());
+        let err = with_ca("http://egress.internal:3128").unwrap_err();
+        assert!(err.contains("https://"), "{err}");
+
+        let tunnels = ["--shell-command-tunnels", "git"];
+        let err = egress_proxy(&parse(&[https.as_slice(), &tunnels].concat())).unwrap_err();
+        assert!(err.contains("--shell-command-tunnels"), "{err}");
     }
 
     #[test]

@@ -224,7 +224,14 @@ print('loopback:', fetch('http://127.0.0.1:9/x'))
         );
         assert!(!head.contains("guest"), "{head}");
         assert!(head.contains("Authorization: Bearer fake\r\n"), "{head}");
+        assert_eq!(head.to_ascii_lowercase().matches("\r\nhost:").count(), 1);
     }
+    // urllib sent the URL's spelling (`Host: API.Example.com.:8443`).
+    assert!(
+        requests[2].contains("\r\nHost: api.example.com:8443\r\n"),
+        "{}",
+        requests[2]
+    );
 }
 
 /// Only HTTP/1.1 requests for the connection's host go out: another

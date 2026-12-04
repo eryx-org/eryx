@@ -376,7 +376,10 @@ impl NetPolicy {
         timeout: Duration,
     ) -> Result<Wire, TlsError> {
         let connected = self.tls_connect_uncounted(tcp, server_name, timeout).await;
-        count::handshaken(&connected);
+        // Through an egress proxy there was no handshake to count.
+        if self.egress.is_none() {
+            count::handshaken(&connected);
+        }
         connected
     }
 

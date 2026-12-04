@@ -398,8 +398,9 @@ Proxy-Authorization: Bearer <token>
 ```
 
 The scheme, host and port are the connection's, whatever the request said,
-and the host is spelled one way (lowercase, no trailing dot, an address in its
-canonical form). Any `Proxy-Authorization` the code sends is dropped, and it
+and so is the `Host` header, the code's own replaced. The host is spelled one
+way (lowercase, no trailing dot, an address in its canonical form). Any
+`Proxy-Authorization` the code sends is dropped, and it
 never sees the proxy's. Names aren't resolved or checked on the host: the
 proxy does both, and its responses (its refusals included) reach the code as
 the host's.

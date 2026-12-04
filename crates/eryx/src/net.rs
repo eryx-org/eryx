@@ -429,9 +429,10 @@ impl NetConfig {
     /// to the host the code named, the sandbox connects to the proxy, one
     /// connection for each of the code's, and sends each request there in
     /// absolute-form (`GET https://api.example.com/path HTTP/1.1`, RFC 9112
-    /// section 3.2.2): its scheme, host and port the connection's, with the
-    /// proxy's `Proxy-Authorization` (see [`EgressProxy::with_authorization`])
-    /// and without any the code sent. The code sees the proxy's responses as
+    /// section 3.2.2): its scheme, host and port the connection's, and so its
+    /// `Host` header, with the proxy's `Proxy-Authorization` (see
+    /// [`EgressProxy::with_authorization`]) and without any the code sent.
+    /// The code sees the proxy's responses as
     /// the host's, its refusals included. Hosts aren't resolved or checked
     /// here: the proxy does both.
     ///
@@ -5160,6 +5161,35 @@ mod tests {
             );
         }
         assert!(!rendered.contains("blocked.example"), "{rendered}");
+    }
+
+    /// Through an egress proxy, the dial to the proxy is the connection
+    /// counted, and the code's TLS upgrade isn't counted as a handshake: the
+    /// proxy makes the TLS connection, if any.
+    #[tokio::test]
+    async fn proxied_tls_upgrades_are_not_handshakes() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = EgressProxy::new(&format!("http://127.0.0.1:{port}")).unwrap();
+        let config = NetConfig::default().with_egress_proxy(proxy);
+        let mut m = ConnectionManager::new(config, HashMap::new()).unwrap();
+
+        let (connected, _proxy) = tokio::join!(m.tcp_connect("api.example.com", 443, 0), async {
+            listener.accept().await.unwrap().0
+        });
+        m.tls_upgrade(connected.unwrap(), "api.example.com", 0)
+            .await
+            .unwrap();
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"eryx_net_connections_total{transport="tcp"} 1"#),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(r#"transport="tls""#), "{rendered}");
     }
 
     /// A write reports the guest's own length, all of the (substituted) bytes

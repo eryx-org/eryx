@@ -102,7 +102,9 @@ impl EgressProxy {
     }
 
     /// Trust `cert_der` (a DER certificate) for the proxy's TLS, besides the
-    /// system roots.
+    /// system roots. Only an `https://` proxy has TLS to verify: an
+    /// `http://` one with a root certificate fails validation, rather than
+    /// leave whoever gave it thinking the connection is verified.
     #[must_use]
     pub fn with_root_cert(mut self, cert_der: impl Into<Vec<u8>>) -> Self {
         self.root_certs.push(cert_der.into());
@@ -114,8 +116,12 @@ impl EgressProxy {
     ///
     /// # Errors
     ///
-    /// Fails if `pem` holds no certificate, or one that doesn't parse.
+    /// Fails if the proxy is an `http://` one, with no TLS to verify, or if
+    /// `pem` holds no certificate, or one that doesn't parse.
     pub fn with_root_certs_pem(mut self, pem: &[u8]) -> Result<Self, String> {
+        if !self.tls {
+            return Err(PLAIN_WITH_ROOTS.into());
+        }
         let before = self.root_certs.len();
         for cert in CertificateDer::pem_slice_iter(pem) {
             let cert = cert.map_err(|e| format!("egress proxy CA certificate: {e}"))?;
@@ -145,8 +151,12 @@ impl EgressProxy {
 
     /// Fail if the authorization can't be a header value: empty, or with a
     /// control character (a CR or LF would end the header, letting it add
-    /// others).
+    /// others); or if an `http://` proxy has root certificates, which it
+    /// would never use.
     pub(super) fn validate(&self) -> Result<(), String> {
+        if !self.tls && !self.root_certs.is_empty() {
+            return Err(PLAIN_WITH_ROOTS.into());
+        }
         if let Some(value) = &self.authorization
             && (value.trim().is_empty() || value.chars().any(|c| c.is_control() && c != '\t'))
         {
@@ -159,6 +169,10 @@ impl EgressProxy {
         Ok(())
     }
 }
+
+/// What root certificates for an `http://` proxy are told.
+const PLAIN_WITH_ROOTS: &str =
+    "root certificates are for an https:// egress proxy: an http:// one has no TLS to verify";
 
 impl std::fmt::Debug for EgressProxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -281,7 +295,7 @@ pub(super) struct Forward {
     /// `scheme://host[:port]` of the connection's destination, if its host
     /// can be put in a URL (connecting checked it can).
     origin: Option<String>,
-    /// Its `host[:port]`, for a request with no `Host` header.
+    /// Its `host[:port]`, every request's `Host`.
     authority: Option<String>,
     authorization: Option<Arc<str>>,
 }
@@ -300,10 +314,12 @@ impl Forward {
     /// request line, headers that frame it unambiguously and name only the
     /// connection's host) as the proxy gets it: its target in absolute-form
     /// on the connection's origin (RFC 9112 section 3.2.2), so the scheme,
-    /// host and port are the connection's whatever the request said; a
-    /// `Host` header if it had none; without the headers addressed to a
-    /// proxy (`Proxy-Authorization`, `Proxy-Connection`); and with the
-    /// proxy's `Proxy-Authorization`.
+    /// host and port are the connection's whatever the request said; the
+    /// connection's `Host` in place of any it had, since that section has a
+    /// request's `Host` be its target's authority, and the code's could
+    /// spell the host another way or name another port; without the headers
+    /// addressed to a proxy (`Proxy-Authorization`, `Proxy-Connection`); and
+    /// with the proxy's `Proxy-Authorization`.
     ///
     /// # Errors
     ///
@@ -337,21 +353,19 @@ impl Forward {
             }
         };
         let mut out = String::with_capacity(text.len() + origin.len() + 64);
-        out.push_str(&format!("{method} {origin}{path} {version}\r\n"));
-        let mut has_host = false;
+        out.push_str(&format!(
+            "{method} {origin}{path} {version}\r\nHost: {authority}\r\n"
+        ));
         for line in text.lines().skip(1).filter(|line| !line.is_empty()) {
             let name = line.split(':').next().unwrap_or_default().trim();
-            if name.eq_ignore_ascii_case("proxy-authorization")
-                || name.eq_ignore_ascii_case("proxy-connection")
+            if ["host", "proxy-authorization", "proxy-connection"]
+                .iter()
+                .any(|own| name.eq_ignore_ascii_case(own))
             {
                 continue;
             }
-            has_host |= name.eq_ignore_ascii_case("host");
             out.push_str(line);
             out.push_str("\r\n");
-        }
-        if !has_host {
-            out.push_str(&format!("Host: {authority}\r\n"));
         }
         if let Some(authorization) = &self.authorization {
             out.push_str("Proxy-Authorization: ");
@@ -473,6 +487,17 @@ mod tests {
                 .with_root_certs_pem(b"not a certificate")
                 .is_err()
         );
+
+        // An http:// proxy has no TLS for them to verify, so they're refused
+        // rather than ignored.
+        let plain = || EgressProxy::new("http://egress.internal:3128").unwrap();
+        let err = plain()
+            .with_root_certs_pem(cert.cert.pem().as_bytes())
+            .unwrap_err();
+        assert!(err.contains("https://"), "{err}");
+        let plain = plain().with_root_cert(cert.cert.der().to_vec());
+        assert!(plain.validate().is_err());
+        assert!(Egress::new(&plain).is_err());
     }
 
     #[test]
@@ -565,8 +590,23 @@ mod tests {
                 "GET http://api.test:8080 HTTP/1.1\r\nHost: api.test\r\n\r\n"
             )
             .unwrap(),
-            "GET http://api.test:8080/ HTTP/1.1\r\nHost: api.test\r\n\r\n"
+            "GET http://api.test:8080/ HTTP/1.1\r\nHost: api.test:8080\r\n\r\n"
         );
+        // The code's `Host` never goes on, however it spells the host or
+        // whichever port it names: it's the target's authority, as RFC 9112
+        // section 3.2.2 has it.
+        for host in ["API.TEST.", "api.test:22", "api.test:443"] {
+            assert_eq!(
+                rewrite(
+                    &https,
+                    &format!("GET /x HTTP/1.1\r\nhost: {host}\r\nAccept: */*\r\n\r\n")
+                )
+                .unwrap(),
+                "GET https://api.test/x HTTP/1.1\r\nHost: api.test\r\nAccept: */*\r\n\
+                 Proxy-Authorization: Bearer t0k3n\r\n\r\n",
+                "{host}"
+            );
+        }
         assert!(rewrite(&http, "OPTIONS * HTTP/1.1\r\nHost: api.test\r\n\r\n").is_err());
         assert!(rewrite(&http, "GET relative HTTP/1.1\r\n\r\n").is_err());
     }
