@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use eryx_volume::{
-    Access, Device, Geometry, Hash, HttpObjects, ObjectError, ObjectStore, S3Config, S3Signer,
-    UrlSigner, Volume, VolumeOptions,
+    Access, Device, Geometry, Hash, HttpObjects, ObjectError, ObjectRef, ObjectStore, S3Config,
+    S3Signer, UrlSigner, Volume, VolumeOptions,
 };
 
 fn config() -> S3Config {
@@ -43,6 +43,7 @@ fn config() -> S3Config {
         session_token: std::env::var("ERYX_VOLUME_TEST_S3_SESSION_TOKEN").ok(),
         path_style: true,
         expires: Duration::from_secs(300),
+        bind_content: false,
     }
 }
 
@@ -73,16 +74,20 @@ async fn objects_round_trip_through_s3() {
     assert!(matches!(store.get(&hash).await, Err(ObjectError::NotFound)));
     store.put(&hash, data.clone()).await.unwrap();
     assert_eq!(store.get(&hash).await.unwrap(), data);
-    // An empty object, and a batch signed in one go.
+    // A batch signed in one go.
     let batch: Vec<(Hash, Bytes)> = (2..12)
         .map(|seed| object(seed, 1000 * seed as usize))
         .collect();
-    let hashes: Vec<Hash> = batch.iter().map(|(h, _)| *h).collect();
-    store.prepare(Access::Put, &hashes).await.unwrap();
+    let puts: Vec<ObjectRef> = batch
+        .iter()
+        .map(|(h, data)| ObjectRef::to_put(*h, data))
+        .collect();
+    let gets: Vec<ObjectRef> = batch.iter().map(|(h, _)| ObjectRef::to_get(*h)).collect();
+    store.prepare(Access::Put, &puts).await.unwrap();
     for (hash, data) in &batch {
         store.put(hash, data.clone()).await.unwrap();
     }
-    store.prepare(Access::Get, &hashes).await.unwrap();
+    store.prepare(Access::Get, &gets).await.unwrap();
     for (hash, data) in &batch {
         assert_eq!(&store.get(hash).await.unwrap(), data);
     }
@@ -102,7 +107,11 @@ async fn objects_round_trip_through_s3() {
         .to_string();
     assert_eq!(refused, "object store: PUT: HTTP 403");
     let signer = S3Signer::new(config).unwrap();
-    let fetch = signer.sign(Access::Get, &[hash]).await.unwrap().remove(0);
+    let fetch = signer
+        .sign(Access::Get, &[ObjectRef::to_get(hash)])
+        .await
+        .unwrap()
+        .remove(0);
     let status = reqwest::Client::new()
         .put(&fetch.url)
         .body(data)
@@ -111,6 +120,51 @@ async fn objects_round_trip_through_s3() {
         .unwrap()
         .status();
     assert_eq!(status, 403);
+}
+
+/// A `PUT` signed for an object's bytes stores those bytes and no others:
+/// what a caller that signs for a volume relies on to keep every object
+/// under the name its bytes hash to, whoever holds the URL.
+#[tokio::test]
+#[ignore = "needs an S3 service: see the top of this file"]
+async fn a_bound_put_stores_only_its_bytes() {
+    let config = S3Config {
+        bind_content: true,
+        ..config()
+    };
+    let store = objects(config.clone());
+    let (hash, data) = object(7, 70_000);
+    store.put(&hash, data.clone()).await.unwrap();
+    assert_eq!(store.get(&hash).await.unwrap(), data);
+
+    // The same URL and headers with other bytes of the same length, and
+    // with bytes of another length.
+    let signer = S3Signer::new(config).unwrap();
+    let (other_hash, other) = object(8, 70_000);
+    assert_ne!(hash, other_hash);
+    for body in [other.clone(), other.slice(..60_000)] {
+        let (name, _) = object(9, 70_000);
+        let signed = signer
+            .sign(
+                Access::Put,
+                &[ObjectRef {
+                    hash: name,
+                    len: 70_000,
+                }],
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        let mut request = reqwest::Client::new().put(&signed.url).body(body);
+        for (header, value) in &signed.headers {
+            if header != "content-length" {
+                request = request.header(header, value);
+            }
+        }
+        let status = request.send().await.unwrap().status();
+        assert!(status.is_client_error(), "{status}");
+        assert!(matches!(store.get(&name).await, Err(ObjectError::NotFound)));
+    }
 }
 
 #[tokio::test]

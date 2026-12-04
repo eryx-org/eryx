@@ -11,6 +11,7 @@ use eryx_server::mounts::{MountLimits, MountRoots};
 use eryx_server::proto::eryx::v1::eryx_server::EryxServer;
 use eryx_server::service::{DEFAULT_JOURNAL_TTL, EryxService, MAX_MESSAGE_SIZE, ServerLimits};
 use eryx_server::telemetry::setup_tracing;
+use eryx_server::volumes::{VolumeLimits, VolumeService};
 use futures::StreamExt;
 use tonic::transport::server::{ServerTlsConfig, TcpIncoming};
 use tonic::transport::{Certificate, Identity, Server};
@@ -274,6 +275,73 @@ struct Args {
     /// truncated and the client must treat everything it served as used.
     #[arg(long, default_value_t = MountLimits::default().max_access_entries, env = "ERYX_MAX_MOUNT_ACCESS_ENTRIES")]
     max_mount_access_entries: usize,
+
+    /// The volume filesystem to serve volumes (`ExecuteRequest.volumes`)
+    /// with: the component `mise run build-fs-guest` builds from
+    /// crates/eryx-guest-fs. It replaces the one built into the server, if
+    /// there is one. A server with neither refuses requests with volumes.
+    #[arg(long, env = "ERYX_VOLUME_FS", value_name = "PATH")]
+    volume_fs: Option<PathBuf>,
+
+    /// Most volumes (`ExecuteRequest.volumes`) one request may have; 0
+    /// refuses them all.
+    #[arg(long, default_value_t = VolumeLimits::default().max_volumes, env = "ERYX_MAX_VOLUMES")]
+    max_volumes: usize,
+
+    /// The largest volume a request may make or open, in bytes: what it can
+    /// hold, not what it does. Room a volume doesn't use costs nothing.
+    #[arg(long, default_value_t = VolumeLimits::default().max_bytes, env = "ERYX_MAX_VOLUME_BYTES")]
+    max_volume_bytes: u64,
+
+    /// The size of a new volume whose request names none, in bytes.
+    #[arg(long, default_value_t = VolumeLimits::default().default_bytes, env = "ERYX_VOLUME_DEFAULT_BYTES")]
+    volume_default_bytes: u64,
+
+    /// Most host memory the filesystem of one mounted volume may use, on top
+    /// of the execution's own `--max-memory-bytes`. It holds what it read
+    /// last of the volume's names and file data, up to 112 MiB of them (a
+    /// clone of 25,000 files took 74 MiB); one that needs more than it may
+    /// have stops, and its run's changes to the volume are lost.
+    #[arg(long, default_value_t = VolumeLimits::default().max_memory_bytes, env = "ERYX_MAX_VOLUME_MEMORY_BYTES")]
+    max_volume_memory_bytes: usize,
+
+    /// Most host memory one mounted volume holds of what the code wrote
+    /// before the oldest of it is stored. Raising it stores less while the
+    /// code runs and more after; a file written twice while it is held is
+    /// stored once.
+    #[arg(long, default_value_t = VolumeLimits::default().stage_bytes, env = "ERYX_VOLUME_STAGE_BYTES")]
+    volume_stage_bytes: usize,
+
+    /// Longest a request's volumes may take to open before its code starts,
+    /// and to store their changes after it finishes, in milliseconds: each
+    /// on top of the execution timeout.
+    #[arg(long, default_value_t = VolumeLimits::default().timeout.as_millis() as u64, env = "ERYX_VOLUME_TIMEOUT_MS")]
+    volume_timeout_ms: u64,
+
+    /// Longest a client may take to answer a `VolumeUrlRequest`, in
+    /// milliseconds, before whatever needed the URLs fails.
+    #[arg(long, default_value_t = VolumeLimits::default().sign_timeout.as_millis() as u64, env = "ERYX_VOLUME_SIGN_TIMEOUT_MS")]
+    volume_sign_timeout_ms: u64,
+
+    /// Directory to keep volumes' chunks in between runs, for volumes whose
+    /// requests give a `cache_key`: a later run with the same key reads
+    /// them there instead of from the store. It holds tenants' file data
+    /// (compressed, not encrypted), kept apart by key, and can be deleted at
+    /// any time. Without it nothing of a volume is kept once its run ends.
+    #[arg(long, env = "ERYX_VOLUME_CACHE_DIR", value_name = "DIR")]
+    volume_cache_dir: Option<PathBuf>,
+
+    /// Most bytes --volume-cache-dir may hold, all volumes together; the
+    /// least recently used chunks go first.
+    #[arg(long, default_value_t = 4 << 30, env = "ERYX_VOLUME_CACHE_BYTES")]
+    volume_cache_bytes: u64,
+
+    /// Directory to keep volumes themselves in, for requests that ask for a
+    /// store on the server (`Volume.server`): one subdirectory for each
+    /// store's name. For a server that runs alone; without it such requests
+    /// are refused.
+    #[arg(long, env = "ERYX_VOLUME_STORE_DIR", value_name = "DIR")]
+    volume_store_dir: Option<PathBuf>,
 
     /// Let requests set `network_config.allow_plaintext_secrets`, which sends
     /// real secret values over unencrypted connections. Without it, such
@@ -959,6 +1027,91 @@ fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
+/// The volume filesystem guest built into the server (crates/eryx-guest-fs,
+/// as a component), or nothing if the server was built without it: see
+/// build.rs.
+const EMBEDDED_VOLUME_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/volume-fs.wasm"));
+
+/// What serves `ExecuteRequest.volumes`, as the flags ask: `None` for a
+/// server with no volume filesystem (neither built in nor given with
+/// --volume-fs), or with `--max-volumes 0`.
+async fn volume_service(args: &Args) -> Result<Option<VolumeService>, Box<dyn std::error::Error>> {
+    let component = match &args.volume_fs {
+        Some(path) => Some(
+            std::fs::read(path)
+                .map_err(|e| format!("--volume-fs: failed to read {}: {e}", path.display()))?,
+        ),
+        None => (!EMBEDDED_VOLUME_FS.is_empty()).then(|| EMBEDDED_VOLUME_FS.to_vec()),
+    };
+    let Some(component) = component.filter(|_| args.max_volumes > 0) else {
+        // A flag that only matters with volumes, on a server without them,
+        // is a mistake to hear about now.
+        for (flag, set) in [
+            ("--volume-cache-dir", args.volume_cache_dir.is_some()),
+            ("--volume-store-dir", args.volume_store_dir.is_some()),
+        ] {
+            if set && args.max_volumes > 0 {
+                return Err(format!(
+                    "{flag} needs a volume filesystem: this server was built without one, \
+                     so give it one with --volume-fs"
+                )
+                .into());
+            }
+        }
+        tracing::info!(
+            max_volumes = args.max_volumes,
+            "not serving volumes: {}",
+            if args.max_volumes == 0 {
+                "--max-volumes is 0"
+            } else {
+                "this server was built without the volume filesystem (see --volume-fs)"
+            }
+        );
+        return Ok(None);
+    };
+    // Compiling the guest takes a moment, and all of a core or more.
+    let source = if args.volume_fs.is_some() {
+        "--volume-fs"
+    } else {
+        "the one built in"
+    };
+    let fs = tokio::task::spawn_blocking(move || eryx_vfs::VolumeFs::new(&component))
+        .await?
+        .map_err(|e| format!("the volume filesystem ({source}) can't be used: {e:#}"))?;
+    let limits = VolumeLimits {
+        max_volumes: args.max_volumes,
+        max_bytes: args.max_volume_bytes,
+        default_bytes: args.volume_default_bytes,
+        max_memory_bytes: args.max_volume_memory_bytes,
+        stage_bytes: args.volume_stage_bytes,
+        timeout: Duration::from_millis(args.volume_timeout_ms),
+        sign_timeout: Duration::from_millis(args.volume_sign_timeout_ms),
+    };
+    let mut volumes = VolumeService::new(fs)?;
+    if let Some(dir) = &args.volume_cache_dir {
+        let cache = eryx_volume::Cache::new(dir, args.volume_cache_bytes)
+            .map_err(|e| format!("--volume-cache-dir: failed to open {}: {e}", dir.display()))?;
+        volumes = volumes.with_cache(cache);
+    }
+    if let Some(dir) = &args.volume_store_dir {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "--volume-store-dir: failed to create {}: {e}",
+                dir.display()
+            )
+        })?;
+        volumes = volumes.with_store_dir(dir);
+    }
+    tracing::info!(
+        ?limits,
+        filesystem = source,
+        cache_dir = ?args.volume_cache_dir,
+        store_dir = ?args.volume_store_dir,
+        "serving volumes"
+    );
+    Ok(Some(volumes.with_limits(limits)))
+}
+
 /// jemalloc, with background threads, returns freed memory to the OS within
 /// seconds, where glibc keeps it in its arenas: after a burst of executions
 /// the server settles at a fraction of glibc's anonymous memory (#1234).
@@ -993,6 +1146,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.max_open_host_files_total.unwrap_or(1) as u64,
         ),
         ("--journal-ttl-secs", args.journal_ttl_secs),
+        ("--max-volume-bytes", args.max_volume_bytes),
+        ("--volume-default-bytes", args.volume_default_bytes),
+        (
+            "--max-volume-memory-bytes",
+            args.max_volume_memory_bytes as u64,
+        ),
+        ("--volume-timeout-ms", args.volume_timeout_ms),
+        ("--volume-sign-timeout-ms", args.volume_sign_timeout_ms),
+        ("--volume-cache-bytes", args.volume_cache_bytes),
     ] {
         if value == 0 {
             return Err(format!("{flag} must be greater than 0").into());
@@ -1237,6 +1399,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_shell_commands(shell_command_names)
         .with_metrics_callback_names(args.metrics_callback_names.iter().cloned())
         .with_journal_ttl(Duration::from_secs(args.journal_ttl_secs));
+    let service = match volume_service(&args).await? {
+        Some(volumes) => service.with_volumes(volumes),
+        None => service,
+    };
 
     // The overall ("") status starts as SERVING; the pool is already warm here.
     // Once shutdown starts the listener closes, so new probes fail to connect.
@@ -1294,6 +1460,99 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The volume flags reach the limits, and a flag that only matters with
+    /// volumes is refused on a server that can't serve them.
+    #[tokio::test]
+    async fn volume_flags_shape_the_volume_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_str().unwrap();
+        let parse = |flags: &[&str]| {
+            Args::try_parse_from(["eryx-server"].iter().chain(flags).copied()).unwrap()
+        };
+        let args = parse(&[
+            "--max-volumes",
+            "2",
+            "--max-volume-bytes",
+            "1073741824",
+            "--volume-default-bytes",
+            "1048576",
+            "--max-volume-memory-bytes",
+            "268435456",
+            "--volume-stage-bytes",
+            "1048576",
+            "--volume-timeout-ms",
+            "1000",
+            "--volume-sign-timeout-ms",
+            "500",
+            "--volume-cache-bytes",
+            "4096",
+        ]);
+        assert_eq!(
+            (
+                args.max_volumes,
+                args.max_volume_bytes,
+                args.volume_default_bytes
+            ),
+            (2, 1 << 30, 1 << 20)
+        );
+        assert_eq!(
+            (args.max_volume_memory_bytes, args.volume_stage_bytes),
+            (256 << 20, 1 << 20)
+        );
+        assert_eq!(
+            (
+                args.volume_timeout_ms,
+                args.volume_sign_timeout_ms,
+                args.volume_cache_bytes
+            ),
+            (1000, 500, 4096)
+        );
+
+        // A server whose build found the volume filesystem serves volumes
+        // with it; the rest is for one that didn't.
+        if !EMBEDDED_VOLUME_FS.is_empty() {
+            let volumes = volume_service(&args).await.unwrap().unwrap();
+            assert_eq!(volumes.limits().max_volumes, 2);
+            assert_eq!(volumes.limits().timeout, Duration::from_secs(1));
+            return;
+        }
+        assert!(volume_service(&args).await.unwrap().is_none());
+        for flag in ["--volume-cache-dir", "--volume-store-dir"] {
+            let error = volume_service(&parse(&[flag, dir])).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{flag} needs a volume filesystem: this server was built without one, so \
+                     give it one with --volume-fs"
+                )
+            );
+            // With volumes turned off, the flag is only unused.
+            let off = parse(&[flag, dir, "--max-volumes", "0"]);
+            assert!(volume_service(&off).await.unwrap().is_none());
+        }
+        // A file that isn't the filesystem is refused at startup, by name.
+        let not_one = format!("{dir}/not-a-component.wasm");
+        std::fs::write(&not_one, b"\0asm not really").unwrap();
+        let error = volume_service(&parse(&["--volume-fs", &not_one]))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("the volume filesystem (--volume-fs) can't be used: "),
+            "{error}"
+        );
+        let error = volume_service(&parse(&["--volume-fs", &format!("{dir}/missing.wasm")]))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("--volume-fs: failed to read "),
+            "{error}"
+        );
+    }
 
     /// Native histograms are off unless asked for.
     #[test]

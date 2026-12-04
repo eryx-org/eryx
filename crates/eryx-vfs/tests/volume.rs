@@ -700,6 +700,24 @@ async fn a_guest_is_held_to_its_memory() {
         Ok(storage) => storage.write("/data/f", &noise(3, 8 << 20)).await.is_err(),
     };
     assert!(failed, "the guest used more memory than it was allowed");
+
+    // One with room says how much it took: more than what it was written,
+    // and no more than it was allowed.
+    let options = VolumeMountOptions {
+        max_memory: 64 << 20,
+        ..formatting()
+    };
+    let storage = VolumeStorage::mount(guest(), MemoryDevice::new(GEOMETRY), "/data", options)
+        .await
+        .unwrap();
+    storage.write("/data/f", &noise(3, 8 << 20)).await.unwrap();
+    let unmounted = storage.unmount().await.unwrap();
+    unmounted.synced.unwrap();
+    assert!(
+        (8 << 20..=64 << 20).contains(&unmounted.memory_peak),
+        "{}",
+        unmounted.memory_peak
+    );
 }
 
 #[tokio::test]

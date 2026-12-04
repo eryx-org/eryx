@@ -497,9 +497,10 @@ sources = [
 outputs = ["{{config_root}}/crates/eryx-runtime/runtime-shell-p2.wasm"]
 
 [tasks.build-fs-guest]
-description = "Build the filesystem guest (eryx-guest-fs) into volume-fs.wasm, the component eryx-vfs's VolumeFs runs"
+description = "Build the volume filesystem guest (eryx-guest-fs) into volume-fs.wasm, the component eryx-server embeds and --volume-fs takes"
 # A module for wasm32-unknown-unknown, so that it imports what its WIT world
-# says and nothing of WASI, made a component by wasm-tools.
+# says and nothing of WASI, made a component by wasm-tools. eryx-server's
+# build script embeds it from crates/eryx-runtime/, where this leaves it.
 dir = "crates/eryx-guest-fs"
 run = """
 rustup target add wasm32-unknown-unknown
@@ -705,7 +706,7 @@ run = "python3 scripts/notices.py generate target/notices"
 [tasks.ensure-rust-src]
 description = "Install rust-src for both pinned toolchains, which the notices read the standard library's dependencies from, and the wasm targets whose sysroots they check"
 depends = ["ensure-guest-toolchain"]
-run = "rustup component add rust-src && rustup target add wasm32-wasip2 wasm32-wasip3"
+run = "rustup component add rust-src && rustup target add wasm32-wasip2 wasm32-wasip3 wasm32-unknown-unknown"
 
 [tasks.update-reserved-names]
 description = "Regenerate the JS SDK's copy of the callback names each guest reserves (#962)"
@@ -718,7 +719,7 @@ run = "python3 scripts/notices.py check"
 
 [tasks.setup]
 description = "Set up development environment (build WASM, precompile, etc.)"
-depends = ["precompile-runtime-python", "precompile-runtime-javascript", "precompile-runtime-shell", "precompile-coreutils", "precompile-bundler"]
+depends = ["precompile-runtime-python", "precompile-runtime-javascript", "precompile-runtime-shell", "precompile-coreutils", "precompile-bundler", "build-fs-guest"]
 run = """
 echo "✓ Development environment ready!"
 echo ""

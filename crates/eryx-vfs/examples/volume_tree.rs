@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use eryx_vfs::{VfsStorage, VolumeFs, VolumeMountOptions, VolumeStorage};
 use eryx_volume::{
-    Access, Cache, Geometry, Hash, MemoryObjects, ObjectError, ObjectStore, Outcome, Volume,
-    VolumeOptions,
+    Access, Cache, Geometry, Hash, MemoryObjects, ObjectError, ObjectRef, ObjectStore, Outcome,
+    Volume, VolumeOptions,
 };
 
 const GEOMETRY: Geometry = Geometry {
@@ -47,8 +47,8 @@ impl ObjectStore for Slow {
         self.0.put(hash, data).await
     }
 
-    async fn prepare(&self, access: Access, hashes: &[Hash]) -> Result<(), ObjectError> {
-        self.0.prepare(access, hashes).await
+    async fn prepare(&self, access: Access, objects: &[ObjectRef]) -> Result<(), ObjectError> {
+        self.0.prepare(access, objects).await
     }
 }
 

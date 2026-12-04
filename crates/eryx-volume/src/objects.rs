@@ -40,6 +40,33 @@ pub enum Access {
     Put,
 }
 
+/// An object that is about to be fetched or stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjectRef {
+    /// The SHA-256 of its bytes, which is also its name.
+    pub hash: Hash,
+    /// How many bytes it holds, for one about to be stored. Zero for one
+    /// about to be fetched: only the store knows how long that is.
+    pub len: u64,
+}
+
+impl ObjectRef {
+    /// An object about to be fetched.
+    #[must_use]
+    pub fn to_get(hash: Hash) -> Self {
+        Self { hash, len: 0 }
+    }
+
+    /// An object about to be stored, with these bytes.
+    #[must_use]
+    pub fn to_put(hash: Hash, data: &[u8]) -> Self {
+        Self {
+            hash,
+            len: data.len() as u64,
+        }
+    }
+}
+
 /// Bytes under their SHA-256. An object never changes once stored.
 ///
 /// Callers check what `get` returns against the hash, so a store that hands
@@ -56,7 +83,7 @@ pub trait ObjectStore: Send + Sync + 'static {
     ///
     /// A store that needs a round trip to authorize requests (signing URLs)
     /// makes it here, once for the batch. The default does nothing.
-    async fn prepare(&self, _access: Access, _hashes: &[Hash]) -> Result<(), ObjectError> {
+    async fn prepare(&self, _access: Access, _objects: &[ObjectRef]) -> Result<(), ObjectError> {
         Ok(())
     }
 }
@@ -143,7 +170,7 @@ impl ObjectStore for MemoryObjects {
         Ok(())
     }
 
-    async fn prepare(&self, _access: Access, _hashes: &[Hash]) -> Result<(), ObjectError> {
+    async fn prepare(&self, _access: Access, _objects: &[ObjectRef]) -> Result<(), ObjectError> {
         self.prepares.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -250,7 +277,10 @@ mod tests {
         store.put(&h, data.clone()).await.unwrap();
         store.put(&h, data.clone()).await.unwrap();
         assert_eq!(store.get(&h).await.unwrap(), data);
-        store.prepare(Access::Get, &[h]).await.unwrap();
+        store
+            .prepare(Access::Get, &[ObjectRef::to_get(h)])
+            .await
+            .unwrap();
         assert_eq!((store.puts(), store.gets(), store.prepares()), (2, 1, 1));
         assert_eq!(store.len(), 1);
         assert!(store.remove(&h));

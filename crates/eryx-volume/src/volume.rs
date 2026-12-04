@@ -12,7 +12,7 @@ use tokio::task::JoinSet;
 use crate::cache::Cache;
 use crate::device::{Device, DeviceError, Geometry};
 use crate::manifest::Manifest;
-use crate::objects::{Access, Hash, ObjectError, ObjectStore, hash};
+use crate::objects::{Access, Hash, ObjectError, ObjectRef, ObjectStore, hash};
 
 /// Chunk indexes a run remembers as read first, to fetch together next time.
 const HOT: usize = 128;
@@ -36,6 +36,14 @@ pub enum VolumeError {
     /// The store returned bytes that don't hash to what was asked for.
     #[error("an object does not match its hash")]
     Mismatch,
+    /// The version has more chunks, or larger ones, than
+    /// [`VolumeOptions::max_geometry`] allows.
+    #[error(
+        "the volume is larger than allowed: {} chunks of up to {} bytes",
+        .0.chunk_count,
+        .0.chunk_max
+    )]
+    TooLarge(Geometry),
     /// The object store failed.
     #[error(transparent)]
     Object(#[from] ObjectError),
@@ -64,6 +72,11 @@ pub struct VolumeOptions {
     /// Chunk indexes to fetch together when the volume opens: a previous
     /// run's [`Outcome::hot`].
     pub hot: Vec<u32>,
+    /// The largest version to open: one with more chunks than this has, or
+    /// larger ones, is refused before more than its root is fetched. A
+    /// version's list of chunks is held in memory, 32 bytes a chunk, so
+    /// this bounds what opening one can cost. Default: no limit.
+    pub max_geometry: Option<Geometry>,
     /// Record what the host does, without hashes or contents; see [`Trace`].
     pub trace: bool,
 }
@@ -77,6 +90,7 @@ impl Default for VolumeOptions {
             parallel: 32,
             readahead: 32,
             hot: Vec::new(),
+            max_geometry: None,
             trace: false,
         }
     }
@@ -155,6 +169,9 @@ pub struct Outcome {
     /// The first chunk indexes the run read, in order, at most 128: pass
     /// them as [`VolumeOptions::hot`] next time.
     pub hot: Vec<u32>,
+    /// What the store first refused or failed at, if it did: an upload, or
+    /// else a fetch. The sandbox was only told that its call failed.
+    pub failure: Option<String>,
     /// What the host did, if [`VolumeOptions::trace`] was set.
     pub trace: Option<Trace>,
 }
@@ -170,10 +187,21 @@ struct Store {
     put_bytes: AtomicU64,
     cache_hits: AtomicU64,
     failed_gets: AtomicU64,
+    /// Why the first fetch that failed did.
+    failed_get: Mutex<Option<String>>,
     requests: Option<Mutex<Vec<String>>>,
 }
 
 impl Store {
+    /// Count a fetch that failed, and keep why if it is the first.
+    fn get_failed(&self, why: impl FnOnce() -> String) {
+        self.failed_gets.fetch_add(1, Ordering::Relaxed);
+        self.failed_get
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(why);
+    }
+
     fn request(&self, line: impl FnOnce() -> String) {
         if let Some(requests) = &self.requests {
             requests
@@ -195,7 +223,7 @@ impl Store {
     async fn fetch(&self, wanted: &Hash) -> Result<Bytes, VolumeError> {
         let data = self.fetch_unchecked(wanted).await?;
         if hash(&data) != *wanted {
-            self.failed_gets.fetch_add(1, Ordering::Relaxed);
+            self.get_failed(|| VolumeError::Mismatch.to_string());
             return Err(VolumeError::Mismatch);
         }
         if let Some(cache) = &self.cache {
@@ -209,7 +237,7 @@ impl Store {
         let data = match self.objects.get(wanted).await {
             Ok(data) => data,
             Err(e) => {
-                self.failed_gets.fetch_add(1, Ordering::Relaxed);
+                self.get_failed(|| e.to_string());
                 return Err(e);
             }
         };
@@ -248,8 +276,20 @@ impl ObjectStore for Store {
         Ok(())
     }
 
-    async fn prepare(&self, access: Access, hashes: &[Hash]) -> Result<(), ObjectError> {
-        self.objects.prepare(access, hashes).await
+    async fn prepare(&self, access: Access, objects: &[ObjectRef]) -> Result<(), ObjectError> {
+        // What the cache holds won't be fetched, so nothing is asked for it.
+        let fetched: Vec<ObjectRef> = match (&self.cache, access) {
+            (Some(cache), Access::Get) => objects
+                .iter()
+                .filter(|object| !cache.contains(&object.hash))
+                .copied()
+                .collect(),
+            _ => objects.to_vec(),
+        };
+        if fetched.is_empty() {
+            return Ok(());
+        }
+        self.objects.prepare(access, &fetched).await
     }
 }
 
@@ -511,7 +551,7 @@ impl Volume {
             }),
             &options,
         );
-        let base = Manifest::load(&*volume.store, &root).await?;
+        let base = Manifest::load_within(&*volume.store, &root, options.max_geometry).await?;
         volume.geometry = base.geometry();
         volume.current = base.clone();
         volume.base = base;
@@ -535,6 +575,7 @@ impl Volume {
                 put_bytes: AtomicU64::new(0),
                 cache_hits: AtomicU64::new(0),
                 failed_gets: AtomicU64::new(0),
+                failed_get: Mutex::default(),
                 requests: options.trace.then(Mutex::default),
             }),
             geometry: base.geometry(),
@@ -594,8 +635,26 @@ impl Volume {
         }
         let (dirty, manifest) = (self.stats.chunks_dirty, self.stats.manifest_objects_written);
         self.call(|| format!("finish: {dirty} chunks changed, {manifest} manifest objects"));
+        Ok(self.outcome(root))
+    }
 
-        let left = self.flushed.as_ref().unwrap_or(&self.base);
+    /// Leave the volume as it was opened: nothing more is stored and no
+    /// version is made, whatever the run flushed. Returns what the run did.
+    ///
+    /// For a run whose changes are not wanted, or could not all be written.
+    #[must_use]
+    pub fn abandon(mut self) -> Outcome {
+        self.uploads.tasks.abort_all();
+        self.call(|| "abandon".to_string());
+        self.outcome(None)
+    }
+
+    /// What the run did, with `root` as the version it leaves.
+    fn outcome(mut self, root: Option<Hash>) -> Outcome {
+        let left = match root {
+            Some(_) => self.flushed.as_ref().unwrap_or(&self.base),
+            None => &self.base,
+        };
         self.stats.live_chunks = left.chunks().count() as u64;
         self.stats.chunks_read = self.read.len() as u64;
         self.stats.object_gets = self.store.gets.load(Ordering::Relaxed);
@@ -614,13 +673,20 @@ impl Volume {
             requests.sort();
             Trace { calls, requests }
         });
-        Ok(Outcome {
+        let failed_get = self
+            .store
+            .failed_get
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        Outcome {
             root,
             base: self.base_root,
             stats: self.stats,
             hot: std::mem::take(&mut self.hot),
+            failure: self.uploads.state.failure().or(failed_get),
             trace,
-        })
+        }
     }
 
     fn call(&mut self, line: impl FnOnce() -> String) {
@@ -651,8 +717,8 @@ impl Volume {
         if wanted.is_empty() {
             return Vec::new();
         }
-        let hashes: Vec<Hash> = wanted.iter().map(|(_, h)| *h).collect();
-        if let Err(e) = self.store.objects.prepare(Access::Get, &hashes).await {
+        let objects: Vec<ObjectRef> = wanted.iter().map(|(_, h)| ObjectRef::to_get(*h)).collect();
+        if let Err(e) = self.store.objects.prepare(Access::Get, &objects).await {
             let message = e.to_string();
             return wanted
                 .iter()
@@ -691,8 +757,11 @@ impl Volume {
         if send.is_empty() {
             return;
         }
-        let hashes: Vec<Hash> = send.iter().map(|(h, _)| *h).collect();
-        if let Err(e) = self.store.objects.prepare(Access::Put, &hashes).await {
+        let objects: Vec<ObjectRef> = send
+            .iter()
+            .map(|(h, data)| ObjectRef::to_put(*h, data))
+            .collect();
+        if let Err(e) = self.store.objects.prepare(Access::Put, &objects).await {
             self.uploads.state.fail(e.to_string());
             return;
         }
@@ -985,6 +1054,67 @@ mod tests {
         assert_eq!(reopened.get(3).await.unwrap(), None);
     }
 
+    /// A version larger than the caller takes is refused on its root's
+    /// word, before any of the rest is fetched.
+    #[tokio::test]
+    async fn a_version_larger_than_allowed_is_not_opened() {
+        let objects = Arc::new(MemoryObjects::new());
+        let root = stored(&objects, &[(1, chunk(1, 10)), (2999, chunk(2, 10))]).await;
+        let within = |chunk_max, chunk_count| VolumeOptions {
+            max_geometry: Some(Geometry {
+                chunk_max,
+                chunk_count,
+            }),
+            ..options()
+        };
+        let gets = objects.gets();
+        for limit in [within(64, 2999), within(63, 3000)] {
+            let opened = Volume::open(objects.clone(), root, limit).await;
+            assert!(
+                matches!(opened, Err(VolumeError::TooLarge(geometry)) if geometry == GEOMETRY),
+                "{opened:?}"
+            );
+        }
+        // Only the root was read, each time.
+        assert_eq!(objects.gets() - gets, 2);
+        let mut volume = Volume::open(objects.clone(), root, within(64, 3000))
+            .await
+            .unwrap();
+        assert_eq!(volume.get(2999).await.unwrap().unwrap(), chunk(2, 10));
+    }
+
+    /// A run whose changes are not wanted: its chunks may be in the store,
+    /// but no manifest names them.
+    #[tokio::test]
+    async fn an_abandoned_run_leaves_no_version() {
+        let objects = Arc::new(MemoryObjects::new());
+        let root = stored(&objects, &[(1, chunk(1, 10)), (2, chunk(2, 10))]).await;
+        let before = objects.len();
+
+        let mut volume = Volume::open(objects.clone(), root, options())
+            .await
+            .unwrap();
+        volume.get(1).await.unwrap().unwrap();
+        volume.put(5, chunk(5, 10)).await.unwrap();
+        volume.flush().await.unwrap();
+        let outcome = volume.abandon();
+        assert_eq!((outcome.root, outcome.base), (None, Some(root)));
+        // What it did is still told, and what it read first.
+        assert_eq!((outcome.stats.puts, outcome.stats.flushes), (1, 1));
+        assert_eq!(outcome.stats.live_chunks, 2);
+        assert_eq!(outcome.hot, [1]);
+        // The flushed chunk was stored; no manifest was.
+        assert_eq!(objects.len(), before + 1);
+
+        // A new volume that is abandoned is no volume at all.
+        let mut volume = Volume::create(objects.clone(), GEOMETRY, options());
+        volume.put(0, chunk(0, 10)).await.unwrap();
+        volume.flush().await.unwrap();
+        let outcome = volume.abandon();
+        assert_eq!((outcome.root, outcome.base), (None, None));
+        assert_eq!(outcome.stats.live_chunks, 0);
+    }
+
     #[tokio::test]
     async fn a_read_only_volume_refuses_writes_and_lands_nothing() {
         let objects = Arc::new(MemoryObjects::new());
@@ -1126,15 +1256,16 @@ mod tests {
         let first = volume.finish().await.unwrap().stats;
         assert_eq!((first.object_gets, first.cache_hits), (3, 0));
 
-        // The second asks the store for nothing.
-        let gets = objects.gets();
+        // The second asks the store for nothing, not even to get ready:
+        // with signed URLs that would be a round trip for nothing.
+        let (gets, prepares) = (objects.gets(), objects.prepares());
         let mut volume = Volume::open(objects.clone(), root, with_cache())
             .await
             .unwrap();
         assert_eq!(volume.get(1).await.unwrap().unwrap(), chunk(1, 10));
         let second = volume.finish().await.unwrap().stats;
         assert_eq!((second.object_gets, second.cache_hits), (0, 3));
-        assert_eq!(objects.gets(), gets);
+        assert_eq!((objects.gets(), objects.prepares()), (gets, prepares));
 
         // A cache file that was altered is not served: the store is asked.
         let path = dir.path().join(hex::encode(hash(&chunk(1, 10))));
@@ -1368,6 +1499,15 @@ mod tests {
         // No manifest was written: only the first flush's chunk is there.
         assert_eq!(objects.inner.len(), landed);
         assert!(!objects.inner.contains(&hash(&chunk(2, 10))));
+
+        // A run given up on says what went wrong with the store, which the
+        // sandbox was never told.
+        objects.fail_one_put.store(true, Ordering::Relaxed);
+        let mut volume = Volume::create(objects.clone(), GEOMETRY, options());
+        volume.put(4, chunk(4, 10)).await.unwrap();
+        assert_eq!(volume.flush().await, Err(DeviceError::Failed));
+        let failure = volume.abandon().failure.unwrap();
+        assert!(failure.contains("HTTP 500"), "{failure}");
     }
 
     #[tokio::test]
@@ -1403,8 +1543,13 @@ mod tests {
         // The store recovers and so does the read.
         objects.fail_gets.store(false, Ordering::Relaxed);
         assert_eq!(volume.get(1).await.unwrap().unwrap(), chunk(1, 10));
-        let stats = volume.finish().await.unwrap().stats;
-        assert_eq!(stats.failed_gets, 4);
+        let outcome = volume.finish().await.unwrap();
+        assert_eq!(outcome.stats.failed_gets, 4);
+        // The first failure is kept, in words.
+        assert_eq!(
+            outcome.failure.as_deref(),
+            Some("an object does not match its hash")
+        );
 
         // A manifest that doesn't match its hash doesn't open.
         objects.lie.store(true, Ordering::Relaxed);

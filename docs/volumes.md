@@ -1,9 +1,10 @@
 # Volumes: storage the host stores and does not read
 
-Status: experimental. The pieces below are built and tested; they are not yet
-wired into `eryx`'s builders, the gRPC server or the SDKs. A volume is used
-through `eryx-vfs` directly (feature `volume`) and mounted as a storage
-volume.
+Status: experimental. The gRPC server serves volumes
+(`ExecuteRequest.volumes`; the [server guide](../book/src/guide/grpc-server.md#volumes)
+is the place to start for a client). From Rust a volume is used through
+`eryx-vfs` (feature `volume`) and mounted as a storage volume; `eryx`'s
+builders and the Python and JavaScript bindings don't have them yet.
 
 ## What it is for
 
@@ -41,6 +42,7 @@ and an edit uploads a few chunks.
 | `eryx-volfs` | sandbox | The filesystem kept on a volume. Plain Rust, no `unsafe`; tested natively. |
 | `eryx-guest-fs` | sandbox | `eryx-volfs` as a component that imports a volume and a clock and exports the filesystem. |
 | `eryx-vfs` (feature `volume`) | host | `VolumeStorage`: runs the guest under Wasmtime and serves it as a `VfsStorage`. |
+| `eryx-server` (`volumes.rs`) | host | Volumes for a request: opened before its code runs, stored after, with their objects behind URLs the client signs, in S3, or on the server's disk. |
 
 ```text
  the sandbox's program          the filesystem guest            the host
@@ -53,7 +55,55 @@ and an edit uploads a few chunks.
 The interface between the two guests' worlds and the host is
 [`crates/eryx-vfs/wit-volume/volume.wit`](../crates/eryx-vfs/wit-volume/volume.wit).
 
-## Using it
+## Over gRPC
+
+A request names its volumes, each with where to mount it, the `root` of the
+version to open (none for a new volume) and where its objects are. The
+server opens them, runs the code, stores what it changed, and the result
+names each volume's new root, which the client keeps for the next run. The
+[server guide](../book/src/guide/grpc-server.md#volumes) has the protocol.
+
+### Giving the server a part of a bucket
+
+A client with many tenants keeps their volumes side by side in one bucket,
+and wants a run to reach its own volume's objects and no others. What it
+can hand the server for that depends on what the store can express:
+
+| | What the server holds | What it can reach | What it costs |
+| --- | --- | --- | --- |
+| **Signed URLs** (`signed_urls`) | URLs for the objects it asked for, each good for one request for a few minutes | Exactly the objects the client signed for | A round trip to the client for each batch of objects: 11 for a clone of 25,000 files |
+| **Scoped credentials** (`s3`) | Temporary credentials | Whatever their policy allows: the volume's prefix, if the client scoped them | A call to the store's token service for each run or tenant, and a role to assume |
+| **The server's disk** (`server`) | The objects | Its own directory | A disk that outlives the server |
+
+**One URL can't do it.** An S3 presigned URL is a signature over one method
+and one key: there is no presigned prefix, and a URL signed for `tenant-1/`
+opens nothing under it. (A POST policy can cover a prefix, but only for
+uploads.) Access to a part of a bucket is delegated either object by object
+or with credentials whose policy names the prefix.
+
+**Signed URLs are the default to reach for.** The server asks for a batch of
+objects by hash; the client puts its own prefix in front of each and signs.
+The server never learns a key it could vary: there is nothing in its request
+but hashes. It needs no role or token service, and works with any store that
+takes a signed URL. It also lets the client decide more than where: an
+object to store comes with its size and is named by its SHA-256, so a
+client that signs for both (S3: the `Content-Length` and
+`x-amz-checksum-sha256` headers) has the store itself refuse any other
+bytes under that name, and knows the most a run can add. Even a server that
+was taken over could then put nothing in the bucket but objects that are
+what their names say, under that one prefix, up to the sizes signed for.
+
+**Credentials cost nothing during the run**, and the store enforces the
+prefix. The server holds them for as long as they live, and the store can't
+check that an object is what its name says: a server that was taken over
+could overwrite that tenant's objects. What it reads back is still checked
+against the hash, so the result is a volume that fails to read, not one
+that reads wrong.
+
+Either way the client keeps the pointer: which root is a volume's current
+one, and whether to move it.
+
+## Using it from Rust
 
 ```rust
 use std::sync::Arc;
@@ -117,10 +167,9 @@ volume opens.
   it, and so is what the cache holds. On a miss the following chunks are
   fetched with it, twice as many each time, by index alone and separately for
   each part of the volume.
-- **Manifests** are pages of 1,024 hashes and a root that lists the pages,
-  each an object under its own hash. The byte format is in the crate
-  documentation: a collector reads it to find what a version needs
-  (`Manifest::objects`).
+- **A run that is given up on** (`Volume::abandon`) stores nothing more and
+  makes no version. `Outcome::failure` says what the store first refused or
+  failed at, which the sandbox was only told as a failed call.
 
 Objects are reached as `MemoryObjects`, `DirObjects` (a directory), or
 `HttpObjects`: plain `GET` and `PUT` of URLs that carry their own
@@ -132,7 +181,41 @@ authorization. Two things hand out such URLs through one trait, `UrlSigner`:
   credentials the caller sent. Scope those to the volume's prefix.
 
 A volume asks for a batch's URLs once (`ObjectStore::prepare`), before it
-fetches or stores the batch.
+fetches or stores the batch, and not at all for what its cache holds. An
+object to store is asked for with its length (`ObjectRef`), so a signer can
+sign for it; `S3Config::bind_content` makes `S3Signer` do so, with the
+object's hash as `x-amz-checksum-sha256`.
+
+`Cache` is a directory of objects with a bound, least recently used first
+out. `Cache::scope(key)` is a view of it that finds only what the same key
+put there: one directory and one bound for a server, and nothing shared
+between tenants, not even the fact that two hold the same bytes.
+
+### Manifests
+
+A version is a manifest: pages of 1,024 hashes and a root that lists the
+pages, each an object under the SHA-256 of its bytes. A collector reads
+them to find what a version needs (`Manifest::objects` does, in Rust), so
+the format is fixed. All integers are little-endian.
+
+The root object:
+
+| Bytes | What |
+| --- | --- |
+| 4 | `GVM1` |
+| 4 | most bytes a chunk may hold |
+| 4 | chunks in the volume |
+| 4 | zero |
+| 32 each | the hash of each page, in order; all zero for a page with no chunks |
+
+A page covers 1,024 chunk indexes. A page object is the 32-byte hash of each
+of its chunks in order, all zero for an index with no chunk. The last page
+holds only the indexes the volume has.
+
+So the objects a version keeps alive are its root, each page whose hash in
+the root is not zero, and each chunk whose hash in a page is not zero.
+Anything else under a volume's prefix is from a version nobody kept, or a
+run that was not finished.
 
 ## The filesystem (`eryx-volfs`)
 
@@ -226,6 +309,25 @@ volume_tree`, on an 8-core arm64 VM).
 The volume is 1,022 chunks: 246 hold names and inodes, 776 file data. The
 filesystem guest is a 1.3 MiB component and compiles in half a second.
 
+And the whole of it as a client has it: the shipped server binary over gRPC,
+the shell's git (eryx-commands' build of C git) cloning
+`--depth 1 https://github.com/grafana/grafana.git` into a new volume, and a
+second server, with nothing of the volume but its root, grepping the clone.
+The store is LocalStack's S3 on the same machine, checking signatures; the
+client signs every URL, each `PUT` for its bytes
+(`crates/eryx-server/tests/volumes_s3.rs`, a release build on the same VM).
+
+| | Time | Requests |
+| --- | --- | --- |
+| `git clone`: 25,553 files, 283 MiB | 13.2 s | 365 PUTs, 134 MiB; 11 requests to the client for URLs |
+| `git status`, `grep -r` and `git grep`, on another server | 13.6 s | 362 GETs, 134 MiB; 24 requests to the client |
+| `git grep` again on that server, with a `cache_key` | | none |
+
+The filesystem guest had 74 MiB of memory at most during the clone. With
+credentials instead of signed URLs, and no `cache_key`, the same grep
+fetched 631 objects: without a cache on the server, what the code reads
+twice is fetched twice.
+
 ## What is not built
 
 - **Links from a program.** See above: the filesystem has them, the storage
@@ -237,11 +339,21 @@ filesystem guest is a 1.3 MiB component and compiles in half a second.
 - **Merging two runs that overlapped.** Versions are per volume; a caller
   that loses the compare-and-swap has the run's root and nothing to merge it
   with.
-- **`eryx` builders, the gRPC server, Python and JavaScript.** The server
-  still serves mounts by path.
-- **An embedded guest.** `VolumeFs::new` is handed the component's bytes.
-- **Garbage collection** of objects no version names: the caller's, with
-  `Manifest::objects`.
+- **`eryx` builders, Python and JavaScript.** From Rust a volume is mounted
+  as a storage volume, as above; the bindings have none.
+- **A guest embedded in `eryx`.** The server embeds the filesystem guest
+  (its build script, from `mise run build-fs-guest` or
+  `ERYX_VOLUME_FS_WASM`); `VolumeFs::new` is handed the component's bytes.
+- **Garbage collection** of objects no version names: the client's, from
+  the [manifests](#manifests).
+- **A limit on what a run may store.** A volume's size bounds what a version
+  holds, not what a run uploads on the way: code that keeps rewriting more
+  than the server holds in memory stores it each time. A client that signs
+  URLs sees every object's size and can stop signing; with credentials
+  nothing does.
+- **Fetching each object once without a cache.** A server without
+  `--volume-cache-dir`, or a volume without a `cache_key`, fetches a chunk
+  again each time the filesystem asks for it again.
 
 ## Tests
 
@@ -258,4 +370,10 @@ filesystem guest is a 1.3 MiB component and compiles in half a second.
   program on a volume; programs appending to one file at once; a volume
   whose storage fails, hangs, or was tampered with.
 - `eryx` (`tests/volume_storage.rs`): Python and the shell with its commands
-  on a volume, across two runs.
+  on a volume, across two runs; git cloning into one (ignored by default).
+- `eryx-server` (`tests/volumes.rs`): over gRPC, with the test as the client
+  and as an object store that takes only requests signed for it. Each of
+  the three stores, across runs; a client that won't sign, or signs
+  nonsense; a store that fails or hands out other bytes; failed, suspended
+  and timed-out runs; the cache and the hot list; the shipped binary with
+  its flags. `tests/volumes_s3.rs` (ignored by default) is the table above.

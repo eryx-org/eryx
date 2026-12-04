@@ -5,8 +5,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
+use base64::Engine as _;
+
 use crate::http::{SignedRequest, UrlSigner};
-use crate::objects::{Access, Hash, ObjectError};
+use crate::objects::{Access, ObjectError, ObjectRef};
 
 /// The longest S3 lets a presigned URL live.
 const MAX_EXPIRES: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -39,6 +41,11 @@ pub struct S3Config {
     pub path_style: bool,
     /// How long a signed request stays valid. S3 allows at most seven days.
     pub expires: Duration,
+    /// Sign each `PUT` for the bytes it stores: their length, and their
+    /// SHA-256 as `x-amz-checksum-sha256`, which is the object's name. The
+    /// store then refuses any other bytes under that name, from whoever
+    /// holds the URL. Stores that don't know the checksum header ignore it.
+    pub bind_content: bool,
 }
 
 impl std::fmt::Debug for S3Config {
@@ -51,6 +58,7 @@ impl std::fmt::Debug for S3Config {
             .field("access_key_id", &self.access_key_id)
             .field("path_style", &self.path_style)
             .field("expires", &self.expires)
+            .field("bind_content", &self.bind_content)
             .finish_non_exhaustive()
     }
 }
@@ -119,12 +127,34 @@ impl S3Signer {
         self
     }
 
-    /// The URL that makes `method` on the object at `key` valid from `now`.
-    fn presign(&self, method: &str, key: &str, now: SystemTime) -> String {
+    /// The URL that makes `method` on the object at `key` valid from `now`,
+    /// for a request that carries `headers` (lowercase names, with their
+    /// values) beside `Host`.
+    fn presign(
+        &self,
+        method: &str,
+        key: &str,
+        headers: &[(String, String)],
+        now: SystemTime,
+    ) -> String {
         let (date, time) = timestamp(now);
         let scope = format!("{date}/{}/s3/aws4_request", self.config.region);
         let expires = self.config.expires.min(MAX_EXPIRES).as_secs().max(1);
         let path = encode(&format!("{}{key}", self.path), true);
+
+        // The headers the signature covers, as S3 sorts them: by name.
+        let mut signed: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        signed.push(("host", &self.host));
+        signed.sort_unstable();
+        let names: Vec<&str> = signed.iter().map(|(name, _)| *name).collect();
+        let names = names.join(";");
+        let canonical: String = signed
+            .iter()
+            .map(|(name, value)| format!("{name}:{value}\n"))
+            .collect();
 
         // In the order S3 sorts them: by name.
         let mut query = format!(
@@ -135,12 +165,10 @@ impl S3Signer {
             query.push_str("&X-Amz-Security-Token=");
             query.push_str(&encode(token, false));
         }
-        query.push_str("&X-Amz-SignedHeaders=host");
+        query.push_str("&X-Amz-SignedHeaders=");
+        query.push_str(&encode(&names, false));
 
-        let request = format!(
-            "{method}\n{path}\n{query}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
-            self.host
-        );
+        let request = format!("{method}\n{path}\n{query}\n{canonical}\n{names}\nUNSIGNED-PAYLOAD");
         let to_sign = format!(
             "AWS4-HMAC-SHA256\n{date}T{time}Z\n{scope}\n{}",
             hex::encode(Sha256::digest(request.as_bytes()))
@@ -165,22 +193,31 @@ impl UrlSigner for S3Signer {
     async fn sign(
         &self,
         access: Access,
-        hashes: &[Hash],
+        objects: &[ObjectRef],
     ) -> Result<Vec<SignedRequest>, ObjectError> {
         let method = match access {
             Access::Get => "GET",
             Access::Put => "PUT",
         };
         let now = (self.clock)();
-        Ok(hashes
+        Ok(objects
             .iter()
-            .map(|hash| SignedRequest {
-                url: self.presign(
-                    method,
-                    &format!("{}{}", self.config.prefix, hex::encode(hash)),
-                    now,
-                ),
-                headers: Vec::new(),
+            .map(|object| {
+                let headers = match access {
+                    Access::Put if self.config.bind_content => vec![
+                        ("content-length".to_string(), object.len.to_string()),
+                        (
+                            "x-amz-checksum-sha256".to_string(),
+                            base64::engine::general_purpose::STANDARD.encode(object.hash),
+                        ),
+                    ],
+                    _ => Vec::new(),
+                };
+                let key = format!("{}{}", self.config.prefix, hex::encode(object.hash));
+                SignedRequest {
+                    url: self.presign(method, &key, &headers, now),
+                    headers,
+                }
             })
             .collect())
     }
@@ -253,6 +290,7 @@ mod tests {
             session_token: None,
             path_style: false,
             expires: Duration::from_secs(86400),
+            bind_content: false,
         }
     }
 
@@ -267,7 +305,7 @@ mod tests {
     fn signs_the_published_example() {
         let signer = S3Signer::new(config()).unwrap();
         assert_eq!(
-            signer.presign("GET", "test.txt", example_time()),
+            signer.presign("GET", "test.txt", &[], example_time()),
             "https://examplebucket.s3.amazonaws.com/test.txt\
              ?X-Amz-Algorithm=AWS4-HMAC-SHA256\
              &X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request\
@@ -287,10 +325,19 @@ mod tests {
         })
         .unwrap()
         .with_clock(example_time);
-        let hashes = [[0xab; 32], [0x01; 32]];
+        let objects = [
+            ObjectRef {
+                hash: [0xab; 32],
+                len: 7,
+            },
+            ObjectRef {
+                hash: [0x01; 32],
+                len: 9,
+            },
+        ];
 
-        let gets = signer.sign(Access::Get, &hashes).await.unwrap();
-        let puts = signer.sign(Access::Put, &hashes).await.unwrap();
+        let gets = signer.sign(Access::Get, &objects).await.unwrap();
+        let puts = signer.sign(Access::Put, &objects).await.unwrap();
         assert_eq!(gets.len(), 2);
         // The bucket in the path, the port in the host, the key encoded.
         let start = format!(
@@ -312,6 +359,62 @@ mod tests {
         assert_ne!(signature(&gets[0].url), signature(&puts[0].url));
         assert_eq!(signature(&gets[0].url).len(), 64);
         assert!(gets[0].headers.is_empty());
+        assert!(puts[0].headers.is_empty());
+    }
+
+    /// With `bind_content`, a `PUT` is signed for the object's length and
+    /// hash: the headers come back to be sent, and a URL signed for other
+    /// bytes has another signature.
+    #[tokio::test]
+    async fn binds_a_put_to_its_bytes() {
+        let signer = S3Signer::new(S3Config {
+            bind_content: true,
+            ..config()
+        })
+        .unwrap()
+        .with_clock(example_time);
+        let object = ObjectRef {
+            hash: [0xab; 32],
+            len: 7,
+        };
+
+        let put = signer.sign(Access::Put, &[object]).await.unwrap().remove(0);
+        assert_eq!(
+            put.headers,
+            [
+                ("content-length".to_string(), "7".to_string()),
+                (
+                    "x-amz-checksum-sha256".to_string(),
+                    // 32 bytes of 0xab, in base64.
+                    "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=".to_string()
+                ),
+            ]
+        );
+        assert!(
+            put.url
+                .contains("&X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-checksum-sha256&"),
+            "{}",
+            put.url
+        );
+        let signature = |url: &str| url.rsplit_once("X-Amz-Signature=").unwrap().1.to_string();
+        for other in [
+            ObjectRef { len: 8, ..object },
+            ObjectRef {
+                hash: [0xac; 32],
+                ..object
+            },
+        ] {
+            let other = signer.sign(Access::Put, &[other]).await.unwrap().remove(0);
+            assert_ne!(signature(&put.url), signature(&other.url));
+        }
+        // Fetching is not bound to anything: there is nothing to send.
+        let get = signer.sign(Access::Get, &[object]).await.unwrap().remove(0);
+        assert!(get.headers.is_empty());
+        assert!(
+            get.url.contains("&X-Amz-SignedHeaders=host&"),
+            "{}",
+            get.url
+        );
     }
 
     #[test]
@@ -373,7 +476,7 @@ mod tests {
         .unwrap();
         assert!(
             signer
-                .presign("GET", "k", example_time())
+                .presign("GET", "k", &[], example_time())
                 .contains("&X-Amz-Expires=604800&")
         );
     }

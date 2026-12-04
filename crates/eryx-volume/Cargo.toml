@@ -11,10 +11,11 @@ description = "Volumes for the eryx sandbox: numbered arrays of opaque chunks ke
 [features]
 default = ["http"]
 ## Objects behind signed URLs (`HttpObjects`) and an S3 signer (`S3Signer`).
-http = ["dep:hmac", "dep:reqwest", "dep:url"]
+http = ["dep:base64", "dep:hmac", "dep:reqwest", "dep:url"]
 
 [dependencies]
 async-trait.workspace = true
+base64 = { workspace = true, optional = true }
 bytes.workspace = true
 futures.workspace = true
 hex.workspace = true

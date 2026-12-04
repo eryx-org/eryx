@@ -3,7 +3,7 @@
 use futures::StreamExt as _;
 
 use crate::device::Geometry;
-use crate::objects::{Access, HOLE, Hash, ObjectStore, hash};
+use crate::objects::{Access, HOLE, Hash, ObjectRef, ObjectStore, hash};
 use crate::volume::VolumeError;
 
 const MAGIC: &[u8; 4] = b"GVM1";
@@ -52,6 +52,16 @@ impl Manifest {
     /// [`VolumeError::Mismatch`] if the store returned bytes that don't hash
     /// to what was asked for, or the store's own error.
     pub async fn load(objects: &dyn ObjectStore, root: &Hash) -> Result<Self, VolumeError> {
+        Self::load_within(objects, root, None).await
+    }
+
+    /// [`load`](Self::load), refusing a version with more chunks than
+    /// `limit` has, or larger ones, before any of its pages is fetched.
+    pub(crate) async fn load_within(
+        objects: &dyn ObjectStore,
+        root: &Hash,
+        limit: Option<Geometry>,
+    ) -> Result<Self, VolumeError> {
         let data = fetch(objects, root).await?;
         if data.len() < ROOT_HEADER || &data[..4] != MAGIC || data[12..16] != [0; 4] {
             return Err(VolumeError::BadManifest);
@@ -60,12 +70,19 @@ impl Manifest {
             chunk_max: le32(&data[4..8]),
             chunk_count: le32(&data[8..12]),
         };
-        let mut manifest = Self::empty(geometry);
-        // The length must be exactly what the chunk count calls for, which
-        // also bounds what a wrong count could make this allocate.
-        if geometry.chunk_max == 0 || data.len() != ROOT_HEADER + HASH * manifest.pages.len() {
+        if let Some(limit) = limit
+            && (geometry.chunk_max > limit.chunk_max || geometry.chunk_count > limit.chunk_count)
+        {
+            return Err(VolumeError::TooLarge(geometry));
+        }
+        // The length must be exactly what the chunk count calls for. Checked
+        // before anything is sized by the count, so a wrong count allocates
+        // no more than the root's own length.
+        let pages = (geometry.chunk_count as usize).div_ceil(PAGE);
+        if geometry.chunk_max == 0 || data.len() != ROOT_HEADER + HASH * pages {
             return Err(VolumeError::BadManifest);
         }
+        let mut manifest = Self::empty(geometry);
         for (slot, page) in manifest
             .loaded
             .iter_mut()
@@ -82,8 +99,8 @@ impl Manifest {
             .filter(|(_, h)| **h != HOLE)
             .map(|(i, h)| (i, *h))
             .collect();
-        let hashes: Vec<Hash> = wanted.iter().map(|(_, h)| *h).collect();
-        objects.prepare(Access::Get, &hashes).await?;
+        let pages: Vec<ObjectRef> = wanted.iter().map(|(_, h)| ObjectRef::to_get(*h)).collect();
+        objects.prepare(Access::Get, &pages).await?;
         let mut fetched = futures::stream::iter(wanted)
             .map(|(i, h)| async move { fetch(objects, &h).await.map(|data| (i, data)) })
             .buffer_unordered(PARALLEL);
@@ -120,9 +137,12 @@ impl Manifest {
             .filter_map(|(i, page)| page.filter(|(h, _)| *h != self.loaded[i]))
             .collect();
         let sent = send.len() as u64 + 1;
-        let mut hashes: Vec<Hash> = send.iter().map(|(h, _)| *h).collect();
-        hashes.push(root_hash);
-        objects.prepare(Access::Put, &hashes).await?;
+        let mut objects_sent: Vec<ObjectRef> = send
+            .iter()
+            .map(|(h, data)| ObjectRef::to_put(*h, data))
+            .collect();
+        objects_sent.push(ObjectRef::to_put(root_hash, &root));
+        objects.prepare(Access::Put, &objects_sent).await?;
         let mut stored = futures::stream::iter(send)
             .map(|(h, data)| async move { objects.put(&h, data.into()).await })
             .buffer_unordered(PARALLEL);

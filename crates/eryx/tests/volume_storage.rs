@@ -77,6 +77,10 @@ async fn mount(objects: &Arc<MemoryObjects>, root: Option<Hash>) -> Arc<VolumeSt
 async fn finish(storage: &VolumeStorage<Volume>) -> Option<Hash> {
     let unmounted = storage.unmount().await.unwrap();
     unmounted.synced.unwrap();
+    eprintln!(
+        "the filesystem had {} MiB of memory at most",
+        unmounted.memory_peak >> 20
+    );
     unmounted.device.finish().await.unwrap().root
 }
 
@@ -268,4 +272,117 @@ async fn the_shell_and_its_commands_work_in_a_volume() {
     );
     drop(sandbox);
     assert_eq!(finish(&storage).await, None);
+}
+
+/// git (ERYX_TEST_GIT_WASM: eryx-commands' C git with HTTPS) clones a
+/// repository from GitHub into a volume, and the next run greps it there.
+///
+/// ```sh
+/// ERYX_TEST_GIT_WASM=git.wasm cargo nextest run -p eryx \
+///     --features embedded,shell,unstable-vfs --test volume_storage --run-ignored only
+/// ```
+#[cfg(feature = "shell")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ERYX_TEST_GIT_WASM (git with HTTPS) and the network"]
+async fn git_clones_into_a_volume() {
+    use eryx::{ChildNetwork, Command, NetConfig};
+
+    let git = std::env::var_os("ERYX_TEST_GIT_WASM").expect("ERYX_TEST_GIT_WASM");
+    let repository = std::env::var("ERYX_TEST_GIT_REPOSITORY")
+        .unwrap_or_else(|_| "https://github.com/octocat/Hello-World.git".to_string());
+    let needle = std::env::var("ERYX_TEST_GIT_NEEDLE").unwrap_or_else(|_| "Hello".to_string());
+    let shell = || {
+        Sandbox::embedded()
+            .shell()
+            .with_command(
+                "git",
+                Command::from_file(&git)
+                    .unwrap()
+                    .allow_spawn()
+                    .with_env("GIT_CONFIG_NOSYSTEM", "1")
+                    .with_env("GIT_TERMINAL_PROMPT", "0"),
+            )
+            .with_network(NetConfig::default().allow_host("github.com"))
+            .with_child_network(ChildNetwork::Inherit)
+            .with_resource_limits(
+                eryx::ResourceLimits::default()
+                    .with_execution_timeout(Some(std::time::Duration::from_secs(600))),
+            )
+    };
+
+    let objects = Arc::new(MemoryObjects::new());
+    let storage = mount(&objects, None).await;
+    let sandbox = shell()
+        .with_volume(VolumeMount::storage("/workspace", storage.clone()))
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let out = sandbox
+        .execute(&format!(
+            "export HOME=/tmp; cd /workspace && git clone -q {repository} repo && cd repo \
+             && git log -1 --format=%H && git status --short | wc -l && git ls-files | wc -l"
+        ))
+        .await;
+    let out = match out {
+        Ok(out) => out,
+        Err(e) => panic!("{e}"),
+    };
+    let cloned = out.stdout_utf8().unwrap().to_string();
+    eprintln!(
+        "clone: {:?}\n{cloned}{}",
+        started.elapsed(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut lines = cloned.lines();
+    let (head, dirty, files) = (
+        lines.next().unwrap().to_string(),
+        lines.next().unwrap().trim().to_string(),
+        lines.next().unwrap().trim().parse::<u64>().unwrap(),
+    );
+    assert_eq!(head.len(), 40, "{cloned}");
+    // What git checked out is what it finds there.
+    assert_eq!(dirty, "0", "{cloned}");
+    assert!(files > 0);
+    drop(sandbox);
+    let usage = storage.usage().await.unwrap();
+    eprintln!("usage: {usage:?}");
+    let problems = storage.check(true).await.unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    let started = std::time::Instant::now();
+    let root = finish(&storage)
+        .await
+        .expect("the clone changed the volume");
+    eprintln!("finish: {:?}, {} objects", started.elapsed(), objects.len());
+
+    // Another run, on what the first one left in the store.
+    let storage = mount(&objects, Some(root)).await;
+    let sandbox = shell()
+        .with_volume(VolumeMount::storage("/workspace", storage.clone()))
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let out = sandbox
+        .execute(&format!(
+            "export HOME=/tmp; cd /workspace/repo && git log -1 --format=%H \
+             && git status --short | wc -l && grep -rl -- '{needle}' . | wc -l \
+             && git grep -l -- '{needle}' | wc -l"
+        ))
+        .await;
+    let out = match out {
+        Ok(out) => out,
+        Err(e) => panic!("{e}"),
+    };
+    let found = out.stdout_utf8().unwrap().to_string();
+    eprintln!(
+        "grep: {:?}\n{found}{}",
+        started.elapsed(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut lines = found.lines();
+    assert_eq!(lines.next().unwrap(), head);
+    assert_eq!(lines.next().unwrap().trim(), "0");
+    let grep: u64 = lines.next().unwrap().trim().parse().unwrap();
+    let git_grep: u64 = lines.next().unwrap().trim().parse().unwrap();
+    // grep also reads .git; git grep, the files git tracks.
+    assert!(git_grep > 0 && grep >= git_grep, "{found}");
 }

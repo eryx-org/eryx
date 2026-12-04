@@ -13,7 +13,7 @@ use eryx_volume::{Device, DeviceError};
 use futures::future::BoxFuture;
 use tokio::sync::Mutex;
 use wasmtime::component::{Component, HasSelf, Linker};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Config, Engine, ResourceLimiter, Store};
 
 use crate::error::{VfsError, VfsResult};
 use crate::storage::{DirEntry, Metadata, VfsStorage};
@@ -121,10 +121,42 @@ impl Default for VolumeMountOptions {
     }
 }
 
+/// Bounds the guest's memory, and remembers the most it had.
+struct Memory {
+    limit: usize,
+    peak: usize,
+}
+
+impl ResourceLimiter for Memory {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        if desired > self.limit {
+            return Ok(false);
+        }
+        self.peak = self.peak.max(desired);
+        Ok(true)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        // A table's entries are a few bytes each, and the guest's own
+        // maximum bounds them.
+        Ok(true)
+    }
+}
+
 /// What the filesystem guest's store holds: its one volume.
 struct State<D> {
     device: D,
-    limits: StoreLimits,
+    memory: Memory,
 }
 
 impl<D: Device> State<D> {
@@ -424,6 +456,9 @@ pub struct Unmounted<D> {
     /// Whether everything the filesystem held reached the device and was
     /// flushed. If not, the device still has every state flushed before.
     pub synced: VfsResult<()>,
+    /// The most memory the filesystem guest had, in bytes: what
+    /// [`VolumeMountOptions::max_memory`] is a limit on.
+    pub memory_peak: usize,
 }
 
 /// A storage whose files are in a volume, and whose filesystem runs in the
@@ -499,11 +534,12 @@ impl<D: Device + 'static> VolumeStorage<D> {
         let mut linker = Linker::<State<D>>::new(&fs.engine);
         bindings::FilesystemGuest::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(start)?;
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(options.max_memory)
-            .build();
-        let mut store = Store::new(&fs.engine, State { device, limits });
-        store.limiter(|state| &mut state.limits);
+        let memory = Memory {
+            limit: options.max_memory,
+            peak: 0,
+        };
+        let mut store = Store::new(&fs.engine, State { device, memory });
+        store.limiter(|state| &mut state.memory);
         store.set_epoch_deadline(1);
         store.epoch_deadline_async_yield_and_update(1);
         let world =
@@ -567,8 +603,12 @@ impl<D: Device + 'static> VolumeStorage<D> {
                 true => mounted.sync().await,
                 false => Ok(()),
             };
-            let device = mounted.store.into_data().device;
-            Ok(Unmounted { device, synced })
+            let state = mounted.store.into_data();
+            Ok(Unmounted {
+                device: state.device,
+                synced,
+                memory_peak: state.memory.peak,
+            })
         })
         .await
     }

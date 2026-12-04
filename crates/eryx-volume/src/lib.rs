@@ -60,7 +60,7 @@ pub use device::{Device, DeviceError, Geometry, MemoryDevice};
 #[cfg(feature = "http")]
 pub use http::{HttpObjects, SignedRequest, UrlSigner};
 pub use manifest::Manifest;
-pub use objects::{Access, DirObjects, Hash, MemoryObjects, ObjectError, ObjectStore};
+pub use objects::{Access, DirObjects, Hash, MemoryObjects, ObjectError, ObjectRef, ObjectStore};
 #[cfg(feature = "http")]
 pub use s3::{S3Config, S3Signer};
 pub use volume::{Outcome, Stats, Trace, Volume, VolumeError, VolumeOptions};

@@ -1,6 +1,9 @@
 [package]
 name = "eryx-volfs"
-version.workspace = true
+# Not the workspace's version: the filesystem guest (crates/eryx-guest-fs)
+# depends on this crate by path and records its version in a lock of its
+# own, which a release's version bump would make stale.
+version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 
-use crate::objects::{Access, Hash, ObjectError, ObjectStore};
+use crate::objects::{Access, Hash, ObjectError, ObjectRef, ObjectStore};
 
 /// How long a signed request is kept for use after it was handed out.
 const KEEP: Duration = Duration::from_secs(300);
@@ -20,7 +20,9 @@ pub struct SignedRequest {
     /// Where to send the request. Whoever holds this may make the request,
     /// so it is not printed.
     pub url: String,
-    /// Headers the signature covers, beyond `Host`.
+    /// Headers the signature covers, beyond `Host`. `Host` and
+    /// `Content-Length` are not sent from here: they are the URL's and the
+    /// body's.
     pub headers: Vec<(String, String)>,
 }
 
@@ -30,21 +32,28 @@ impl std::fmt::Debug for SignedRequest {
     }
 }
 
-/// Turns object hashes into requests the store will accept.
+/// Turns objects into requests the store will accept.
 ///
 /// This is how a caller that keeps its storage credentials to itself lets a
 /// volume reach the store: it signs a URL per object (S3 calls these
 /// presigned), a batch at a time. [`S3Signer`](crate::S3Signer) is the
 /// signer for a caller that sends credentials instead.
+///
+/// What a signer signs is all a volume can reach. One that signs only the
+/// names it is asked for, where it keeps this volume's objects, confines the
+/// volume to them. An object to store comes with its length, and its name is
+/// the SHA-256 of its bytes: a signer that signs for both (S3:
+/// `Content-Length` and `x-amz-checksum-sha256`) has the store refuse
+/// anything else under that name.
 #[async_trait::async_trait]
 pub trait UrlSigner: Send + Sync + 'static {
-    /// A request for each of `hashes`, in the same order: a `GET` to fetch
+    /// A request for each of `objects`, in the same order: a `GET` to fetch
     /// the object ([`Access::Get`]) or a `PUT` to store it
     /// ([`Access::Put`]).
     async fn sign(
         &self,
         access: Access,
-        hashes: &[Hash],
+        objects: &[ObjectRef],
     ) -> Result<Vec<SignedRequest>, ObjectError>;
 }
 
@@ -98,14 +107,18 @@ impl HttpObjects {
 
     /// The request for one object: one signed ahead of time if it is still
     /// fresh, or a new one.
-    async fn request(&self, access: Access, hash: &Hash) -> Result<SignedRequest, ObjectError> {
-        let ready = self.signed().remove(&(access, *hash));
+    async fn request(
+        &self,
+        access: Access,
+        object: ObjectRef,
+    ) -> Result<SignedRequest, ObjectError> {
+        let ready = self.signed().remove(&(access, object.hash));
         if let Some((request, at)) = ready
             && at.elapsed() < KEEP
         {
             return Ok(request);
         }
-        let mut signed = self.signer.sign(access, std::slice::from_ref(hash)).await?;
+        let mut signed = self.signer.sign(access, &[object]).await?;
         match (signed.pop(), signed.is_empty()) {
             (Some(request), true) => Ok(request),
             _ => Err(ObjectError::Failed(
@@ -171,6 +184,11 @@ fn with_headers(
     signed: &SignedRequest,
 ) -> reqwest::RequestBuilder {
     for (name, value) in &signed.headers {
+        // The client states these itself, from the URL and the body. A
+        // signature over them is checked against what it states.
+        if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
         request = request.header(name, value);
     }
     request
@@ -179,7 +197,7 @@ fn with_headers(
 #[async_trait::async_trait]
 impl ObjectStore for HttpObjects {
     async fn get(&self, hash: &Hash) -> Result<Bytes, ObjectError> {
-        let signed = self.request(Access::Get, hash).await?;
+        let signed = self.request(Access::Get, ObjectRef::to_get(*hash)).await?;
         let mut response = self
             .send("GET", || {
                 with_headers(self.client.get(&signed.url), &signed)
@@ -201,7 +219,9 @@ impl ObjectStore for HttpObjects {
     }
 
     async fn put(&self, hash: &Hash, data: Bytes) -> Result<(), ObjectError> {
-        let signed = self.request(Access::Put, hash).await?;
+        let signed = self
+            .request(Access::Put, ObjectRef::to_put(*hash, &data))
+            .await?;
         self.send("PUT", || {
             // A body of known length is sent with Content-Length.
             with_headers(self.client.put(&signed.url), &signed).body(data.clone())
@@ -210,12 +230,12 @@ impl ObjectStore for HttpObjects {
         Ok(())
     }
 
-    async fn prepare(&self, access: Access, hashes: &[Hash]) -> Result<(), ObjectError> {
-        if hashes.is_empty() {
+    async fn prepare(&self, access: Access, objects: &[ObjectRef]) -> Result<(), ObjectError> {
+        if objects.is_empty() {
             return Ok(());
         }
-        let requests = self.signer.sign(access, hashes).await?;
-        if requests.len() != hashes.len() {
+        let requests = self.signer.sign(access, objects).await?;
+        if requests.len() != objects.len() {
             return Err(ObjectError::Failed(
                 "sign: wrong number of requests".to_string(),
             ));
@@ -223,8 +243,8 @@ impl ObjectStore for HttpObjects {
         let now = Instant::now();
         let mut signed = self.signed();
         signed.retain(|_, (_, at)| at.elapsed() < KEEP);
-        for (hash, request) in hashes.iter().zip(requests) {
-            signed.insert((access, *hash), (request, now));
+        for (object, request) in objects.iter().zip(requests) {
+            signed.insert((access, object.hash), (request, now));
         }
         Ok(())
     }
@@ -356,21 +376,27 @@ mod tests {
         async fn sign(
             &self,
             access: Access,
-            hashes: &[Hash],
+            objects: &[ObjectRef],
         ) -> Result<Vec<SignedRequest>, ObjectError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.signed
-                .fetch_add(hashes.len() as u64, Ordering::Relaxed);
-            Ok(hashes
+                .fetch_add(objects.len() as u64, Ordering::Relaxed);
+            Ok(objects
                 .iter()
-                .map(|h| SignedRequest {
+                .map(|object| SignedRequest {
                     url: format!(
                         "{}/{}/{}?sig={access:?}",
                         self.base,
                         self.prefix,
-                        hex::encode(h)
+                        hex::encode(object.hash)
                     ),
-                    headers: vec![("x-test".to_string(), format!("{access:?}"))],
+                    headers: vec![
+                        // What it was asked to sign for, as the store sees it.
+                        ("x-test".to_string(), format!("{access:?}:{}", object.len)),
+                        // Not sent from here: the client states its own.
+                        ("Content-Length".to_string(), "1".to_string()),
+                        ("host".to_string(), "elsewhere".to_string()),
+                    ],
                 })
                 .collect())
         }
@@ -409,10 +435,11 @@ mod tests {
         assert_eq!(
             seen,
             [
-                format!("GET {path}?sig=Get length=0 x-test=Get"),
-                // The body's length is announced, and the signer's headers sent.
-                format!("PUT {path}?sig=Put length=5000 x-test=Put"),
-                format!("GET {path}?sig=Get length=0 x-test=Get"),
+                format!("GET {path}?sig=Get length=0 x-test=Get:0"),
+                // The body's length is announced, and the signer's headers
+                // sent. The signer was told how long the object is.
+                format!("PUT {path}?sig=Put length=5000 x-test=Put:5000"),
+                format!("GET {path}?sig=Get length=0 x-test=Get:0"),
             ]
         );
         // Without a batch announced, each request is signed on its own.
@@ -425,11 +452,17 @@ mod tests {
         let chunks: Vec<Bytes> = (0..20u8).map(|i| Bytes::from(vec![i; 100])).collect();
         let hashes: Vec<Hash> = chunks.iter().map(|c| hash(c)).collect();
 
-        objects.prepare(Access::Put, &hashes).await.unwrap();
+        let puts: Vec<ObjectRef> = hashes
+            .iter()
+            .zip(&chunks)
+            .map(|(h, data)| ObjectRef::to_put(*h, data))
+            .collect();
+        let gets: Vec<ObjectRef> = hashes.iter().map(|h| ObjectRef::to_get(*h)).collect();
+        objects.prepare(Access::Put, &puts).await.unwrap();
         for (h, data) in hashes.iter().zip(&chunks) {
             objects.put(h, data.clone()).await.unwrap();
         }
-        objects.prepare(Access::Get, &hashes).await.unwrap();
+        objects.prepare(Access::Get, &gets).await.unwrap();
         for (h, data) in hashes.iter().zip(&chunks) {
             assert_eq!(&objects.get(h).await.unwrap(), data);
         }

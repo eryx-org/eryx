@@ -1289,9 +1289,12 @@ dependencies = [
  "clap",
  "dashmap",
  "eryx",
+ "eryx-vfs",
+ "eryx-volume",
  "futures",
  "hex",
  "hmac",
+ "http",
  "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry",
@@ -1300,6 +1303,8 @@ dependencies = [
  "prost",
  "rand 0.10.4",
  "rcgen",
+ "reqwest",
+ "rustls",
  "serde_json",
  "sha2 0.11.2",
  "tempfile",
@@ -1315,8 +1320,11 @@ dependencies = [
  "tracing-logfmt",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "url",
  "uuid",
+ "wasmparser",
  "wat",
+ "wit-component",
 ]
 
 [[package]]
@@ -1347,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "eryx-volfs"
-version = "0.17.0"
+version = "0.0.0"
 dependencies = [
  "lz4_flex",
  "redb",
@@ -1358,6 +1366,7 @@ name = "eryx-volume"
 version = "0.17.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "futures",
  "hex",
