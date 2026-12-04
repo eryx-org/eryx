@@ -21,6 +21,13 @@ git_release_enable = false
 name = "eryx"
 git_release_enable = true
 
+# Never released: only the filesystem guest built from it ships
+# (crates/eryx-guest-fs, a workspace of its own). Its version stays as it is,
+# since that guest's Cargo.lock records it.
+[[package]]
+name = "eryx-diskfs"
+release = false
+
 [changelog]
 body = """
 

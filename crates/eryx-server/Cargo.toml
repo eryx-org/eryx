@@ -20,8 +20,13 @@ shell = ["eryx/shell"]
 clap = { workspace = true } #unified
 dashmap.workspace = true
 eryx = { workspace = true, features = ["embedded", "environment", "unstable-vfs", "unstable-internals"] }
+# Disks (ExecuteRequest.disks): the storage whose filesystem is a guest,
+# and the chunks it keeps, in S3 or behind URLs the client signs.
+eryx-vfs = { workspace = true, features = ["disk"] }
+eryx-disk = { workspace = true, features = ["http"] }
 hex.workspace = true
 hmac.workspace = true
+http.workspace = true
 metrics.workspace = true
 # protobuf: native histograms, which are served only as protobuf
 metrics-exporter-prometheus = { workspace = true, features = ["protobuf"] }
@@ -30,6 +35,10 @@ opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
 prost.workspace = true
 rand.workspace = true
+# Disks' object stores are reached over HTTP.
+reqwest.workspace = true
+# reqwest has no TLS provider of its own here.
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 serde_json.workspace = true
 sha2.workspace = true
 async-trait.workspace = true
@@ -44,6 +53,7 @@ tracing-error.workspace = true
 tracing-logfmt = "0.3"
 tracing-opentelemetry.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 # jemalloc returns freed memory to the OS on its own, which glibc doesn't
@@ -54,11 +64,17 @@ tikv-jemallocator.workspace = true
 
 [build-dependencies]
 tonic-prost-build.workspace = true
+# The disk filesystem guest is embedded as a component, which its core
+# module is made into at build time (as `wasm-tools component new` would).
+wasmparser.workspace = true
+wit-component.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
 tempfile.workspace = true
 wat.workspace = true
+# tests/common: makes the disk filesystem guest's module into a component.
+wit-component.workspace = true
 
 [lints]
 workspace = true

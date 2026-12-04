@@ -1,0 +1,160 @@
+// A filesystem that runs in the sandbox, as a guest of its own.
+//
+// The host never reads what the sandbox writes. So the filesystem (paths,
+// directories, inodes, where a file's bytes are) is a WebAssembly guest, and
+// the host passes it the file operations of the sandbox's programs as they
+// come: a path is a string to pass on.
+//
+// This package is what every such guest is: it exports `filesystem`, and it
+// may ask the time. What it keeps its files in is not here. That is some
+// other import, which the host offers or doesn't: `eryx:disk/device`, for
+// a filesystem on numbered chunks of bytes.
+package eryx:guest-fs@0.1.0;
+
+interface clock {
+  /// Nanoseconds since the Unix epoch.
+  now: func() -> u64;
+}
+
+/// One filesystem.
+///
+/// A path is relative to the directory `base`, an inode number (1 is the
+/// root). The guest resolves it: `.`, `..` and symbolic links are its
+/// business. To the host a path is a string to pass on.
+interface filesystem {
+  /// Why an operation failed.
+  enum errno {
+    not-found,
+    exists,
+    not-directory,
+    is-directory,
+    not-empty,
+    invalid,
+    not-permitted,
+    name-too-long,
+    loop,
+    no-space,
+    too-big,
+    read-only,
+    io,
+    /// There is no filesystem to mount.
+    not-formatted,
+    /// What is there is something else, or a newer version of this.
+    unknown-format,
+    /// `mount` was not called, or was called twice.
+    not-mounted,
+  }
+
+  enum kind {
+    file,
+    directory,
+    symlink,
+  }
+
+  /// What is at a path. Times are nanoseconds since the Unix epoch.
+  record attr {
+    /// The inode number.
+    node: u64,
+    kind: kind,
+    /// Permission bits.
+    mode: u32,
+    links: u32,
+    size: u64,
+    accessed: u64,
+    modified: u64,
+    changed: u64,
+    created: u64,
+  }
+
+  record entry {
+    name: string,
+    attr: attr,
+  }
+
+  /// How full the filesystem is, in bytes of what it is kept in.
+  record usage {
+    /// All it has to keep things in.
+    total-bytes: u64,
+    /// What file data can still be given.
+    free-bytes: u64,
+    /// What its own records take: names, inodes, where a file's bytes are.
+    meta-bytes: u64,
+    /// File data in use.
+    used-bytes: u64,
+    /// File data nothing refers to any more, and not yet free.
+    dead-bytes: u64,
+    /// Files, directories and links.
+    nodes: u64,
+  }
+
+  /// Mount the filesystem. With `format`, an empty one is started if there
+  /// is none. Called once, before anything else.
+  mount: func(read-only: bool, format: bool) -> result<_, errno>;
+
+  stat: func(base: u64, path: string, follow: bool) -> result<attr, errno>;
+
+  /// Up to `len` bytes of a file from `offset`: fewer at its end.
+  read: func(base: u64, path: string, offset: u64, len: u32) -> result<list<u8>, errno>;
+
+  /// Write at `offset`, making the file if `create`: all of `data` or none
+  /// of it (`no-space`, with the file as it was). Returns how many bytes
+  /// that was.
+  write: func(base: u64, path: string, offset: u64, data: list<u8>, create: bool) -> result<u32, errno>;
+
+  /// Write at the end, all of `data` or none of it. Returns the new size.
+  append: func(base: u64, path: string, data: list<u8>, create: bool) -> result<u64, errno>;
+
+  /// Make an empty file unless something is there (an error if
+  /// `exclusive`), emptying a file that is if `truncate`. Returns what is
+  /// there, and whether it was made.
+  create: func(base: u64, path: string, mode: u32, exclusive: bool, truncate: bool) -> result<tuple<attr, bool>, errno>;
+
+  /// Empty the file, making it if it isn't there, once `room` more bytes
+  /// of file data are known to fit beside what it holds: the first step of
+  /// writing its contents anew, all of them or none. `no-space`, with
+  /// nothing changed, if they don't fit.
+  replace: func(base: u64, path: string, room: u64) -> result<_, errno>;
+
+  set-size: func(base: u64, path: string, size: u64) -> result<_, errno>;
+
+  /// Set the times given; none leaves one as it is.
+  set-times: func(base: u64, path: string, follow: bool, accessed: option<u64>, modified: option<u64>) -> result<_, errno>;
+
+  set-mode: func(base: u64, path: string, mode: u32) -> result<_, errno>;
+
+  make-directory: func(base: u64, path: string, mode: u32) -> result<attr, errno>;
+
+  /// Make a symbolic link at `path` that points at `target`.
+  make-symlink: func(target: string, base: u64, path: string) -> result<attr, errno>;
+
+  read-symlink: func(base: u64, path: string) -> result<string, errno>;
+
+  /// Give the file at `path` a second name.
+  link: func(base: u64, path: string, follow: bool, to-base: u64, to-path: string) -> result<_, errno>;
+
+  remove-file: func(base: u64, path: string) -> result<_, errno>;
+
+  remove-directory: func(base: u64, path: string) -> result<_, errno>;
+
+  rename: func(base: u64, path: string, to-base: u64, to-path: string) -> result<_, errno>;
+
+  /// Up to `limit` entries of a directory in name order, starting after the
+  /// name `after`. Fewer than `limit` means the end.
+  entries: func(base: u64, path: string, after: option<string>, limit: u32) -> result<list<entry>, errno>;
+
+  /// Store everything the filesystem holds, as one consistent state.
+  sync: func() -> result<_, errno>;
+
+  get-usage: func() -> result<usage, errno>;
+
+  /// Check the filesystem against everything that must hold of it, reading
+  /// all file data too if `data`. Returns what is wrong, a line for each
+  /// problem.
+  check: func(data: bool) -> result<list<string>, errno>;
+}
+
+/// A filesystem guest, as far as the host's adapter knows one.
+world guest {
+  import clock;
+  export filesystem;
+}

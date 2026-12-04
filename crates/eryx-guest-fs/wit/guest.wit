@@ -1,0 +1,8 @@
+// The filesystem guest: a filesystem (`eryx:guest-fs`) kept on a disk
+// (`eryx:disk`). The disk and the time are everything it imports.
+package eryx:disk-fs-guest;
+
+world guest {
+  import eryx:disk/device@0.1.0;
+  include eryx:guest-fs/guest@0.1.0;
+}

@@ -47,6 +47,7 @@ crates/eryx-runtime/.venv/
 runtime-*.wasm
 crates/eryx-runtime/coreutils.wasm
 crates/eryx-runtime/eryx-bundler.wasm
+crates/eryx-runtime/disk-fs.wasm
 crates/eryx-bundler/target/
 
 # WASI SDK (downloaded, not committed)

@@ -127,7 +127,7 @@ fn root_charge(path: &str) -> u64 {
 }
 
 /// `a` is `b` or inside it
-fn inside(a: &str, b: &str) -> bool {
+pub(crate) fn inside(a: &str, b: &str) -> bool {
     a == b || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
 }
 
@@ -198,7 +198,7 @@ impl MountRoots {
     }
 
     /// `path` is a plain path a mount may have under one of the roots
-    fn allow(&self, path: &str) -> bool {
+    pub(crate) fn allow(&self, path: &str) -> bool {
         self.0.iter().any(|root| {
             let (base, at_root) = match root.strip_suffix('/') {
                 Some(base) => (base, false),

@@ -121,6 +121,43 @@ let overlay = OverlayStorage::new("/cache", Arc::clone(&lower), upper)?;
 `OverlayStorage::changes` lists what the overlay did (removals, new
 directories, written files), in an order that can be applied elsewhere.
 
+## A Filesystem That Runs in the Sandbox
+
+Every storage above keeps a sandbox's files on the host, by path.
+`GuestFsStorage` (feature `guest-fs`) keeps none: the filesystem is a
+WebAssembly guest of its own, which the storage runs under Wasmtime with a
+memory limit and a time limit, and passes each operation's path as a string.
+What a path means is decided inside the sandbox.
+
+What the guest keeps its files in is its backing (`GuestFsBacking`), which
+defines the guest's imports. A guest is offered the time and what its
+backing defines, and nothing else. With the `disk` feature, any
+`eryx_disk::Device` is a backing: numbered chunks of bytes, which the host
+stores (in an object store, with `eryx_disk::Disk`) and never reads.
+
+```rust
+use eryx_disk::{DirObjects, Disk, DiskOptions, Geometry};
+use eryx_vfs::{GuestFs, GuestFsOptions, GuestFsStorage};
+use std::sync::Arc;
+
+// Once: the filesystem guest (crates/eryx-guest-fs, `mise run build-fs-guest`)
+let fs = GuestFs::new(&std::fs::read("disk-fs.wasm")?)?;
+// Per run: a disk, and the guest's filesystem on it
+let objects = Arc::new(DirObjects::new("/var/lib/disks/tenant-1")?);
+let geometry = Geometry { chunk_max: (1 << 20) + 1, chunk_count: 65536 };
+let disk = Disk::create(objects, geometry, DiskOptions::default());
+let options = GuestFsOptions { format: true, ..Default::default() };
+let storage = Arc::new(GuestFsStorage::mount(&fs, disk, "/workspace", options).await?);
+// eryx::VolumeMount::storage("/workspace", storage.clone())
+
+// After the run: what it left is the disk's next version
+let unmounted = storage.unmount().await?;
+unmounted.synced?;
+let root = unmounted.backing.finish().await?.root;
+```
+
+See [`docs/disks.md`](https://github.com/eryx-org/eryx/blob/main/docs/disks.md).
+
 ## Testing
 
 ```bash

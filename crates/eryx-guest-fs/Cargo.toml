@@ -1,0 +1,26 @@
+[package]
+name = "eryx-guest-fs"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "The filesystem guest of the eryx sandbox: eryx-diskfs as a WebAssembly component that imports a disk and a clock"
+publish = false
+
+# A standalone workspace, like eryx-guest-shell: it only builds for wasm, and
+# native `cargo clippy --workspace` should not try. Built to a component with
+# `mise run build-fs-guest`.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+eryx-diskfs = { path = "../eryx-diskfs" }
+wit-bindgen = "0.63"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

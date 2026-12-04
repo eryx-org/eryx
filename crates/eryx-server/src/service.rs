@@ -417,6 +417,9 @@ pub struct EryxService {
     /// The callback names metrics label by name (see
     /// [`Self::with_metrics_callback_names`]).
     metrics_callback_names: Arc<HashSet<String>>,
+    /// What serves `ExecuteRequest.disks`; `None` on a server without a
+    /// disk filesystem, which refuses them (see [`Self::with_disks`]).
+    disks: Option<Arc<crate::disks::DiskService>>,
 }
 
 impl EryxService {
@@ -438,6 +441,7 @@ impl EryxService {
             journal_ttl: DEFAULT_JOURNAL_TTL,
             shell_commands: None,
             metrics_callback_names: Arc::default(),
+            disks: None,
         }
     }
 
@@ -514,6 +518,25 @@ impl EryxService {
         self
     }
 
+    /// Serve `ExecuteRequest.disks` with `disks`. Without it, a request
+    /// with disks is refused with `FAILED_PRECONDITION`, and the server
+    /// doesn't report `CAPABILITY_DISKS`.
+    #[must_use]
+    pub fn with_disks(mut self, disks: crate::disks::DiskService) -> Self {
+        self.disks = Some(Arc::new(disks));
+        self
+    }
+
+    /// The protocol features this server honours, as the proto carries
+    /// them: every one it knows, less those it wasn't set up for.
+    fn capabilities(&self) -> Vec<i32> {
+        CAPABILITIES
+            .into_iter()
+            .filter(|c| *c != Capability::Disks || self.disks.is_some())
+            .map(|c| c as i32)
+            .collect()
+    }
+
     /// Set how long a signed callback journal stays valid for replay.
     /// Defaults to [`DEFAULT_JOURNAL_TTL`].
     #[must_use]
@@ -550,21 +573,18 @@ impl EryxService {
     }
 }
 
-/// The protocol features this server honours, which older servers ignore
-/// without an error, as `GetInfo` and every `ExecuteResult` list them.
-const CAPABILITIES: [Capability; 6] = [
+/// The protocol features a server can honour, which older servers ignore
+/// without an error, as `GetInfo` and every `ExecuteResult` list them (see
+/// [`EryxService::capabilities`]).
+const CAPABILITIES: [Capability; 7] = [
     Capability::MountAccessReports,
     Capability::MountWriteBudget,
     Capability::NestedListings,
     Capability::HeaderInjections,
     Capability::RedirectRedaction,
     Capability::WorkingDir,
+    Capability::Disks,
 ];
-
-/// [`CAPABILITIES`] as the proto carries them.
-fn capabilities() -> Vec<i32> {
-    CAPABILITIES.map(|c| c as i32).to_vec()
-}
 
 #[tonic::async_trait]
 impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
@@ -576,7 +596,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
     ) -> Result<Response<GetInfoResponse>, Status> {
         Ok(Response::new(GetInfoResponse {
             version: env!("CARGO_PKG_VERSION").to_string(),
-            capabilities: capabilities(),
+            capabilities: self.capabilities(),
         }))
     }
 
@@ -666,6 +686,12 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             &self.limits.mount_roots,
         )
         .map_err(|e| Status::invalid_argument(format!("mounts: {e}")))?;
+        let disk_specs = crate::disks::check(
+            &execute_req.disks,
+            &mount_defs,
+            &self.limits.mount_roots,
+            self.disks.as_deref(),
+        )?;
         let result_variable = execute_req.result_variable;
         let callback_namespace = execute_req.callback_namespace;
         let scrub_result = execute_req.scrub_result;
@@ -843,6 +869,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             networking = net_config.is_some(),
             secrets = secrets.len(),
             env = env.len(),
+            disks = disk_specs.len(),
             // Set when the execution fails (see `record_result`)
             otel.status_description = tracing::field::Empty,
         );
@@ -909,6 +936,18 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             })
             .transpose()?;
         let volumes = mounts.as_deref().map(crate::mounts::Mounts::volumes);
+        // The disks' URL requests share the stream too. `check` let no
+        // disk through on a server that doesn't serve them.
+        let mut run_disks = match &self.disks {
+            Some(service) if !disk_specs.is_empty() => Some(crate::disks::Disks::new(
+                disk_specs,
+                Arc::clone(service),
+                server_tx.downgrade(),
+                inbound_closed.clone(),
+            )),
+            _ => None,
+        };
+        let disk_urls = run_disks.as_ref().map(crate::disks::Disks::urls);
         // The client still sees the declared names: the wrapper strips the
         // namespace before a call reaches it.
         let cbs = if callback_namespace.is_empty() {
@@ -991,6 +1030,15 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                             Some(mounts) => mounts.reply(resp),
                             None => tracing::debug!("fs_response for a request without mounts"),
                         }
+                    } else if let Some(client_message::Message::DiskUrlResponse(resp)) =
+                        msg.message
+                    {
+                        match &disk_urls {
+                            Some(urls) => urls.reply(resp),
+                            None => tracing::debug!(
+                                "disk_url_response for a request without disks"
+                            ),
+                        }
                     } else if let Some(client_message::Message::CallbackResponse(resp)) =
                         msg.message
                     {
@@ -1059,11 +1107,12 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
         let server_tx_result = server_tx;
         let resp_tx_final = resp_tx;
         let cancel_exec = cancel;
+        let capabilities = self.capabilities();
         let sandbox_held_start = Instant::now();
         tokio::spawn(
             async move {
                 let _in_flight = InFlight::start();
-                let params = SessionParams {
+                let mut params = SessionParams {
                     code: &code,
                     globals: &globals,
                     env: &env,
@@ -1098,12 +1147,18 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                 // inbound stream failing or the response stream being dropped.
                 // If the client is gone, abandon execution and release the
                 // sandbox promptly instead of waiting for timeouts to expire.
-                let execution = AssertUnwindSafe(execute_with_session(
-                    &mut sandbox,
-                    &params,
-                    &server_tx_result,
-                    &cancel_exec,
-                ))
+                let execution = AssertUnwindSafe(async {
+                    // The disks first: the code starts with its files
+                    // there, or not at all.
+                    if let Some(disks) = run_disks.as_mut() {
+                        match disks.open().await {
+                            Ok(opened) => params.volumes.extend(opened),
+                            Err(error) => return disks_failed(error),
+                        }
+                    }
+                    execute_with_session(&mut sandbox, &params, &server_tx_result, &cancel_exec)
+                        .await
+                })
                 .catch_unwind();
                 let (result_msg, disconnected) = tokio::select! {
                     result = execution => (result, false),
@@ -1126,15 +1181,36 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                         // were
                         let skipped = [FailureKind::Cancelled, FailureKind::Suspended]
                             .map(|kind| kind as i32);
+                        let skipped = skipped.contains(&result_msg.failure_kind);
+                        // The disks' changes are stored on the same terms,
+                        // and their new roots told. A client that has gone
+                        // gets nothing, so nothing is stored for it.
+                        if let Some(disks) = run_disks.take()
+                            && !disconnected
+                        {
+                            let finished = tokio::select! {
+                                results = disks.finish(!skipped) => Some(results),
+                                () = cancel_exec.cancelled() => None,
+                                () = resp_tx_final.closed() => None,
+                            };
+                            match finished {
+                                Some(results) => disk_results(results, &mut result_msg),
+                                None => result_msg = cancelled_result(),
+                            }
+                        }
                         if let Some(mounts) = &mounts
-                            && !skipped.contains(&result_msg.failure_kind)
+                            && !skipped
+                            && result_msg.failure_kind != FailureKind::Cancelled as i32
                         {
                             send_mount_changes(mounts, &server_tx_result, &mut result_msg).await;
                             send_mount_accesses(mounts, &server_tx_result, &mut result_msg).await;
                         }
-                        // After the mounts' changes, which can fail the run
+                        // After the disks' and the mounts' changes, which
+                        // can fail the run
+                        let disconnected = disconnected
+                            || result_msg.failure_kind == FailureKind::Cancelled as i32;
                         record_result(Some(&result_msg), disconnected, language);
-                        result_msg.capabilities = capabilities();
+                        result_msg.capabilities = capabilities;
                         let msg = ServerMessage {
                             message: Some(server_message::Message::ExecuteResult(Box::new(
                                 result_msg,
@@ -1239,6 +1315,32 @@ async fn send_mount_accesses(
         }
         result.fs_accesses += 1;
     }
+}
+
+/// The result of a run whose disks could not be opened, so its code
+/// never started. `error` names the disk and says why.
+fn disks_failed(error: String) -> ExecuteResult {
+    ExecuteResult {
+        success: false,
+        error,
+        failure_kind: FailureKind::SandboxError as i32,
+        ..Default::default()
+    }
+}
+
+/// Report what the run left of its disks in `result`. If a disk's
+/// changes could not be stored the run fails, so that a client never takes
+/// a run whose files are lost for one that worked.
+fn disk_results(disks: Vec<crate::proto::eryx::v1::DiskResult>, result: &mut ExecuteResult) {
+    let failed = disks.iter().find(|disk| !disk.error.is_empty());
+    // A run that failed already keeps its own failure
+    if let (Some(failed), true) = (failed, result.success) {
+        result.success = false;
+        result.error = format!("disk {}: {}", failed.path, failed.error);
+        result.failure_kind = FailureKind::SandboxError as i32;
+        result.exit_code = None;
+    }
+    result.disks = disks;
 }
 
 /// Counts the executions running, while it lives.
@@ -2060,6 +2162,7 @@ async fn execute_with_session(
                 fs_accesses_truncated: false,
                 // Set as the result is sent.
                 capabilities: Vec::new(),
+                disks: Vec::new(),
             }
         }
         Err(e) => {
@@ -2150,6 +2253,7 @@ async fn execute_with_session(
                 fs_accesses_truncated: false,
                 // Set as the result is sent.
                 capabilities: Vec::new(),
+                disks: Vec::new(),
             }
         }
     }
@@ -2294,11 +2398,8 @@ mod tests {
     #[test]
     fn every_capability_is_reported() {
         use crate::proto::eryx::v1::Capability;
-        let defined: Vec<i32> = (1..)
-            .map_while(|n| Capability::try_from(n).ok())
-            .map(|c| c as i32)
-            .collect();
-        assert_eq!(super::capabilities(), defined);
+        let defined: Vec<Capability> = (1..).map_while(|n| Capability::try_from(n).ok()).collect();
+        assert_eq!(super::CAPABILITIES.to_vec(), defined);
     }
 
     use super::*;

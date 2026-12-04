@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use eryx::{PoolConfig, Sandbox, SandboxBuilder, SandboxPool};
+use eryx_server::disks::{DiskLimits, DiskService};
 use eryx_server::mounts::{MountLimits, MountRoots};
 use eryx_server::proto::eryx::v1::eryx_server::EryxServer;
 use eryx_server::service::{DEFAULT_JOURNAL_TTL, EryxService, MAX_MESSAGE_SIZE, ServerLimits};
@@ -274,6 +275,73 @@ struct Args {
     /// truncated and the client must treat everything it served as used.
     #[arg(long, default_value_t = MountLimits::default().max_access_entries, env = "ERYX_MAX_MOUNT_ACCESS_ENTRIES")]
     max_mount_access_entries: usize,
+
+    /// The disk filesystem to serve disks (`ExecuteRequest.disks`)
+    /// with: the component `mise run build-fs-guest` builds from
+    /// crates/eryx-guest-fs. It replaces the one built into the server, if
+    /// there is one. A server with neither refuses requests with disks.
+    #[arg(long, env = "ERYX_DISK_FS", value_name = "PATH")]
+    disk_fs: Option<PathBuf>,
+
+    /// Most disks (`ExecuteRequest.disks`) one request may have; 0
+    /// refuses them all.
+    #[arg(long, default_value_t = DiskLimits::default().max_disks, env = "ERYX_MAX_DISKS")]
+    max_disks: usize,
+
+    /// The largest disk a request may make or open, in bytes: what it can
+    /// hold, not what it does. Room a disk doesn't use costs nothing.
+    #[arg(long, default_value_t = DiskLimits::default().max_bytes, env = "ERYX_MAX_DISK_BYTES")]
+    max_disk_bytes: u64,
+
+    /// The size of a new disk whose request names none, in bytes.
+    #[arg(long, default_value_t = DiskLimits::default().default_bytes, env = "ERYX_DISK_DEFAULT_BYTES")]
+    disk_default_bytes: u64,
+
+    /// Most host memory the filesystem of one mounted disk may use, on top
+    /// of the execution's own `--max-memory-bytes`. It holds what it read
+    /// last of the disk's names and file data, up to 112 MiB of them (a
+    /// clone of 25,000 files took 71 MiB); one that needs more than it may
+    /// have stops, and its run's changes to the disk are lost.
+    #[arg(long, default_value_t = DiskLimits::default().max_memory_bytes, env = "ERYX_MAX_DISK_MEMORY_BYTES")]
+    max_disk_memory_bytes: usize,
+
+    /// Most host memory one mounted disk holds of what the code wrote
+    /// before the oldest of it is stored. Raising it stores less while the
+    /// code runs and more after; a file written twice while it is held is
+    /// stored once.
+    #[arg(long, default_value_t = DiskLimits::default().stage_bytes, env = "ERYX_DISK_STAGE_BYTES")]
+    disk_stage_bytes: usize,
+
+    /// Longest a request's disks may take to open before its code starts,
+    /// and to store their changes after it finishes, in milliseconds: each
+    /// on top of the execution timeout.
+    #[arg(long, default_value_t = DiskLimits::default().timeout.as_millis() as u64, env = "ERYX_DISK_TIMEOUT_MS")]
+    disk_timeout_ms: u64,
+
+    /// Longest a client may take to answer a `DiskUrlRequest`, in
+    /// milliseconds, before whatever needed the URLs fails.
+    #[arg(long, default_value_t = DiskLimits::default().sign_timeout.as_millis() as u64, env = "ERYX_DISK_SIGN_TIMEOUT_MS")]
+    disk_sign_timeout_ms: u64,
+
+    /// Directory to keep disks' chunks in between runs, for disks whose
+    /// requests give a `cache_key`: a later run with the same key reads
+    /// them there instead of from the store. It holds tenants' file data
+    /// (compressed, not encrypted), kept apart by key, and can be deleted at
+    /// any time. Without it nothing of a disk is kept once its run ends.
+    #[arg(long, env = "ERYX_DISK_CACHE_DIR", value_name = "DIR")]
+    disk_cache_dir: Option<PathBuf>,
+
+    /// Most bytes --disk-cache-dir may hold, all disks together; the
+    /// least recently used chunks go first.
+    #[arg(long, default_value_t = 4 << 30, env = "ERYX_DISK_CACHE_BYTES")]
+    disk_cache_bytes: u64,
+
+    /// Directory to keep disks themselves in, for requests that ask for a
+    /// store on the server (`Disk.server`): one subdirectory for each
+    /// store's name. For a server that runs alone; without it such requests
+    /// are refused.
+    #[arg(long, env = "ERYX_DISK_STORE_DIR", value_name = "DIR")]
+    disk_store_dir: Option<PathBuf>,
 
     /// Let requests set `network_config.allow_plaintext_secrets`, which sends
     /// real secret values over unencrypted connections. Without it, such
@@ -959,6 +1027,87 @@ fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
+/// The disk filesystem guest built into the server (crates/eryx-guest-fs,
+/// as a component), or nothing if the server was built without it: see
+/// build.rs.
+const EMBEDDED_DISK_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/disk-fs.wasm"));
+
+/// What serves `ExecuteRequest.disks`, as the flags ask: `None` for a
+/// server with no disk filesystem (neither built in nor given with
+/// --disk-fs), or with `--max-disks 0`.
+async fn disk_service(args: &Args) -> Result<Option<DiskService>, Box<dyn std::error::Error>> {
+    let component = match &args.disk_fs {
+        Some(path) => Some(
+            std::fs::read(path)
+                .map_err(|e| format!("--disk-fs: failed to read {}: {e}", path.display()))?,
+        ),
+        None => (!EMBEDDED_DISK_FS.is_empty()).then(|| EMBEDDED_DISK_FS.to_vec()),
+    };
+    let Some(component) = component.filter(|_| args.max_disks > 0) else {
+        // A flag that only matters with disks, on a server without them,
+        // is a mistake to hear about now.
+        for (flag, set) in [
+            ("--disk-cache-dir", args.disk_cache_dir.is_some()),
+            ("--disk-store-dir", args.disk_store_dir.is_some()),
+        ] {
+            if set && args.max_disks > 0 {
+                return Err(format!(
+                    "{flag} needs a disk filesystem: this server was built without one, \
+                     so give it one with --disk-fs"
+                )
+                .into());
+            }
+        }
+        tracing::info!(
+            max_disks = args.max_disks,
+            "not serving disks: {}",
+            if args.max_disks == 0 {
+                "--max-disks is 0"
+            } else {
+                "this server was built without the disk filesystem (see --disk-fs)"
+            }
+        );
+        return Ok(None);
+    };
+    // Compiling the guest takes a moment, and all of a core or more.
+    let source = if args.disk_fs.is_some() {
+        "--disk-fs"
+    } else {
+        "the one built in"
+    };
+    let fs = tokio::task::spawn_blocking(move || eryx_vfs::GuestFs::new(&component))
+        .await?
+        .map_err(|e| format!("the disk filesystem ({source}) can't be used: {e:#}"))?;
+    let limits = DiskLimits {
+        max_disks: args.max_disks,
+        max_bytes: args.max_disk_bytes,
+        default_bytes: args.disk_default_bytes,
+        max_memory_bytes: args.max_disk_memory_bytes,
+        stage_bytes: args.disk_stage_bytes,
+        timeout: Duration::from_millis(args.disk_timeout_ms),
+        sign_timeout: Duration::from_millis(args.disk_sign_timeout_ms),
+    };
+    let mut disks = DiskService::new(fs)?;
+    if let Some(dir) = &args.disk_cache_dir {
+        let cache = eryx_disk::Cache::new(dir, args.disk_cache_bytes)
+            .map_err(|e| format!("--disk-cache-dir: failed to open {}: {e}", dir.display()))?;
+        disks = disks.with_cache(cache);
+    }
+    if let Some(dir) = &args.disk_store_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("--disk-store-dir: failed to create {}: {e}", dir.display()))?;
+        disks = disks.with_store_dir(dir);
+    }
+    tracing::info!(
+        ?limits,
+        filesystem = source,
+        cache_dir = ?args.disk_cache_dir,
+        store_dir = ?args.disk_store_dir,
+        "serving disks"
+    );
+    Ok(Some(disks.with_limits(limits)))
+}
+
 /// jemalloc, with background threads, returns freed memory to the OS within
 /// seconds, where glibc keeps it in its arenas: after a burst of executions
 /// the server settles at a fraction of glibc's anonymous memory (#1234).
@@ -993,6 +1142,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.max_open_host_files_total.unwrap_or(1) as u64,
         ),
         ("--journal-ttl-secs", args.journal_ttl_secs),
+        ("--max-disk-bytes", args.max_disk_bytes),
+        ("--disk-default-bytes", args.disk_default_bytes),
+        ("--max-disk-memory-bytes", args.max_disk_memory_bytes as u64),
+        ("--disk-timeout-ms", args.disk_timeout_ms),
+        ("--disk-sign-timeout-ms", args.disk_sign_timeout_ms),
+        ("--disk-cache-bytes", args.disk_cache_bytes),
     ] {
         if value == 0 {
             return Err(format!("{flag} must be greater than 0").into());
@@ -1237,6 +1392,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_shell_commands(shell_command_names)
         .with_metrics_callback_names(args.metrics_callback_names.iter().cloned())
         .with_journal_ttl(Duration::from_secs(args.journal_ttl_secs));
+    let service = match disk_service(&args).await? {
+        Some(disks) => service.with_disks(disks),
+        None => service,
+    };
 
     // The overall ("") status starts as SERVING; the pool is already warm here.
     // Once shutdown starts the listener closes, so new probes fail to connect.
@@ -1294,6 +1453,93 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The disk flags reach the limits, and a flag that only matters with
+    /// disks is refused on a server that can't serve them.
+    #[tokio::test]
+    async fn disk_flags_shape_the_disk_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_str().unwrap();
+        let parse = |flags: &[&str]| {
+            Args::try_parse_from(["eryx-server"].iter().chain(flags).copied()).unwrap()
+        };
+        let args = parse(&[
+            "--max-disks",
+            "2",
+            "--max-disk-bytes",
+            "1073741824",
+            "--disk-default-bytes",
+            "1048576",
+            "--max-disk-memory-bytes",
+            "268435456",
+            "--disk-stage-bytes",
+            "1048576",
+            "--disk-timeout-ms",
+            "1000",
+            "--disk-sign-timeout-ms",
+            "500",
+            "--disk-cache-bytes",
+            "4096",
+        ]);
+        assert_eq!(
+            (args.max_disks, args.max_disk_bytes, args.disk_default_bytes),
+            (2, 1 << 30, 1 << 20)
+        );
+        assert_eq!(
+            (args.max_disk_memory_bytes, args.disk_stage_bytes),
+            (256 << 20, 1 << 20)
+        );
+        assert_eq!(
+            (
+                args.disk_timeout_ms,
+                args.disk_sign_timeout_ms,
+                args.disk_cache_bytes
+            ),
+            (1000, 500, 4096)
+        );
+
+        // A server whose build found the disk filesystem serves disks
+        // with it; the rest is for one that didn't.
+        if !EMBEDDED_DISK_FS.is_empty() {
+            let disks = disk_service(&args).await.unwrap().unwrap();
+            assert_eq!(disks.limits().max_disks, 2);
+            assert_eq!(disks.limits().timeout, Duration::from_secs(1));
+            return;
+        }
+        assert!(disk_service(&args).await.unwrap().is_none());
+        for flag in ["--disk-cache-dir", "--disk-store-dir"] {
+            let error = disk_service(&parse(&[flag, dir])).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{flag} needs a disk filesystem: this server was built without one, so \
+                     give it one with --disk-fs"
+                )
+            );
+            // With disks turned off, the flag is only unused.
+            let off = parse(&[flag, dir, "--max-disks", "0"]);
+            assert!(disk_service(&off).await.unwrap().is_none());
+        }
+        // A file that isn't the filesystem is refused at startup, by name.
+        let not_one = format!("{dir}/not-a-component.wasm");
+        std::fs::write(&not_one, b"\0asm not really").unwrap();
+        let error = disk_service(&parse(&["--disk-fs", &not_one]))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("the disk filesystem (--disk-fs) can't be used: "),
+            "{error}"
+        );
+        let error = disk_service(&parse(&["--disk-fs", &format!("{dir}/missing.wasm")]))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().starts_with("--disk-fs: failed to read "),
+            "{error}"
+        );
+    }
 
     /// Native histograms are off unless asked for.
     #[test]
