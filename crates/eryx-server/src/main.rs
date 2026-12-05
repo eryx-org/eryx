@@ -318,11 +318,6 @@ struct Args {
     #[arg(long, default_value_t = VolumeLimits::default().timeout.as_millis() as u64, env = "ERYX_VOLUME_TIMEOUT_MS")]
     volume_timeout_ms: u64,
 
-    /// Longest a client may take to answer a `VolumeUrlRequest`, in
-    /// milliseconds, before whatever needed the URLs fails.
-    #[arg(long, default_value_t = VolumeLimits::default().sign_timeout.as_millis() as u64, env = "ERYX_VOLUME_SIGN_TIMEOUT_MS")]
-    volume_sign_timeout_ms: u64,
-
     /// Directory to keep volumes' chunks in between runs, for volumes whose
     /// requests give a `cache_key`: a later run with the same key reads
     /// them there instead of from the store. It holds tenants' file data
@@ -1085,7 +1080,6 @@ async fn volume_service(args: &Args) -> Result<Option<VolumeService>, Box<dyn st
         max_memory_bytes: args.max_volume_memory_bytes,
         stage_bytes: args.volume_stage_bytes,
         timeout: Duration::from_millis(args.volume_timeout_ms),
-        sign_timeout: Duration::from_millis(args.volume_sign_timeout_ms),
     };
     let mut volumes = VolumeService::new(fs)?;
     if let Some(dir) = &args.volume_cache_dir {
@@ -1153,7 +1147,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.max_volume_memory_bytes as u64,
         ),
         ("--volume-timeout-ms", args.volume_timeout_ms),
-        ("--volume-sign-timeout-ms", args.volume_sign_timeout_ms),
         ("--volume-cache-bytes", args.volume_cache_bytes),
     ] {
         if value == 0 {
@@ -1483,8 +1476,6 @@ mod tests {
             "1048576",
             "--volume-timeout-ms",
             "1000",
-            "--volume-sign-timeout-ms",
-            "500",
             "--volume-cache-bytes",
             "4096",
         ]);
@@ -1501,12 +1492,8 @@ mod tests {
             (256 << 20, 1 << 20)
         );
         assert_eq!(
-            (
-                args.volume_timeout_ms,
-                args.volume_sign_timeout_ms,
-                args.volume_cache_bytes
-            ),
-            (1000, 500, 4096)
+            (args.volume_timeout_ms, args.volume_cache_bytes),
+            (1000, 4096)
         );
 
         // A server whose build found the volume filesystem serves volumes

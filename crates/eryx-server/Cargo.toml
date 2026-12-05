@@ -21,12 +21,11 @@ clap = { workspace = true } #unified
 dashmap.workspace = true
 eryx = { workspace = true, features = ["embedded", "environment", "unstable-vfs", "unstable-internals"] }
 # Volumes (ExecuteRequest.volumes): the storage whose filesystem is a guest,
-# and the chunks it keeps, in S3 or behind URLs the client signs.
+# and the chunks it keeps, in S3 or on the server's disk.
 eryx-vfs = { workspace = true, features = ["volume"] }
 eryx-volume = { workspace = true, features = ["http"] }
 hex.workspace = true
 hmac.workspace = true
-http.workspace = true
 metrics.workspace = true
 # protobuf: native histograms, which are served only as protobuf
 metrics-exporter-prometheus = { workspace = true, features = ["protobuf"] }
@@ -53,7 +52,6 @@ tracing-error.workspace = true
 tracing-logfmt = "0.3"
 tracing-opentelemetry.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
-url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 # jemalloc returns freed memory to the OS on its own, which glibc doesn't

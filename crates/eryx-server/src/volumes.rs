@@ -7,42 +7,35 @@
 //! is what the *client* sent (where to mount, which version, where the
 //! objects are) and hashes the server computed itself.
 //!
-//! A volume's objects are reached one of three ways, the client's choice:
+//! A volume's objects are reached one of two ways, the client's choice:
 //!
-//! - URLs the client signs as they are needed: a [`VolumeUrlRequest`] on the
-//!   response stream, answered by a [`VolumeUrlResponse`], as mounts ask for
-//!   files. The server never has the store's credentials.
 //! - S3 credentials the client sent, which the server signs with.
 //! - A directory of the server's own (`--volume-store-dir`).
+//!
+//! A volume can be made from layers: versions in stores of their own, read
+//! only, whose objects it reads from there ([`eryx_volume::Layer`]).
 //!
 //! A run [opens](Volumes::open) its volumes before its code starts and
 //! [finishes](Volumes::finish) them after: that stores what the code changed
 //! and gives each volume's new root, which the client keeps for the next
 //! run.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use eryx::VolumeMount;
 use eryx::vfs::{VfsError, VfsStorage};
-use eryx::{CancellationToken, VolumeMount};
 use eryx_vfs::{VolumeFs, VolumeMountOptions, VolumeStorage, VolumeUsage};
 use eryx_volume::{
-    Access, Cache, Device as _, DirObjects, Geometry, Hash, HttpObjects, ObjectError, ObjectRef,
-    ObjectStore, Outcome, S3Config, S3Signer, SignedRequest, UrlSigner, VolumeOptions,
+    Cache, Device as _, DirObjects, Geometry, Hash, HttpObjects, Layer, ObjectStore, Outcome,
+    S3Config, S3Signer, VolumeOptions,
 };
-use futures::FutureExt as _;
-use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
-use tracing::Instrument as _;
-use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::mounts::{MountRoots, inside};
 use crate::proto::eryx::v1::{
-    self as proto, Mount, ServerMessage, VolumeObject, VolumeResult, VolumeStats, VolumeUrl,
-    VolumeUrlRequest, VolumeUrlResponse, server_message, volume, volume_url_request,
-    volume_url_response,
+    self as proto, Mount, VolumeResult, VolumeStats, volume, volume_layer,
 };
 
 /// One run's view of a volume: the chunks, as `eryx_volume` keeps them.
@@ -68,14 +61,13 @@ pub const MAX_CHUNKS: u32 = 1 << 20;
 /// encoding, which is more than any manifest object a volume within
 /// [`VolumeLimits::max_bytes`] has.
 const MAX_OBJECT_BYTES: usize = MAX_CHUNK_BYTES as usize + 1;
-/// Objects in one [`VolumeUrlRequest`].
-const SIGN_BATCH: usize = 256;
 /// Chunk indexes a request may name as `hot`.
 const MAX_HOT: usize = 1024;
 /// Bytes a `cache_key` may have.
 const MAX_CACHE_KEY: usize = 256;
-/// Bytes a signed URL may have, and its headers together.
-const MAX_URL: usize = 16 << 10;
+/// Layers one volume may have. Each one's list of objects is read as the
+/// volume opens and held while it is mounted.
+const MAX_LAYERS: usize = 4;
 /// How long the server's own S3 signatures stay valid: each is used at once.
 const S3_EXPIRES: Duration = Duration::from_secs(15 * 60);
 /// The longest one request to a store may take.
@@ -85,8 +77,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// open or to store, it is that limit which is reported, and not a
 /// filesystem stopped a moment earlier for the same reason.
 const CALL_SLACK: Duration = Duration::from_secs(1);
-/// Most of the client's words kept from a refusal to sign.
-const MAX_REFUSAL: usize = 200;
 
 /// Operator-set limits on a request's volumes (the `--volume-*` and
 /// `--max-volume*` flags). Not client-controllable: they bound what a volume
@@ -107,8 +97,6 @@ pub struct VolumeLimits {
     /// Longest a run's volumes may take to open before its code starts, and
     /// to store their changes after it.
     pub timeout: Duration,
-    /// Longest the client may take to answer a [`VolumeUrlRequest`].
-    pub sign_timeout: Duration,
 }
 
 impl Default for VolumeLimits {
@@ -120,7 +108,6 @@ impl Default for VolumeLimits {
             max_memory_bytes: 512 << 20,
             stage_bytes: 64 << 20,
             timeout: Duration::from_secs(300),
-            sign_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -194,10 +181,8 @@ impl VolumeService {
     }
 }
 
-/// Where a volume's objects are.
+/// Where a volume's objects are, or a layer's.
 enum Store {
-    /// Behind URLs the client signs when asked.
-    SignedUrls,
     /// In S3, signed for here.
     S3(Arc<S3Signer>),
     /// In the server's directory of this name.
@@ -208,7 +193,6 @@ impl Store {
     /// The `store` label of the volumes' metrics.
     fn label(&self) -> &'static str {
         match self {
-            Self::SignedUrls => "signed_urls",
             Self::S3(_) => "s3",
             Self::Server(_) => "server",
         }
@@ -216,7 +200,14 @@ impl Store {
 }
 
 /// The `store` label values of the volumes' metrics.
-const STORES: [&str; 3] = ["signed_urls", "s3", "server"];
+const STORES: [&str; 2] = ["s3", "server"];
+
+/// A volume's layer, checked.
+struct LayerSpec {
+    root: Hash,
+    store: Store,
+    cache_key: String,
+}
 
 /// A request's volume, checked.
 pub struct VolumeSpec {
@@ -228,6 +219,7 @@ pub struct VolumeSpec {
     hot: Vec<u32>,
     cache_key: String,
     store: Store,
+    layers: Vec<LayerSpec>,
 }
 
 impl std::fmt::Debug for VolumeSpec {
@@ -238,6 +230,7 @@ impl std::fmt::Debug for VolumeSpec {
             .field("new", &self.root.is_none())
             .field("read_only", &self.read_only)
             .field("store", &self.store.label())
+            .field("layers", &self.layers.len())
             .finish_non_exhaustive()
     }
 }
@@ -287,6 +280,12 @@ pub fn check(
             return Err(invalid(format!("paths {other:?} and {path:?} overlap")));
         }
         let invalid = |message: &str| invalid(format!("volume {path:?}: {message}"));
+        let no_store_dir = || {
+            Status::failed_precondition(format!(
+                "volumes: volume {path:?}: this server keeps no volumes itself \
+                 (see --volume-store-dir)"
+            ))
+        };
         let root = match volume.root.len() {
             0 => None,
             _ => Some(
@@ -305,6 +304,14 @@ pub fn check(
                 "cache_key can have at most {MAX_CACHE_KEY} bytes"
             )));
         }
+        if !volume.layers.is_empty() && root.is_none() {
+            return Err(invalid("a new volume can't have layers"));
+        }
+        if volume.layers.len() > MAX_LAYERS {
+            return Err(invalid(&format!(
+                "a volume can have at most {MAX_LAYERS} layers"
+            )));
+        }
         let geometry = match root {
             // A version has the geometry it was made with, which is checked
             // against the limits once it is read.
@@ -316,30 +323,40 @@ pub fn check(
         };
         let store = match &volume.store {
             None => return Err(invalid("it needs a store")),
-            Some(volume::Store::SignedUrls(_)) => Store::SignedUrls,
-            Some(volume::Store::S3(s3)) => {
-                Store::S3(Arc::new(s3_signer(s3).map_err(|e| invalid(&e))?))
+            Some(volume::Store::S3(s3)) => s3_store(s3).map_err(|e| invalid(&e))?,
+            Some(volume::Store::Server(_)) if service.store_dir.is_none() => {
+                return Err(no_store_dir());
             }
             Some(volume::Store::Server(server)) => {
-                if service.store_dir.is_none() {
-                    return Err(Status::failed_precondition(format!(
-                        "volumes: volume {path:?}: this server keeps no volumes itself \
-                         (see --volume-store-dir)"
-                    )));
-                }
-                let name = &server.name;
-                let plain = (1..=64).contains(&name.len())
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-                if !plain {
-                    return Err(invalid(
-                        "the server store's name must be 1 to 64 of [A-Za-z0-9_-]",
-                    ));
-                }
-                Store::Server(name.clone())
+                server_store(&server.name).map_err(|e| invalid(&e))?
             }
         };
+        let mut layers = Vec::with_capacity(volume.layers.len());
+        for (i, layer) in volume.layers.iter().enumerate() {
+            let invalid = |message: &str| invalid(&format!("layer {i}: {message}"));
+            let root = Hash::try_from(layer.root.as_slice())
+                .map_err(|_| invalid("root must be 32 bytes"))?;
+            if layer.cache_key.len() > MAX_CACHE_KEY {
+                return Err(invalid(&format!(
+                    "cache_key can have at most {MAX_CACHE_KEY} bytes"
+                )));
+            }
+            let store = match &layer.store {
+                None => return Err(invalid("it needs a store")),
+                Some(volume_layer::Store::S3(s3)) => s3_store(s3).map_err(|e| invalid(&e))?,
+                Some(volume_layer::Store::Server(_)) if service.store_dir.is_none() => {
+                    return Err(no_store_dir());
+                }
+                Some(volume_layer::Store::Server(server)) => {
+                    server_store(&server.name).map_err(|e| invalid(&e))?
+                }
+            };
+            layers.push(LayerSpec {
+                root,
+                store,
+                cache_key: layer.cache_key.clone(),
+            });
+        }
         specs.push(VolumeSpec {
             path: path.clone(),
             root,
@@ -348,9 +365,27 @@ pub fn check(
             hot: volume.hot.clone(),
             cache_key: volume.cache_key.clone(),
             store,
+            layers,
         });
     }
     Ok(specs)
+}
+
+/// A request's S3 store.
+fn s3_store(s3: &proto::S3Store) -> Result<Store, String> {
+    Ok(Store::S3(Arc::new(s3_signer(s3)?)))
+}
+
+/// A request's store on the server, by its name.
+fn server_store(name: &str) -> Result<Store, String> {
+    let plain = (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !plain {
+        return Err("the server store's name must be 1 to 64 of [A-Za-z0-9_-]".to_string());
+    }
+    Ok(Store::Server(name.to_string()))
 }
 
 /// The geometry of the new volume a request asks for.
@@ -427,211 +462,6 @@ fn s3_signer(s3: &proto::S3Store) -> Result<S3Signer, String> {
 }
 
 // ============================================================================
-// URLs the client signs
-// ============================================================================
-
-type UrlAnswer = Result<Vec<VolumeUrl>, String>;
-
-/// A run's side of the stream for [`VolumeUrlRequest`]s: what the volumes
-/// ask through, and what the stream's reader hands the client's answers to.
-pub struct UrlRequests {
-    requests: mpsc::WeakSender<ServerMessage>,
-    closed: CancellationToken,
-    pending: Mutex<HashMap<String, oneshot::Sender<UrlAnswer>>>,
-    timeout: Duration,
-}
-
-impl std::fmt::Debug for UrlRequests {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UrlRequests").finish_non_exhaustive()
-    }
-}
-
-/// A poisoned lock only means another task panicked; the map is still
-/// consistent.
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn refused(why: impl std::fmt::Display) -> ObjectError {
-    ObjectError::Failed(format!("sign: {why}"))
-}
-
-impl UrlRequests {
-    /// Take the client's answer to a request.
-    pub fn reply(&self, response: VolumeUrlResponse) {
-        let Some(tx) = lock(&self.pending).remove(&response.op_id) else {
-            tracing::debug!(op_id = %response.op_id, "volume_url_response for no pending request");
-            return;
-        };
-        let answer = match response.result {
-            Some(volume_url_response::Result::Urls(urls)) => Ok(urls.urls),
-            Some(volume_url_response::Result::Error(error)) => {
-                Err(error.chars().take(MAX_REFUSAL).collect())
-            }
-            None => Err("an empty volume_url_response".to_string()),
-        };
-        let _ = tx.send(answer);
-    }
-
-    /// When the run is done, requests still waiting for an answer fail.
-    pub fn close(&self) {
-        lock(&self.pending).clear();
-    }
-
-    /// Ask the client to sign `objects` of `volume` and wait for its
-    /// answer: one request for each of them, in order.
-    async fn sign(
-        &self,
-        volume: &str,
-        access: Access,
-        objects: &[ObjectRef],
-    ) -> Result<Vec<SignedRequest>, ObjectError> {
-        let mut signed = Vec::with_capacity(objects.len());
-        for batch in objects.chunks(SIGN_BATCH) {
-            signed.extend(self.sign_batch(volume, access, batch).await?);
-        }
-        Ok(signed)
-    }
-
-    async fn sign_batch(
-        &self,
-        volume: &str,
-        access: Access,
-        objects: &[ObjectRef],
-    ) -> Result<Vec<SignedRequest>, ObjectError> {
-        let gone = || refused("the client can no longer answer");
-        let (method, label) = match access {
-            Access::Get => (volume_url_request::Method::Get, "get"),
-            Access::Put => (volume_url_request::Method::Put, "put"),
-        };
-        let span = tracing::info_span!(
-            "volume_url_request",
-            method = label,
-            objects = objects.len(),
-            otel.status_description = tracing::field::Empty,
-        );
-        let trace_context = {
-            let cx = span.context();
-            let mut fields = HashMap::new();
-            opentelemetry::global::get_text_map_propagator(|propagator| {
-                propagator.inject_context(&cx, &mut fields);
-            });
-            fields.remove("traceparent").unwrap_or_default()
-        };
-        let failed = span.clone();
-        async move {
-            if self.closed.is_cancelled() {
-                return Err(gone());
-            }
-            let requests = self.requests.upgrade().ok_or_else(gone)?;
-            let op_id = uuid::Uuid::new_v4().to_string();
-            let (tx, rx) = oneshot::channel();
-            lock(&self.pending).insert(op_id.clone(), tx);
-            let message = ServerMessage {
-                message: Some(server_message::Message::VolumeUrlRequest(
-                    VolumeUrlRequest {
-                        op_id: op_id.clone(),
-                        volume: volume.to_string(),
-                        method: method.into(),
-                        objects: objects
-                            .iter()
-                            .map(|object| VolumeObject {
-                                hash: object.hash.to_vec(),
-                                size: object.len,
-                            })
-                            .collect(),
-                        trace_context,
-                    },
-                )),
-            };
-            if requests.send(message).await.is_err() {
-                lock(&self.pending).remove(&op_id);
-                return Err(gone());
-            }
-            drop(requests);
-            let sent = Instant::now();
-            let answer = tokio::select! {
-                answer = rx => answer.map_err(|_| gone())?,
-                () = self.closed.cancelled() => return Err(gone()),
-                () = tokio::time::sleep(self.timeout) => {
-                    lock(&self.pending).remove(&op_id);
-                    return Err(refused("the client took too long to answer"));
-                }
-            };
-            metrics::histogram!("eryx_volume_url_request_duration_seconds", "method" => label)
-                .record(sent.elapsed().as_secs_f64());
-            let urls = answer.map_err(|why| refused(format_args!("the client refused: {why}")))?;
-            if urls.len() != objects.len() {
-                return Err(refused("the client's answer has the wrong number of URLs"));
-            }
-            urls.into_iter().map(signed_request).collect()
-        }
-        .inspect(move |answer| {
-            if answer.is_err() {
-                failed.record("otel.status_description", "volume url request failed");
-            }
-        })
-        .instrument(span)
-        .await
-    }
-}
-
-/// The request a URL of the client's stands for, once it is known to be one
-/// the server can make. Never quotes the URL: it is a credential.
-fn signed_request(url: VolumeUrl) -> Result<SignedRequest, ObjectError> {
-    let bad = || refused("the client's answer has a URL that isn't an http or https one");
-    let size = url.url.len()
-        + url
-            .headers
-            .iter()
-            .map(|h| h.name.len() + h.value.len())
-            .sum::<usize>();
-    if size > MAX_URL {
-        return Err(refused("the client's answer has a URL that is too long"));
-    }
-    let parsed = url::Url::parse(&url.url).map_err(|_| bad())?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(bad());
-    }
-    let mut headers = Vec::with_capacity(url.headers.len());
-    for header in url.headers {
-        let valid = http::HeaderName::from_bytes(header.name.as_bytes()).is_ok()
-            && http::HeaderValue::from_str(&header.value).is_ok();
-        if !valid {
-            return Err(refused("the client's answer has a header that isn't one"));
-        }
-        headers.push((header.name, header.value));
-    }
-    Ok(SignedRequest {
-        url: url.url,
-        headers,
-        // The client doesn't say; its URLs are asked for as they are needed
-        // and used within the minute, or asked for again.
-        valid_for: None,
-    })
-}
-
-/// Signs for one volume by asking the client.
-struct ClientSigner {
-    urls: Arc<UrlRequests>,
-    volume: String,
-}
-
-#[async_trait::async_trait]
-impl UrlSigner for ClientSigner {
-    async fn sign(
-        &self,
-        access: Access,
-        objects: &[ObjectRef],
-    ) -> Result<Vec<SignedRequest>, ObjectError> {
-        self.urls.sign(&self.volume, access, objects).await
-    }
-}
-
-// ============================================================================
 // A run's volumes
 // ============================================================================
 
@@ -647,7 +477,6 @@ enum State {
 /// A run's volumes: opened before its code starts, finished after.
 pub struct Volumes {
     service: Arc<VolumeService>,
-    urls: Arc<UrlRequests>,
     volumes: Vec<(VolumeSpec, State)>,
 }
 
@@ -668,38 +497,16 @@ fn vfs_reason(error: VfsError) -> String {
 }
 
 impl Volumes {
-    /// The volumes of a request (already [`check`]ed). The URLs they need
-    /// signed are asked for on `requests`, and fail at once after `closed`,
-    /// when the client can no longer answer. The sender is weak, so the
-    /// volumes never keep the response stream open.
+    /// The volumes of a request (already [`check`]ed).
     #[must_use]
-    pub fn new(
-        specs: Vec<VolumeSpec>,
-        service: Arc<VolumeService>,
-        requests: mpsc::WeakSender<ServerMessage>,
-        closed: CancellationToken,
-    ) -> Self {
-        let urls = Arc::new(UrlRequests {
-            requests,
-            closed,
-            pending: Mutex::default(),
-            timeout: service.limits.sign_timeout,
-        });
+    pub fn new(specs: Vec<VolumeSpec>, service: Arc<VolumeService>) -> Self {
         Self {
             service,
-            urls,
             volumes: specs
                 .into_iter()
                 .map(|spec| (spec, State::Closed))
                 .collect(),
         }
-    }
-
-    /// What the stream's reader hands the client's [`VolumeUrlResponse`]s
-    /// to.
-    #[must_use]
-    pub fn urls(&self) -> Arc<UrlRequests> {
-        Arc::clone(&self.urls)
     }
 
     /// Open every volume and start its filesystem, and return what the
@@ -711,9 +518,9 @@ impl Volumes {
     /// can't start; [`finish`](Self::finish) still reports on each volume.
     pub async fn open(&mut self) -> Result<Vec<VolumeMount>, String> {
         let started = Instant::now();
-        let (service, urls) = (&self.service, &self.urls);
+        let service = &self.service;
         let opening = self.volumes.iter().map(|(spec, _)| async move {
-            let opened = tokio::time::timeout(service.limits.timeout, open(service, urls, spec))
+            let opened = tokio::time::timeout(service.limits.timeout, open(service, spec))
                 .await
                 .unwrap_or_else(|_| Err("it took too long to open".to_string()));
             let result = if opened.is_ok() { "ok" } else { "error" };
@@ -788,7 +595,6 @@ impl Volumes {
             .into_iter()
             .map(|(spec, state)| finish(service, spec, state, store));
         let results = futures::future::join_all(finishing).await;
-        self.urls.close();
         if store {
             metrics::histogram!("eryx_volume_store_duration_seconds")
                 .record(started.elapsed().as_secs_f64());
@@ -797,31 +603,13 @@ impl Volumes {
     }
 }
 
-impl Drop for Volumes {
-    fn drop(&mut self) {
-        self.urls.close();
-    }
-}
-
-/// Open one volume and start its filesystem.
-async fn open(
-    service: &VolumeService,
-    urls: &Arc<UrlRequests>,
-    spec: &VolumeSpec,
-) -> Result<Arc<VolumeStorage<Chunks>>, String> {
-    let limits = &service.limits;
-    let http = |signer: Arc<dyn UrlSigner>| -> Arc<dyn ObjectStore> {
-        Arc::new(
-            HttpObjects::new(service.client.clone(), signer)
+/// The objects in `store`.
+fn objects_in(service: &VolumeService, store: &Store) -> Result<Arc<dyn ObjectStore>, String> {
+    match store {
+        Store::S3(signer) => Ok(Arc::new(
+            HttpObjects::new(service.client.clone(), Arc::clone(signer) as _)
                 .with_max_object_bytes(MAX_OBJECT_BYTES),
-        )
-    };
-    let objects = match &spec.store {
-        Store::SignedUrls => http(Arc::new(ClientSigner {
-            urls: Arc::clone(urls),
-            volume: spec.path.clone(),
-        })),
-        Store::S3(signer) => http(Arc::clone(signer) as _),
+        )),
         Store::Server(name) => {
             // `check` refuses a server store on a server without the
             // directory.
@@ -830,16 +618,39 @@ async fn open(
             };
             let objects = DirObjects::new(dir.join(name))
                 .map_err(|e| format!("the server's store could not be opened: {}", e.kind()))?;
-            Arc::new(objects)
+            Ok(Arc::new(objects))
         }
-    };
-    let cache = match (&service.cache, spec.cache_key.is_empty()) {
-        (Some(cache), false) => Some(Arc::new(cache.scope(spec.cache_key.as_bytes()))),
+    }
+}
+
+/// The server's cache, as the requests with `key` see it; none without a
+/// key.
+fn cache(service: &VolumeService, key: &str) -> Option<Arc<Cache>> {
+    match (&service.cache, key.is_empty()) {
+        (Some(cache), false) => Some(Arc::new(cache.scope(key.as_bytes()))),
         _ => None,
-    };
+    }
+}
+
+/// Open one volume and start its filesystem.
+async fn open(
+    service: &VolumeService,
+    spec: &VolumeSpec,
+) -> Result<Arc<VolumeStorage<Chunks>>, String> {
+    let limits = &service.limits;
+    let objects = objects_in(service, &spec.store)?;
+    let mut layers = Vec::with_capacity(spec.layers.len());
+    for layer in &spec.layers {
+        layers.push(Layer {
+            objects: objects_in(service, &layer.store)?,
+            root: layer.root,
+            cache: cache(service, &layer.cache_key),
+        });
+    }
     let options = VolumeOptions {
         read_only: spec.read_only,
-        cache,
+        cache: cache(service, &spec.cache_key),
+        layers,
         stage_bytes: limits.stage_bytes,
         hot: spec.hot.clone(),
         // A version brings its own geometry, which is as much the store's
