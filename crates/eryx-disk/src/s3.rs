@@ -328,7 +328,7 @@ mod tests {
     async fn signs_a_request_for_each_hash() {
         let signer = S3Signer::new(S3Config {
             endpoint: "http://127.0.0.1:9000/".to_string(),
-            prefix: "tenant 1/grot/".to_string(),
+            prefix: "tenant 1/home/".to_string(),
             session_token: Some("to/ken+=".to_string()),
             path_style: true,
             ..config()
@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(
             base,
             format!(
-                "http://127.0.0.1:9000/examplebucket/tenant%201/grot/{}",
+                "http://127.0.0.1:9000/examplebucket/tenant%201/home/{}",
                 "ab".repeat(32)
             )
         );
