@@ -96,8 +96,8 @@ pub enum VfsError {
     #[error("filesystem full: {0}")]
     QuotaExceeded(String),
 
-    /// What a filesystem plugin answered: its own WASI error code, passed to
+    /// What a filesystem guest answered: its own WASI error code, passed to
     /// the sandbox as it is.
-    #[error("filesystem plugin: {0:?}")]
-    Plugin(crate::hybrid_bindings::types::ErrorCode),
+    #[error("filesystem guest: {0:?}")]
+    Guest(crate::hybrid_bindings::types::ErrorCode),
 }

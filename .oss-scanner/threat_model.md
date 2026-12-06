@@ -185,21 +185,26 @@ What must hold:
 - What comes from a store or the cache is checked against its SHA-256
   before anything uses it, and a manifest's length is checked before
   anything is sized by its counts.
-- A filesystem guest is offered the time and what its backing defines
-  (`GuestFsBacking`; for a disk, `eryx:disk/device`) and nothing else: no
-  WASI, no host directory, no network. It has a memory limit and a time
-  limit on every call, and what one read hands the host is bounded
-  (`GuestFsOptions`). One that traps or runs out of time is not called
-  again.
-- A path that reaches `GuestFsStorage` goes to the guest as a string, and
-  no error from it quotes one. The hybrid VFS above still normalizes and
-  tracks paths, as for every storage; a mistake there reaches the same
+- A filesystem guest is offered its disk (`eryx:disk/device`), the wall
+  clock and `wasi:io`, and nothing else: no more of WASI, no host
+  directory, no network. One that imports more is refused when it is
+  compiled (`GuestFs::new`). It has a memory limit and a time limit on
+  every call (`GuestFsOptions`), and what a read asks of it and passes on
+  is at most 1 MiB. One that traps or runs out of time is not called again.
+- The sandbox's descriptors on a disk are the guest's (`GuestFsDescriptor`
+  in `crates/eryx-vfs/src/guest_fs.rs`): the hybrid VFS passes each call's
+  path to the guest unread, and resolves no path, link or `..` on the
+  mount. It checks only that a path is relative and that one given to the
+  mount's root doesn't climb above it; that a link or rename stays on one
+  mount (`EXDEV`); and that an absolute link target is inside the mount,
+  whose mount point it takes off and puts back. A descriptor reaches only
+  its own mount's guest, and no error quotes a path. What a guest answers
+  goes to the program as data: a mistake in the guest reaches the same
   disk and nothing else.
-- A run reaches its own disks' objects and no others. With signed URLs the
-  server sends hashes and uses exactly what the client signed; with
-  credentials, what their policy allows. Requests are not redirected.
-  URLs, their headers and credentials stay out of errors, logs, traces and
-  metrics.
+- A run reaches its own disks' objects and no others: with credentials,
+  what their policy allows, a disk's prefix for its own objects and only
+  reads for a layer's. Requests are not redirected. URLs, their headers
+  and credentials stay out of errors, logs, traces and metrics.
 - The server's cache is scoped by the client's `cache_key`: one key finds
   nothing of another's, not even whether both hold the same bytes.
 - The bounds: `--max-disks`, `--max-disk-bytes`, the limits on chunk size

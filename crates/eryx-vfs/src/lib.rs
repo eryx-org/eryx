@@ -10,9 +10,9 @@
 //! - [`VfsStorage`] - A trait for pluggable storage backends
 //! - [`InMemoryStorage`] - An in-memory implementation for testing
 //! - [`OverlayStorage`] - A copy-on-write overlay of a read-only storage
-//! - `GuestFsStorage` (feature `guest-fs`) - files served by a filesystem
-//!   that runs in the sandbox, as a guest of its own. With the `disk`
-//!   feature it can be kept on a disk of opaque chunks
+//! - [`GuestFsMount`] - a filesystem that runs in the sandbox, as a guest of
+//!   its own, kept on a disk of opaque chunks: the hybrid VFS routes a
+//!   mount's descriptors to the guest's, and never resolves a path on it
 //! - WASI host implementations that bridge storage to the component model
 //!
 //! ## Usage
@@ -35,14 +35,10 @@
 #![deny(unsafe_code)]
 
 mod bindings;
-#[cfg(feature = "disk")]
-mod disk;
 mod error;
 mod file_io;
 mod fork_local;
-mod fs_plugin;
 mod guest_common;
-#[cfg(feature = "guest-fs")]
 mod guest_fs;
 mod host;
 mod hybrid;
@@ -58,11 +54,7 @@ mod streams;
 mod wasi_impl;
 
 pub use error::{VfsError, VfsResult};
-pub use fs_plugin::{FsPlugin, PluginCommit, PluginMount, PluginMountOptions, PluginObjects};
-#[cfg(feature = "guest-fs")]
-pub use guest_fs::{
-    GuestFs, GuestFsBacking, GuestFsOptions, GuestFsState, GuestFsStorage, GuestFsUsage, Unmounted,
-};
+pub use guest_fs::{GuestFs, GuestFsMount, GuestFsOptions, GuestFsUsage, SharedDevice, Unmounted};
 pub use hybrid::{
     DEFAULT_MAX_OPEN_HOST_FILES, HybridVfsCtx, HybridVfsState, RealDir,
     process_max_open_host_files, set_process_max_open_host_files,

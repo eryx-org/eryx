@@ -2,47 +2,41 @@
 //!
 //! A disk is a numbered array of chunks of bytes, each kept in an object
 //! store under its hash ([`eryx_disk`]). The filesystem that makes files of
-//! them is a WebAssembly guest of its own ([`GuestFsStorage`]), so nothing
-//! here sees a path or a file name from a disk: what this module handles
-//! is what the *client* sent (where to mount, which version, where the
-//! objects are) and hashes the server computed itself.
+//! them is a WebAssembly guest of its own, and the sandbox's descriptors on
+//! a disk are routed to the guest's ([`GuestFsMount`]), so nothing here sees
+//! a path or a file name from a disk: what this module handles is what the
+//! *client* sent (where to mount, which version, where the objects are) and
+//! hashes the server computed itself.
 //!
-//! A disk's objects are reached one of three ways, the client's choice:
+//! A disk's objects are reached one of two ways, the client's choice:
 //!
-//! - URLs the client signs as they are needed: a [`DiskUrlRequest`] on the
-//!   response stream, answered by a [`DiskUrlResponse`], as mounts ask for
-//!   files. The server never has the store's credentials.
 //! - S3 credentials the client sent, which the server signs with.
 //! - A directory of the server's own (`--disk-store-dir`).
+//!
+//! A disk can be made from layers: versions in stores of their own, read
+//! only, whose objects it reads from there ([`eryx_disk::Layer`]).
 //!
 //! A run [opens](Disks::open) its disks before its code starts and
 //! [finishes](Disks::finish) them after: that stores what the code changed
 //! and gives each disk's new root, which the client keeps for the next
 //! run.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eryx::vfs::{VfsError, VfsStorage};
-use eryx::{CancellationToken, VolumeMount};
+use eryx::VolumeMount;
+use eryx::vfs::VfsError;
 use eryx_disk::{
-    Access, Cache, Device as _, DirObjects, DiskOptions, Geometry, Hash, HttpObjects, ObjectError,
-    ObjectRef, ObjectStore, Outcome, S3Config, S3Signer, SignedRequest, UrlSigner,
+    Cache, Device as _, DirObjects, DiskOptions, Geometry, Hash, HttpObjects, Layer, ObjectStore,
+    Outcome, S3Config, S3Signer,
 };
-use eryx_vfs::{GuestFs, GuestFsOptions, GuestFsStorage, GuestFsUsage};
-use futures::FutureExt as _;
-use tokio::sync::{mpsc, oneshot};
+use eryx_vfs::{GuestFs, GuestFsMount, GuestFsOptions, GuestFsUsage};
+use tokio::sync::Mutex;
 use tonic::Status;
-use tracing::Instrument as _;
-use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::mounts::{MountRoots, inside};
-use crate::proto::eryx::v1::{
-    self as proto, DiskObject, DiskResult, DiskStats, DiskUrl, DiskUrlRequest, DiskUrlResponse,
-    Mount, ServerMessage, disk, disk_url_request, disk_url_response, server_message,
-};
+use crate::proto::eryx::v1::{self as proto, DiskResult, DiskStats, Mount, disk, disk_layer};
 
 /// One run's view of a disk: the chunks, as `eryx_disk` keeps them.
 type Chunks = eryx_disk::Disk;
@@ -67,14 +61,13 @@ pub const MAX_CHUNKS: u32 = 1 << 20;
 /// encoding, which is more than any manifest object a disk within
 /// [`DiskLimits::max_bytes`] has.
 const MAX_OBJECT_BYTES: usize = MAX_CHUNK_BYTES as usize + 1;
-/// Objects in one [`DiskUrlRequest`].
-const SIGN_BATCH: usize = 256;
 /// Chunk indexes a request may name as `hot`.
 const MAX_HOT: usize = 1024;
 /// Bytes a `cache_key` may have.
 const MAX_CACHE_KEY: usize = 256;
-/// Bytes a signed URL may have, and its headers together.
-const MAX_URL: usize = 16 << 10;
+/// Layers one disk may have. Each one's list of objects is read as the
+/// disk opens and held while it is mounted.
+const MAX_LAYERS: usize = 4;
 /// How long the server's own S3 signatures stay valid: each is used at once.
 const S3_EXPIRES: Duration = Duration::from_secs(15 * 60);
 /// The longest one request to a store may take.
@@ -84,8 +77,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// open or to store, it is that limit which is reported, and not a
 /// filesystem stopped a moment earlier for the same reason.
 const CALL_SLACK: Duration = Duration::from_secs(1);
-/// Most of the client's words kept from a refusal to sign.
-const MAX_REFUSAL: usize = 200;
 
 /// Operator-set limits on a request's disks (the `--disk-*` and
 /// `--max-disk*` flags). Not client-controllable: they bound what a disk
@@ -106,8 +97,6 @@ pub struct DiskLimits {
     /// Longest a run's disks may take to open before its code starts, and
     /// to store their changes after it.
     pub timeout: Duration,
-    /// Longest the client may take to answer a [`DiskUrlRequest`].
-    pub sign_timeout: Duration,
 }
 
 impl Default for DiskLimits {
@@ -119,7 +108,6 @@ impl Default for DiskLimits {
             max_memory_bytes: 512 << 20,
             stage_bytes: 64 << 20,
             timeout: Duration::from_secs(300),
-            sign_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -139,15 +127,13 @@ impl DiskService {
     /// Disks whose filesystem is the guest `fs`, with the default limits,
     /// no cache and no store of the server's own.
     ///
+    /// A guest that asks for more than a disk and the time was refused
+    /// already, when it was compiled ([`GuestFs::new`]).
+    ///
     /// # Errors
     ///
-    /// If `fs` asks for more than a disk and the time, or the HTTP client
-    /// the stores are reached with can't be made.
+    /// If the HTTP client the stores are reached with can't be made.
     pub fn new(fs: GuestFs) -> Result<Self, String> {
-        // A disk's chunks are all a filesystem gets here. One that wants
-        // more (WASI, say) would fail every mount: better to say so now.
-        fs.runs_on::<Chunks>()
-            .map_err(|e| format!("the filesystem guest can't run on a disk: {e:#}"))?;
         // reqwest is built without a TLS provider and makes no client until
         // the process has one.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -198,10 +184,8 @@ impl DiskService {
     }
 }
 
-/// Where a disk's objects are.
+/// Where a disk's objects are, or a layer's.
 enum Store {
-    /// Behind URLs the client signs when asked.
-    SignedUrls,
     /// In S3, signed for here.
     S3(Arc<S3Signer>),
     /// In the server's directory of this name.
@@ -212,7 +196,6 @@ impl Store {
     /// The `store` label of the disks' metrics.
     fn label(&self) -> &'static str {
         match self {
-            Self::SignedUrls => "signed_urls",
             Self::S3(_) => "s3",
             Self::Server(_) => "server",
         }
@@ -220,7 +203,14 @@ impl Store {
 }
 
 /// The `store` label values of the disks' metrics.
-const STORES: [&str; 3] = ["signed_urls", "s3", "server"];
+const STORES: [&str; 2] = ["s3", "server"];
+
+/// A disk's layer, checked.
+struct LayerSpec {
+    root: Hash,
+    store: Store,
+    cache_key: String,
+}
 
 /// A request's disk, checked.
 pub struct DiskSpec {
@@ -232,6 +222,7 @@ pub struct DiskSpec {
     hot: Vec<u32>,
     cache_key: String,
     store: Store,
+    layers: Vec<LayerSpec>,
 }
 
 impl std::fmt::Debug for DiskSpec {
@@ -242,6 +233,7 @@ impl std::fmt::Debug for DiskSpec {
             .field("new", &self.root.is_none())
             .field("read_only", &self.read_only)
             .field("store", &self.store.label())
+            .field("layers", &self.layers.len())
             .finish_non_exhaustive()
     }
 }
@@ -291,6 +283,12 @@ pub fn check(
             return Err(invalid(format!("paths {other:?} and {path:?} overlap")));
         }
         let invalid = |message: &str| invalid(format!("disk {path:?}: {message}"));
+        let no_store_dir = || {
+            Status::failed_precondition(format!(
+                "disks: disk {path:?}: this server keeps no disks itself \
+                 (see --disk-store-dir)"
+            ))
+        };
         let root = match disk.root.len() {
             0 => None,
             _ => Some(
@@ -309,6 +307,14 @@ pub fn check(
                 "cache_key can have at most {MAX_CACHE_KEY} bytes"
             )));
         }
+        if !disk.layers.is_empty() && root.is_none() {
+            return Err(invalid("a new disk can't have layers"));
+        }
+        if disk.layers.len() > MAX_LAYERS {
+            return Err(invalid(&format!(
+                "a disk can have at most {MAX_LAYERS} layers"
+            )));
+        }
         let geometry = match root {
             // A version has the geometry it was made with, which is checked
             // against the limits once it is read.
@@ -320,30 +326,40 @@ pub fn check(
         };
         let store = match &disk.store {
             None => return Err(invalid("it needs a store")),
-            Some(disk::Store::SignedUrls(_)) => Store::SignedUrls,
-            Some(disk::Store::S3(s3)) => {
-                Store::S3(Arc::new(s3_signer(s3).map_err(|e| invalid(&e))?))
+            Some(disk::Store::S3(s3)) => s3_store(s3).map_err(|e| invalid(&e))?,
+            Some(disk::Store::Server(_)) if service.store_dir.is_none() => {
+                return Err(no_store_dir());
             }
             Some(disk::Store::Server(server)) => {
-                if service.store_dir.is_none() {
-                    return Err(Status::failed_precondition(format!(
-                        "disks: disk {path:?}: this server keeps no disks itself \
-                         (see --disk-store-dir)"
-                    )));
-                }
-                let name = &server.name;
-                let plain = (1..=64).contains(&name.len())
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-                if !plain {
-                    return Err(invalid(
-                        "the server store's name must be 1 to 64 of [A-Za-z0-9_-]",
-                    ));
-                }
-                Store::Server(name.clone())
+                server_store(&server.name).map_err(|e| invalid(&e))?
             }
         };
+        let mut layers = Vec::with_capacity(disk.layers.len());
+        for (i, layer) in disk.layers.iter().enumerate() {
+            let invalid = |message: &str| invalid(&format!("layer {i}: {message}"));
+            let root = Hash::try_from(layer.root.as_slice())
+                .map_err(|_| invalid("root must be 32 bytes"))?;
+            if layer.cache_key.len() > MAX_CACHE_KEY {
+                return Err(invalid(&format!(
+                    "cache_key can have at most {MAX_CACHE_KEY} bytes"
+                )));
+            }
+            let store = match &layer.store {
+                None => return Err(invalid("it needs a store")),
+                Some(disk_layer::Store::S3(s3)) => s3_store(s3).map_err(|e| invalid(&e))?,
+                Some(disk_layer::Store::Server(_)) if service.store_dir.is_none() => {
+                    return Err(no_store_dir());
+                }
+                Some(disk_layer::Store::Server(server)) => {
+                    server_store(&server.name).map_err(|e| invalid(&e))?
+                }
+            };
+            layers.push(LayerSpec {
+                root,
+                store,
+                cache_key: layer.cache_key.clone(),
+            });
+        }
         specs.push(DiskSpec {
             path: path.clone(),
             root,
@@ -352,9 +368,27 @@ pub fn check(
             hot: disk.hot.clone(),
             cache_key: disk.cache_key.clone(),
             store,
+            layers,
         });
     }
     Ok(specs)
+}
+
+/// A request's S3 store.
+fn s3_store(s3: &proto::S3Store) -> Result<Store, String> {
+    Ok(Store::S3(Arc::new(s3_signer(s3)?)))
+}
+
+/// A request's store on the server, by its name.
+fn server_store(name: &str) -> Result<Store, String> {
+    let plain = (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !plain {
+        return Err("the server store's name must be 1 to 64 of [A-Za-z0-9_-]".to_string());
+    }
+    Ok(Store::Server(name.to_string()))
 }
 
 /// The geometry of the new disk a request asks for.
@@ -431,209 +465,6 @@ fn s3_signer(s3: &proto::S3Store) -> Result<S3Signer, String> {
 }
 
 // ============================================================================
-// URLs the client signs
-// ============================================================================
-
-type UrlAnswer = Result<Vec<DiskUrl>, String>;
-
-/// A run's side of the stream for [`DiskUrlRequest`]s: what the disks
-/// ask through, and what the stream's reader hands the client's answers to.
-pub struct UrlRequests {
-    requests: mpsc::WeakSender<ServerMessage>,
-    closed: CancellationToken,
-    pending: Mutex<HashMap<String, oneshot::Sender<UrlAnswer>>>,
-    timeout: Duration,
-}
-
-impl std::fmt::Debug for UrlRequests {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UrlRequests").finish_non_exhaustive()
-    }
-}
-
-/// A poisoned lock only means another task panicked; the map is still
-/// consistent.
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn refused(why: impl std::fmt::Display) -> ObjectError {
-    ObjectError::Failed(format!("sign: {why}"))
-}
-
-impl UrlRequests {
-    /// Take the client's answer to a request.
-    pub fn reply(&self, response: DiskUrlResponse) {
-        let Some(tx) = lock(&self.pending).remove(&response.op_id) else {
-            tracing::debug!(op_id = %response.op_id, "disk_url_response for no pending request");
-            return;
-        };
-        let answer = match response.result {
-            Some(disk_url_response::Result::Urls(urls)) => Ok(urls.urls),
-            Some(disk_url_response::Result::Error(error)) => {
-                Err(error.chars().take(MAX_REFUSAL).collect())
-            }
-            None => Err("an empty disk_url_response".to_string()),
-        };
-        let _ = tx.send(answer);
-    }
-
-    /// When the run is done, requests still waiting for an answer fail.
-    pub fn close(&self) {
-        lock(&self.pending).clear();
-    }
-
-    /// Ask the client to sign `objects` of `disk` and wait for its
-    /// answer: one request for each of them, in order.
-    async fn sign(
-        &self,
-        disk: &str,
-        access: Access,
-        objects: &[ObjectRef],
-    ) -> Result<Vec<SignedRequest>, ObjectError> {
-        let mut signed = Vec::with_capacity(objects.len());
-        for batch in objects.chunks(SIGN_BATCH) {
-            signed.extend(self.sign_batch(disk, access, batch).await?);
-        }
-        Ok(signed)
-    }
-
-    async fn sign_batch(
-        &self,
-        disk: &str,
-        access: Access,
-        objects: &[ObjectRef],
-    ) -> Result<Vec<SignedRequest>, ObjectError> {
-        let gone = || refused("the client can no longer answer");
-        let (method, label) = match access {
-            Access::Get => (disk_url_request::Method::Get, "get"),
-            Access::Put => (disk_url_request::Method::Put, "put"),
-        };
-        let span = tracing::info_span!(
-            "disk_url_request",
-            method = label,
-            objects = objects.len(),
-            otel.status_description = tracing::field::Empty,
-        );
-        let trace_context = {
-            let cx = span.context();
-            let mut fields = HashMap::new();
-            opentelemetry::global::get_text_map_propagator(|propagator| {
-                propagator.inject_context(&cx, &mut fields);
-            });
-            fields.remove("traceparent").unwrap_or_default()
-        };
-        let failed = span.clone();
-        async move {
-            if self.closed.is_cancelled() {
-                return Err(gone());
-            }
-            let requests = self.requests.upgrade().ok_or_else(gone)?;
-            let op_id = uuid::Uuid::new_v4().to_string();
-            let (tx, rx) = oneshot::channel();
-            lock(&self.pending).insert(op_id.clone(), tx);
-            let message = ServerMessage {
-                message: Some(server_message::Message::DiskUrlRequest(DiskUrlRequest {
-                    op_id: op_id.clone(),
-                    disk: disk.to_string(),
-                    method: method.into(),
-                    objects: objects
-                        .iter()
-                        .map(|object| DiskObject {
-                            hash: object.hash.to_vec(),
-                            size: object.len,
-                        })
-                        .collect(),
-                    trace_context,
-                })),
-            };
-            if requests.send(message).await.is_err() {
-                lock(&self.pending).remove(&op_id);
-                return Err(gone());
-            }
-            drop(requests);
-            let sent = Instant::now();
-            let answer = tokio::select! {
-                answer = rx => answer.map_err(|_| gone())?,
-                () = self.closed.cancelled() => return Err(gone()),
-                () = tokio::time::sleep(self.timeout) => {
-                    lock(&self.pending).remove(&op_id);
-                    return Err(refused("the client took too long to answer"));
-                }
-            };
-            metrics::histogram!("eryx_disk_url_request_duration_seconds", "method" => label)
-                .record(sent.elapsed().as_secs_f64());
-            let urls = answer.map_err(|why| refused(format_args!("the client refused: {why}")))?;
-            if urls.len() != objects.len() {
-                return Err(refused("the client's answer has the wrong number of URLs"));
-            }
-            urls.into_iter().map(signed_request).collect()
-        }
-        .inspect(move |answer| {
-            if answer.is_err() {
-                failed.record("otel.status_description", "disk url request failed");
-            }
-        })
-        .instrument(span)
-        .await
-    }
-}
-
-/// The request a URL of the client's stands for, once it is known to be one
-/// the server can make. Never quotes the URL: it is a credential.
-fn signed_request(url: DiskUrl) -> Result<SignedRequest, ObjectError> {
-    let bad = || refused("the client's answer has a URL that isn't an http or https one");
-    let size = url.url.len()
-        + url
-            .headers
-            .iter()
-            .map(|h| h.name.len() + h.value.len())
-            .sum::<usize>();
-    if size > MAX_URL {
-        return Err(refused("the client's answer has a URL that is too long"));
-    }
-    let parsed = url::Url::parse(&url.url).map_err(|_| bad())?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(bad());
-    }
-    let mut headers = Vec::with_capacity(url.headers.len());
-    for header in url.headers {
-        let valid = http::HeaderName::from_bytes(header.name.as_bytes()).is_ok()
-            && http::HeaderValue::from_str(&header.value).is_ok();
-        if !valid {
-            return Err(refused("the client's answer has a header that isn't one"));
-        }
-        headers.push((header.name, header.value));
-    }
-    Ok(SignedRequest {
-        url: url.url,
-        headers,
-        // The client doesn't say; its URLs are asked for as they are needed
-        // and used within the minute, or asked for again.
-        valid_for: None,
-    })
-}
-
-/// Signs for one disk by asking the client.
-struct ClientSigner {
-    urls: Arc<UrlRequests>,
-    disk: String,
-}
-
-#[async_trait::async_trait]
-impl UrlSigner for ClientSigner {
-    async fn sign(
-        &self,
-        access: Access,
-        objects: &[ObjectRef],
-    ) -> Result<Vec<SignedRequest>, ObjectError> {
-        self.urls.sign(&self.disk, access, objects).await
-    }
-}
-
-// ============================================================================
 // A run's disks
 // ============================================================================
 
@@ -641,7 +472,12 @@ impl UrlSigner for ClientSigner {
 enum State {
     /// Not opened, or given up on.
     Closed,
-    Mounted(Arc<GuestFsStorage<Chunks>>),
+    /// Its filesystem is mounted on it.
+    Mounted {
+        mount: GuestFsMount,
+        /// The disk, which the mount shares until it ends.
+        chunks: Arc<Mutex<Chunks>>,
+    },
     /// It could not be opened, and why.
     Failed(String),
 }
@@ -649,7 +485,6 @@ enum State {
 /// A run's disks: opened before its code starts, finished after.
 pub struct Disks {
     service: Arc<DiskService>,
-    urls: Arc<UrlRequests>,
     disks: Vec<(DiskSpec, State)>,
 }
 
@@ -670,26 +505,11 @@ fn vfs_reason(error: VfsError) -> String {
 }
 
 impl Disks {
-    /// The disks of a request (already [`check`]ed). The URLs they need
-    /// signed are asked for on `requests`, and fail at once after `closed`,
-    /// when the client can no longer answer. The sender is weak, so the
-    /// disks never keep the response stream open.
+    /// The disks of a request (already [`check`]ed).
     #[must_use]
-    pub fn new(
-        specs: Vec<DiskSpec>,
-        service: Arc<DiskService>,
-        requests: mpsc::WeakSender<ServerMessage>,
-        closed: CancellationToken,
-    ) -> Self {
-        let urls = Arc::new(UrlRequests {
-            requests,
-            closed,
-            pending: Mutex::default(),
-            timeout: service.limits.sign_timeout,
-        });
+    pub fn new(specs: Vec<DiskSpec>, service: Arc<DiskService>) -> Self {
         Self {
             service,
-            urls,
             disks: specs
                 .into_iter()
                 .map(|spec| (spec, State::Closed))
@@ -697,15 +517,9 @@ impl Disks {
         }
     }
 
-    /// What the stream's reader hands the client's [`DiskUrlResponse`]s
-    /// to.
-    #[must_use]
-    pub fn urls(&self) -> Arc<UrlRequests> {
-        Arc::clone(&self.urls)
-    }
-
     /// Open every disk and start its filesystem, and return what the
-    /// sandbox mounts: one storage volume each.
+    /// sandbox mounts: one volume each, whose descriptors are routed to the
+    /// disk's filesystem.
     ///
     /// # Errors
     ///
@@ -713,9 +527,9 @@ impl Disks {
     /// can't start; [`finish`](Self::finish) still reports on each disk.
     pub async fn open(&mut self) -> Result<Vec<VolumeMount>, String> {
         let started = Instant::now();
-        let (service, urls) = (&self.service, &self.urls);
+        let service = &self.service;
         let opening = self.disks.iter().map(|(spec, _)| async move {
-            let opened = tokio::time::timeout(service.limits.timeout, open(service, urls, spec))
+            let opened = tokio::time::timeout(service.limits.timeout, open(service, spec))
                 .await
                 .unwrap_or_else(|_| Err("it took too long to open".to_string()));
             let result = if opened.is_ok() { "ok" } else { "error" };
@@ -735,14 +549,10 @@ impl Disks {
         let mut failed = None;
         for ((spec, state), opened) in self.disks.iter_mut().zip(opened) {
             match opened {
-                Ok(storage) => {
-                    let served: Arc<dyn VfsStorage> = Arc::clone(&storage) as _;
-                    mounts.push(if spec.read_only {
-                        VolumeMount::read_only_storage(spec.path.clone(), served)
-                    } else {
-                        VolumeMount::storage(spec.path.clone(), served)
-                    });
-                    *state = State::Mounted(storage);
+                Ok((mount, chunks)) => {
+                    // The mount is read-only if the disk is, and says so.
+                    mounts.push(VolumeMount::guest_fs(spec.path.clone(), mount.clone()));
+                    *state = State::Mounted { mount, chunks };
                 }
                 Err(reason) => {
                     tracing::warn!(disk = %spec.path, %reason, "a disk could not be opened");
@@ -769,8 +579,8 @@ impl Disks {
     /// report.
     async fn abandon(&mut self) {
         for (_, state) in &mut self.disks {
-            if let State::Mounted(storage) = state {
-                let _ = storage.abandon().await;
+            if let State::Mounted { mount, .. } = state {
+                mount.abandon().await;
                 *state = State::Closed;
             }
         }
@@ -790,7 +600,6 @@ impl Disks {
             .into_iter()
             .map(|(spec, state)| finish(service, spec, state, store));
         let results = futures::future::join_all(finishing).await;
-        self.urls.close();
         if store {
             metrics::histogram!("eryx_disk_store_duration_seconds")
                 .record(started.elapsed().as_secs_f64());
@@ -799,31 +608,13 @@ impl Disks {
     }
 }
 
-impl Drop for Disks {
-    fn drop(&mut self) {
-        self.urls.close();
-    }
-}
-
-/// Open one disk and start its filesystem.
-async fn open(
-    service: &DiskService,
-    urls: &Arc<UrlRequests>,
-    spec: &DiskSpec,
-) -> Result<Arc<GuestFsStorage<Chunks>>, String> {
-    let limits = &service.limits;
-    let http = |signer: Arc<dyn UrlSigner>| -> Arc<dyn ObjectStore> {
-        Arc::new(
-            HttpObjects::new(service.client.clone(), signer)
+/// The objects in `store`.
+fn objects_in(service: &DiskService, store: &Store) -> Result<Arc<dyn ObjectStore>, String> {
+    match store {
+        Store::S3(signer) => Ok(Arc::new(
+            HttpObjects::new(service.client.clone(), Arc::clone(signer) as _)
                 .with_max_object_bytes(MAX_OBJECT_BYTES),
-        )
-    };
-    let objects = match &spec.store {
-        Store::SignedUrls => http(Arc::new(ClientSigner {
-            urls: Arc::clone(urls),
-            disk: spec.path.clone(),
-        })),
-        Store::S3(signer) => http(Arc::clone(signer) as _),
+        )),
         Store::Server(name) => {
             // `check` refuses a server store on a server without the
             // directory.
@@ -832,16 +623,39 @@ async fn open(
             };
             let objects = DirObjects::new(dir.join(name))
                 .map_err(|e| format!("the server's store could not be opened: {}", e.kind()))?;
-            Arc::new(objects)
+            Ok(Arc::new(objects))
         }
-    };
-    let cache = match (&service.cache, spec.cache_key.is_empty()) {
-        (Some(cache), false) => Some(Arc::new(cache.scope(spec.cache_key.as_bytes()))),
+    }
+}
+
+/// The server's cache, as the requests with `key` see it; none without a
+/// key.
+fn cache(service: &DiskService, key: &str) -> Option<Arc<Cache>> {
+    match (&service.cache, key.is_empty()) {
+        (Some(cache), false) => Some(Arc::new(cache.scope(key.as_bytes()))),
         _ => None,
-    };
+    }
+}
+
+/// Open one disk and mount its filesystem on it.
+async fn open(
+    service: &DiskService,
+    spec: &DiskSpec,
+) -> Result<(GuestFsMount, Arc<Mutex<Chunks>>), String> {
+    let limits = &service.limits;
+    let objects = objects_in(service, &spec.store)?;
+    let mut layers = Vec::with_capacity(spec.layers.len());
+    for layer in &spec.layers {
+        layers.push(Layer {
+            objects: objects_in(service, &layer.store)?,
+            root: layer.root,
+            cache: cache(service, &layer.cache_key),
+        });
+    }
     let options = DiskOptions {
         read_only: spec.read_only,
-        cache,
+        cache: cache(service, &spec.cache_key),
+        layers,
         stage_bytes: limits.stage_bytes,
         hot: spec.hot.clone(),
         // A version brings its own geometry, which is as much the store's
@@ -876,12 +690,17 @@ async fn open(
         // Storing a run's changes is one call, which waits for every
         // upload: it may take as long as the disk may.
         call_timeout: limits.timeout + CALL_SLACK,
-        ..GuestFsOptions::default()
     };
-    GuestFsStorage::mount(&service.fs, chunks, spec.path.clone(), mount)
+    let chunks = Arc::new(Mutex::new(chunks));
+    GuestFsMount::mount(&service.fs, Arc::clone(&chunks), mount)
         .await
-        .map(Arc::new)
+        .map(|mount| (mount, chunks))
         .map_err(vfs_reason)
+}
+
+/// The disk, once the mount that shared it has ended.
+fn released(chunks: Arc<Mutex<Chunks>>) -> Option<Chunks> {
+    Arc::try_unwrap(chunks).ok().map(Mutex::into_inner)
 }
 
 /// Stop one disk's filesystem, store what the run changed if `store`, and
@@ -907,7 +726,7 @@ async fn finish(service: &DiskService, spec: DiskSpec, state: State, store: bool
             stats,
         }
     };
-    let storage = match state {
+    let (mount, chunks) = match state {
         State::Closed => return unchanged(String::new(), None, None),
         State::Failed(reason) => {
             return unchanged(
@@ -916,31 +735,36 @@ async fn finish(service: &DiskService, spec: DiskSpec, state: State, store: bool
                 None,
             );
         }
-        State::Mounted(storage) => storage,
+        State::Mounted { mount, chunks } => (mount, chunks),
     };
     if !store {
-        let outcome = storage.abandon().await.ok().map(Chunks::abandon);
+        mount.abandon().await;
+        let outcome = released(chunks).map(Chunks::abandon);
         return unchanged(String::new(), outcome, None);
     }
 
     // What became of the disk: what the run did with it, how full its
     // filesystem says it is, and why its changes weren't stored, if not.
     let stored = tokio::time::timeout(service.limits.timeout, async {
-        let usage = storage.usage().await.ok();
-        let unmounted = match storage.unmount().await {
+        let usage = mount.usage().await.ok();
+        let unmounted = match mount.unmount().await {
             Ok(unmounted) => unmounted,
             Err(e) => return (None, usage, Some(vfs_reason(e))),
         };
         metrics::histogram!("eryx_disk_fs_memory_bytes").record(unmounted.memory_peak as f64);
+        // The mount has ended: the disk is this run's alone again.
+        let Some(chunks) = released(chunks) else {
+            return (None, usage, Some("the disk is still in use".to_string()));
+        };
         if let Err(e) = unmounted.synced {
             // What the filesystem held never all reached the disk, so
             // there is no state to make a version of. The filesystem only
             // knows that the disk failed it; the disk knows how.
-            let outcome = unmounted.backing.abandon();
+            let outcome = chunks.abandon();
             let reason = outcome.failure.clone().unwrap_or_else(|| vfs_reason(e));
             return (Some(outcome), usage, Some(reason));
         }
-        match unmounted.backing.finish().await {
+        match chunks.finish().await {
             Ok(outcome) => (Some(outcome), usage, None),
             Err(e) => (None, usage, Some(e.to_string())),
         }

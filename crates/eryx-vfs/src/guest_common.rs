@@ -1,8 +1,6 @@
-//! What the two kinds of guest filesystem share: a filesystem guest served
-//! as a storage ([`crate::GuestFsStorage`]) and a filesystem plugin whose
-//! descriptors are routed to it ([`crate::FsPlugin`]). Both run a guest in a
-//! store of its own, with a memory limit, and carry each call into it to its
-//! end.
+//! What running a filesystem guest takes beside routing its descriptors
+//! ([`crate::GuestFsMount`]): a store of its own with a memory limit, and
+//! each call into it carried to its end.
 
 use std::future::Future;
 use std::pin::Pin;

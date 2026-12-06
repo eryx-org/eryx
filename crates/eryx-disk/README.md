@@ -6,9 +6,8 @@ outlives a run, and that the host stores without reading.
 A disk is a numbered array of chunks. Each chunk is an object in an object
 store, under the SHA-256 of its bytes, and a version of a disk is the list
 of its chunks' hashes. A filesystem that runs inside the sandbox keeps its
-files in one (`eryx-vfs`'s `GuestFsStorage`, with its `disk` feature),
-through the `Device` trait: `get`, `put`, `discard` and `flush` on chunk
-indexes.
+files in one (`eryx-vfs`'s `GuestFsMount`), through the `Device` trait:
+`get`, `put`, `discard` and `flush` on chunk indexes.
 
 This crate is the host's side, and holds to one rule: bytes a sandbox can
 influence are payload. They are copied, measured, hashed and stored, and
@@ -20,8 +19,10 @@ names or file metadata here, and no Wasmtime.
   hash.
 - An `ObjectStore` is `MemoryObjects`, `DirObjects` (a directory), or
   `HttpObjects` (feature `http`, on by default): URLs that carry their own
-  authorization, which the caller signs, or which `S3Signer` signs from
-  credentials.
+  authorization, from a `UrlSigner` such as `S3Signer`, which signs them
+  from credentials.
+- A `Layer` is a version in another store that a disk was made from: what
+  it names is read from there, and never stored again.
 - `Cache` is a bounded local copy of objects, scoped by a key.
 - `Manifest` is the format of a version, for whoever deletes the objects no
   version needs.

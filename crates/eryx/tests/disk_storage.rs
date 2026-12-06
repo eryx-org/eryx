@@ -1,6 +1,7 @@
 //! Sandboxed programs with their files in a disk: numbered chunks of bytes
 //! that the host stores and never reads, with the filesystem a WebAssembly
-//! guest of its own (`eryx_vfs::GuestFsStorage`).
+//! guest of its own (`eryx_vfs::GuestFsMount`), whose descriptors the
+//! sandbox's are routed to.
 //!
 //! The filesystem guest (crates/eryx-guest-fs) is built on first use, which
 //! needs `rustup target add wasm32-unknown-unknown`.
@@ -14,9 +15,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use eryx::vfs::{GuestFs, GuestFsMount, GuestFsOptions};
 use eryx::{Sandbox, VolumeMount};
 use eryx_disk::{Disk, DiskOptions, Geometry, Hash, MemoryObjects};
-use eryx_vfs::{GuestFs, GuestFsOptions, GuestFsStorage, VfsStorage};
+use tokio::sync::Mutex;
 
 /// A gibibyte of megabyte chunks.
 const GEOMETRY: Geometry = Geometry {
@@ -56,45 +58,79 @@ fn guest() -> &'static GuestFs {
     })
 }
 
-/// A version of a disk (a new one for `None`), mounted at `/workspace`.
-async fn mount(objects: &Arc<MemoryObjects>, root: Option<Hash>) -> Arc<GuestFsStorage<Disk>> {
-    let options = DiskOptions::default();
-    let disk = match root {
-        Some(root) => Disk::open(objects.clone(), root, options).await.unwrap(),
-        None => Disk::create(objects.clone(), GEOMETRY, options),
-    };
-    let mount = GuestFsOptions {
-        format: root.is_none(),
-        ..GuestFsOptions::default()
-    };
-    let storage = GuestFsStorage::mount(guest(), disk, "/workspace", mount)
-        .await
-        .unwrap();
-    Arc::new(storage)
+/// A disk's version, mounted.
+struct Mounted {
+    mount: GuestFsMount,
+    disk: Arc<Mutex<Disk>>,
 }
 
-/// Unmount, and land what the run left as the disk's next version.
-async fn finish(storage: &GuestFsStorage<Disk>) -> Option<Hash> {
-    let unmounted = storage.unmount().await.unwrap();
-    unmounted.synced.unwrap();
-    eprintln!(
-        "the filesystem had {} MiB of memory at most",
-        unmounted.memory_peak >> 20
-    );
-    unmounted.backing.finish().await.unwrap().root
+impl Mounted {
+    /// A version of a disk (a new one for `None`).
+    async fn new(objects: &Arc<MemoryObjects>, root: Option<Hash>, read_only: bool) -> Self {
+        let options = DiskOptions {
+            read_only,
+            ..DiskOptions::default()
+        };
+        let disk = match root {
+            Some(root) => Disk::open(objects.clone(), root, options).await.unwrap(),
+            None => Disk::create(objects.clone(), GEOMETRY, options),
+        };
+        let disk = Arc::new(Mutex::new(disk));
+        let options = GuestFsOptions {
+            read_only,
+            format: root.is_none(),
+            ..GuestFsOptions::default()
+        };
+        let mount = GuestFsMount::mount(guest(), disk.clone(), options)
+            .await
+            .unwrap();
+        Self { mount, disk }
+    }
+
+    /// The disk at `/workspace`.
+    fn volume(&self) -> VolumeMount {
+        VolumeMount::guest_fs("/workspace", self.mount.clone())
+    }
+
+    /// Run Python with the disk at `/workspace`; what it printed.
+    async fn python(&self, code: &str) -> String {
+        let sandbox = Sandbox::embedded()
+            .with_volume(self.volume())
+            .build()
+            .unwrap();
+        let result = sandbox.execute(code).await.unwrap();
+        assert!(result.stderr_text().is_empty(), "{}", result.stderr_text());
+        result.stdout_text().to_string()
+    }
+
+    /// The filesystem's own check of everything on the disk.
+    async fn problems(&self) -> Vec<String> {
+        self.mount.check(true).await.unwrap()
+    }
+
+    /// Unmount, and land what the run left as the disk's next version.
+    async fn finish(self) -> Option<Hash> {
+        let unmounted = self.mount.unmount().await.unwrap();
+        unmounted.synced.unwrap();
+        eprintln!(
+            "the filesystem had {} MiB of memory at most",
+            unmounted.memory_peak >> 20
+        );
+        drop(self.mount);
+        let disk = Arc::try_unwrap(self.disk)
+            .expect("the filesystem let go of the disk")
+            .into_inner();
+        disk.finish().await.unwrap().root
+    }
 }
 
 /// Python reads and writes files on a disk, and the next run finds them.
 #[tokio::test]
 async fn python_keeps_its_files_in_a_disk() {
     let objects = Arc::new(MemoryObjects::new());
-    let storage = mount(&objects, None).await;
-    let sandbox = Sandbox::embedded()
-        .with_volume(VolumeMount::storage("/workspace", storage.clone()))
-        .build()
-        .unwrap();
-    let result = sandbox
-        .execute(
+    let disk = Mounted::new(&objects, None, false).await;
+    let printed = disk
+        .python(
             r#"
 import os, json
 os.makedirs('/workspace/pkg/sub')
@@ -124,11 +160,9 @@ except OSError as e:
     print(type(e).__name__)
 "#,
         )
-        .await
-        .unwrap();
-    assert!(result.stderr_text().is_empty(), "{}", result.stderr_text());
+        .await;
     assert_eq!(
-        result.stdout_text(),
+        printed,
         "['notes.md', 'pkg'] ['big.bin', 'moved.json']\n\
          2621440 True\n\
          /workspace ['pkg'] ['notes.md']\n\
@@ -136,18 +170,13 @@ except OSError as e:
          /workspace/pkg/sub [] ['big.bin', 'moved.json']\n\
          OSError\n"
     );
-    drop(sandbox);
-    assert!(storage.check(true).await.unwrap().is_empty());
-    let root = finish(&storage).await.expect("the run changed the disk");
+    assert!(disk.problems().await.is_empty());
+    let root = disk.finish().await.expect("the run changed the disk");
 
     // Another run, another sandbox, the same disk a version later.
-    let storage = mount(&objects, Some(root)).await;
-    let sandbox = Sandbox::embedded()
-        .with_volume(VolumeMount::storage("/workspace", storage.clone()))
-        .build()
-        .unwrap();
-    let result = sandbox
-        .execute(
+    let disk = Mounted::new(&objects, Some(root), false).await;
+    let printed = disk
+        .python(
             r#"
 import json
 print(open('/workspace/notes.md').read(), end='')
@@ -156,53 +185,42 @@ data = open('/workspace/pkg/sub/big.bin', 'rb').read()
 print(len(data), data[65536 * 3 + 5:65536 * 3 + 12], data[65536 * 39], data[0])
 "#,
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(
-        result.stdout_text(),
+        printed,
         "first\nsecond\n{'answer': 42}\n2621440 b'patched' 39 0\n"
     );
-    drop(sandbox);
     // It only read: there is no new version to land.
-    assert_eq!(finish(&storage).await, None);
+    assert_eq!(disk.finish().await, None);
 }
 
 /// A disk mounted read-only takes no writes, and its run lands nothing.
 #[tokio::test]
 async fn python_cannot_change_a_read_only_disk() {
     let objects = Arc::new(MemoryObjects::new());
-    let storage = mount(&objects, None).await;
-    storage.write("/workspace/f", b"kept").await.unwrap();
-    let root = finish(&storage).await.unwrap();
+    let disk = Mounted::new(&objects, None, false).await;
+    disk.python("open('/workspace/f', 'w').write('kept')").await;
+    let root = disk.finish().await.unwrap();
 
-    let storage = mount(&objects, Some(root)).await;
-    let sandbox = Sandbox::embedded()
-        .with_volume(VolumeMount::read_only_storage(
-            "/workspace",
-            storage.clone(),
-        ))
-        .build()
-        .unwrap();
-    let result = sandbox
-        .execute(
+    let disk = Mounted::new(&objects, Some(root), true).await;
+    let printed = disk
+        .python(
             r#"
+import errno, os
 print(open('/workspace/f').read())
-for change in (lambda: open('/workspace/f', 'w'), lambda: open('/workspace/g', 'w')):
+for change in (lambda: open('/workspace/f', 'w'), lambda: open('/workspace/g', 'w'),
+               lambda: os.mkdir('/workspace/d'), lambda: os.symlink('f', '/workspace/l')):
     try:
         change()
         print('changed')
     except OSError as e:
-        print(type(e).__name__)
+        print(errno.errorcode[e.errno])
 "#,
         )
-        .await
-        .unwrap();
-    assert_eq!(
-        result.stdout_text(),
-        "kept\nPermissionError\nPermissionError\n"
-    );
-    drop(sandbox);
-    assert_eq!(finish(&storage).await, None);
+        .await;
+    // As a filesystem mounted read-only says.
+    assert_eq!(printed, "kept\nEROFS\nEROFS\nEROFS\nEROFS\n");
+    assert_eq!(disk.finish().await, None);
 }
 
 /// The shell and its commands (uutils coreutils, each a child process of its
@@ -211,10 +229,10 @@ for change in (lambda: open('/workspace/f', 'w'), lambda: open('/workspace/g', '
 #[tokio::test]
 async fn the_shell_and_its_commands_work_in_a_disk() {
     let objects = Arc::new(MemoryObjects::new());
-    let storage = mount(&objects, None).await;
+    let disk = Mounted::new(&objects, None, false).await;
     let sandbox = Sandbox::embedded()
         .shell()
-        .with_volume(VolumeMount::storage("/workspace", storage.clone()))
+        .with_volume(disk.volume())
         .build()
         .unwrap();
     let out = sandbox
@@ -252,14 +270,14 @@ async fn the_shell_and_its_commands_work_in_a_disk() {
          gone\n"
     );
     drop(sandbox);
-    assert!(storage.check(true).await.unwrap().is_empty());
-    let root = finish(&storage).await.unwrap();
+    assert!(disk.problems().await.is_empty());
+    let root = disk.finish().await.unwrap();
 
     // The next run's shell finds it all there.
-    let storage = mount(&objects, Some(root)).await;
+    let disk = Mounted::new(&objects, Some(root), false).await;
     let sandbox = Sandbox::embedded()
         .shell()
-        .with_volume(VolumeMount::storage("/workspace", storage.clone()))
+        .with_volume(disk.volume())
         .build()
         .unwrap();
     let out = sandbox
@@ -271,7 +289,73 @@ async fn the_shell_and_its_commands_work_in_a_disk() {
         "docs\nsrc\none\ntwo\nthree\nmore\nneedle\n"
     );
     drop(sandbox);
-    assert_eq!(finish(&storage).await, None);
+    assert_eq!(disk.finish().await, None);
+}
+
+/// The shell and its commands on a disk with links in it, as pnpm leaves
+/// one: a link to a directory is followed where a path goes through it,
+/// copied as a link, and removed without what it leads to, and `cp -l`
+/// gives a file a second name, one file with one inode under both.
+#[cfg(feature = "shell")]
+#[tokio::test]
+async fn the_shell_and_its_commands_handle_links_in_a_disk() {
+    let objects = Arc::new(MemoryObjects::new());
+    let disk = Mounted::new(&objects, None, false).await;
+    disk.python(
+        r"
+import os
+os.makedirs('/workspace/pkg')
+open('/workspace/pkg/index.js', 'w').write('one\n')
+os.makedirs('/workspace/node_modules')
+os.symlink('../pkg', '/workspace/node_modules/pkg')
+",
+    )
+    .await;
+    let sandbox = Sandbox::embedded()
+        .shell()
+        .with_volume(disk.volume())
+        .build()
+        .unwrap();
+    let out = sandbox
+        .execute(
+            "cd /workspace\n\
+             readlink node_modules/pkg\n\
+             realpath node_modules/pkg/index.js\n\
+             cat node_modules/pkg/index.js\n\
+             test -L node_modules/pkg && test -d node_modules/pkg && echo a link to a dir\n\
+             cp -l pkg/index.js pkg/copy.js\n\
+             echo two >> pkg/copy.js\n\
+             cat pkg/index.js\n\
+             cp -r node_modules copied && readlink copied/pkg\n\
+             rm -r node_modules copied\n\
+             ls\n\
+             ls pkg",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "../pkg\n\
+         /workspace/pkg/index.js\n\
+         one\n\
+         a link to a dir\n\
+         one\ntwo\n\
+         ../pkg\n\
+         pkg\n\
+         copy.js\nindex.js\n"
+    );
+    drop(sandbox);
+    let printed = disk
+        .python(
+            r"
+import os
+index, copy = os.stat('/workspace/pkg/index.js'), os.stat('/workspace/pkg/copy.js')
+print(index.st_nlink, index.st_ino == copy.st_ino)
+",
+        )
+        .await;
+    assert_eq!(printed, "2 True\n");
+    assert!(disk.problems().await.is_empty());
 }
 
 /// git (ERYX_TEST_GIT_WASM: eryx-commands' C git with HTTPS) clones a
@@ -311,11 +395,8 @@ async fn git_clones_into_a_disk() {
     };
 
     let objects = Arc::new(MemoryObjects::new());
-    let storage = mount(&objects, None).await;
-    let sandbox = shell()
-        .with_volume(VolumeMount::storage("/workspace", storage.clone()))
-        .build()
-        .unwrap();
+    let disk = Mounted::new(&objects, None, false).await;
+    let sandbox = shell().with_volume(disk.volume()).build().unwrap();
     let started = std::time::Instant::now();
     let out = sandbox
         .execute(&format!(
@@ -344,20 +425,17 @@ async fn git_clones_into_a_disk() {
     assert_eq!(dirty, "0", "{cloned}");
     assert!(files > 0);
     drop(sandbox);
-    let usage = storage.usage().await.unwrap();
+    let usage = disk.mount.usage().await.unwrap();
     eprintln!("usage: {usage:?}");
-    let problems = storage.check(true).await.unwrap();
+    let problems = disk.problems().await;
     assert!(problems.is_empty(), "{problems:?}");
     let started = std::time::Instant::now();
-    let root = finish(&storage).await.expect("the clone changed the disk");
+    let root = disk.finish().await.expect("the clone changed the disk");
     eprintln!("finish: {:?}, {} objects", started.elapsed(), objects.len());
 
     // Another run, on what the first one left in the store.
-    let storage = mount(&objects, Some(root)).await;
-    let sandbox = shell()
-        .with_volume(VolumeMount::storage("/workspace", storage.clone()))
-        .build()
-        .unwrap();
+    let disk = Mounted::new(&objects, Some(root), false).await;
+    let sandbox = shell().with_volume(disk.volume()).build().unwrap();
     let started = std::time::Instant::now();
     let out = sandbox
         .execute(&format!(
@@ -383,4 +461,105 @@ async fn git_clones_into_a_disk() {
     let git_grep: u64 = lines.next().unwrap().trim().parse().unwrap();
     // grep also reads .git; git grep, the files git tracks.
     assert!(git_grep > 0 && grep >= git_grep, "{found}");
+}
+
+/// pnpm (ERYX_TEST_PNPM_WASM: eryx-recipes' `eryx:pnpm`, a WASI 0.3 command
+/// with cooperative threads) installs from the npm registry into a disk
+/// with its defaults, as on a local one: its store goes on the disk, as the
+/// place its project can hard link from (pnpm finds that by trying), each
+/// package's files are hard links to the store's, and each dependency is a
+/// symbolic link into `node_modules/.pnpm`. The next run installs from that
+/// store, downloading nothing. (It still asks the registry: pnpm checks a
+/// lockfile against its supply-chain policies there.)
+///
+/// ```sh
+/// ERYX_TEST_PNPM_WASM=pnpm.wasm cargo nextest run -p eryx \
+///     --features embedded,shell,unstable-vfs --test disk_storage --run-ignored only
+/// ```
+#[cfg(feature = "shell")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ERYX_TEST_PNPM_WASM and the network"]
+async fn pnpm_installs_into_a_disk() {
+    use eryx::{ChildNetwork, Command, NetConfig};
+
+    let pnpm = std::env::var_os("ERYX_TEST_PNPM_WASM").expect("ERYX_TEST_PNPM_WASM");
+    // Compiled once: the runs share it.
+    let pnpm = Command::from_file(pnpm).unwrap();
+    let run = async |disk: &Mounted, script: &str| {
+        let sandbox = Sandbox::embedded()
+            .shell()
+            .with_command("pnpm", pnpm.clone())
+            .with_network(NetConfig::default().allow_host("registry.npmjs.org"))
+            .with_child_network(ChildNetwork::Inherit)
+            .with_resource_limits(
+                eryx::ResourceLimits::default()
+                    .with_execution_timeout(Some(std::time::Duration::from_secs(600))),
+            )
+            .with_volume(disk.volume())
+            .build()
+            .unwrap();
+        let script = format!("export HOME=/tmp; cd /workspace/app && {script}");
+        let out = match sandbox.execute(&script).await {
+            Ok(out) => out,
+            Err(e) => panic!("{e}"),
+        };
+        let printed = format!(
+            "{}{}",
+            out.stdout_utf8().unwrap(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        eprintln!("{printed}");
+        printed
+    };
+    // How the package's file and the links to it look.
+    let look = r"
+import os
+modules = '/workspace/app/node_modules'
+print(os.readlink(modules + '/is-odd'))
+print(os.readlink(modules + '/.pnpm/is-odd@3.0.1/node_modules/is-number'))
+index = os.stat(modules + '/is-odd/index.js')
+print(index.st_nlink, index.st_ino, os.path.isdir('/workspace/.pnpm-store'))
+";
+
+    let objects = Arc::new(MemoryObjects::new());
+    let disk = Mounted::new(&objects, None, false).await;
+    disk.python(
+        r#"
+import os
+os.makedirs('/workspace/app')
+open('/workspace/app/package.json', 'w').write('{"name":"app","version":"0.0.0","private":true}')
+"#,
+    )
+    .await;
+    let printed = run(&disk, "pnpm add --ignore-scripts is-odd@3.0.1").await;
+    assert!(printed.contains("+ is-odd 3.0.1"), "{printed}");
+
+    // The dependency is a link to its package in the virtual store, and its
+    // own dependency a link beside it there. A package's file is a second
+    // name of the store's: one copy of it.
+    let installed = disk.python(look).await;
+    let mut lines = installed.lines();
+    assert_eq!(lines.next(), Some(".pnpm/is-odd@3.0.1/node_modules/is-odd"));
+    assert_eq!(
+        lines.next(),
+        Some("../../is-number@6.0.0/node_modules/is-number")
+    );
+    let index: Vec<&str> = lines.next().unwrap().split(' ').collect();
+    assert_eq!((index[0], index[2]), ("2", "True"), "{installed}");
+    eprintln!("usage: {:?}", disk.mount.usage().await.unwrap());
+    let problems = disk.problems().await;
+    assert!(problems.is_empty(), "{problems:?}");
+    let root = disk.finish().await.expect("the install changed the disk");
+
+    // The next run installs from the store it finds on the disk: the same
+    // files, linked again.
+    let disk = Mounted::new(&objects, Some(root), false).await;
+    let printed = run(
+        &disk,
+        "rm -r node_modules && pnpm install --frozen-lockfile --ignore-scripts",
+    )
+    .await;
+    assert!(printed.contains("reused 2, downloaded 0"), "{printed}");
+    assert_eq!(disk.python(look).await, installed);
+    assert!(disk.problems().await.is_empty());
 }

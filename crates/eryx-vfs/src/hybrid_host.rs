@@ -178,7 +178,7 @@ fn real_metadata(descriptor: &HybridDescriptor) -> Option<capfs::Metadata> {
         HybridDescriptor::Vfs(_)
         | HybridDescriptor::Synthetic { .. }
         | HybridDescriptor::Device(_)
-        | HybridDescriptor::Plugin(_) => None,
+        | HybridDescriptor::GuestFs(_) => None,
     }
 }
 
@@ -487,8 +487,8 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for HybridVfsState<'
         a: Resource<HybridDescriptor>,
         b: Resource<HybridDescriptor>,
     ) -> wasmtime::Result<bool> {
-        if let Some(same) = self.plugin_same_object(&a, &b)? {
-            // A plugin that can't answer hasn't shown them to be the same.
+        if let Some(same) = self.guest_fs_same_object(&a, &b)? {
+            // A guest that can't answer hasn't shown them to be the same.
             return Ok(same.await.unwrap_or(false));
         }
         self.is_same_object_now(&a, &b)
@@ -596,7 +596,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     pub(crate) fn sync_data_now(&mut self, fd: &Resource<HybridDescriptor>) -> HybridFsResult<()> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(_) => Ok(()),
+            HybridDescriptor::GuestFs(_) => Ok(()),
             HybridDescriptor::Vfs(_) => {
                 // In-memory storage is always "synced"
                 Ok(())
@@ -621,7 +621,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
         let mut flags = types::DescriptorFlags::empty();
 
         match descriptor {
-            HybridDescriptor::Plugin(d) => flags |= d.flags(),
+            HybridDescriptor::GuestFs(d) => flags |= d.flags(),
             // A directory's flags are its own permissions, as in wasmtime:
             // libc's `access(W_OK)` checks MUTATE_DIRECTORY on the preopen
             HybridDescriptor::Vfs(vfs_desc) if vfs_desc.is_dir => {
@@ -659,7 +659,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<types::DescriptorType> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => Ok(d.kind()),
+            HybridDescriptor::GuestFs(d) => Ok(d.kind()),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if vfs_desc.is_dir {
                     Ok(types::DescriptorType::Directory)
@@ -682,7 +682,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<()>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => d.set_size(size),
+            HybridDescriptor::GuestFs(d) => d.set_size(size),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if vfs_desc.is_dir {
                     return Err(crate::VfsError::NotFile(vfs_desc.path.clone()).into());
@@ -726,7 +726,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
         let mtime = new_timestamp(mtim)?;
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => d.set_times(atim, mtim),
+            HybridDescriptor::GuestFs(d) => d.set_times(atim, mtim),
             HybridDescriptor::Vfs(vfs_desc) => {
                 let allowed = if vfs_desc.is_dir {
                     vfs_desc.dir_perms.contains(DirPerms::MUTATE)
@@ -772,7 +772,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<(Vec<u8>, bool)>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => Ok(d.read(len, offset)),
+            HybridDescriptor::GuestFs(d) => Ok(d.read(len, offset)),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if vfs_desc.is_dir {
                     return Err(crate::VfsError::NotFile(vfs_desc.path.clone()).into());
@@ -826,7 +826,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<types::Filesize>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => d.write(buf, offset),
+            HybridDescriptor::GuestFs(d) => d.write(buf, offset),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if vfs_desc.is_dir {
                     return Err(crate::VfsError::NotFile(vfs_desc.path.clone()).into());
@@ -864,7 +864,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     pub(crate) fn sync_now(&mut self, fd: &Resource<HybridDescriptor>) -> HybridFsResult<()> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(_) => Ok(()),
+            HybridDescriptor::GuestFs(_) => Ok(()),
             HybridDescriptor::Vfs(_) => Ok(()),
             HybridDescriptor::RealDir { .. } => {
                 // Directories don't have sync, just return success
@@ -885,7 +885,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<()>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => d.create_directory_at(path),
+            HybridDescriptor::GuestFs(d) => d.create_directory_at(path),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if !vfs_desc.is_dir {
                     return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
@@ -928,7 +928,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<types::DescriptorStat>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => Ok(d.stat()),
+            HybridDescriptor::GuestFs(d) => Ok(d.stat()),
             HybridDescriptor::Vfs(vfs_desc) => {
                 let path = vfs_desc.path.clone();
                 let storage = self.ctx.storage_for(vfs_desc).clone();
@@ -958,7 +958,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<types::DescriptorStat>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => Ok(d.stat_at(path_flags, path)),
+            HybridDescriptor::GuestFs(d) => d.stat_at(path_flags, path),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if !vfs_desc.is_dir {
                     return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
@@ -1009,7 +1009,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
         let mtime = new_timestamp(mtim)?;
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => d.set_times_at(path_flags, path, atim, mtim),
+            HybridDescriptor::GuestFs(d) => d.set_times_at(path_flags, path, atim, mtim),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if !vfs_desc.is_dir {
                     return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
@@ -1067,7 +1067,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<HybridDescriptor>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => d.open_at(path_flags, path, oflags, flags),
+            HybridDescriptor::GuestFs(d) => d.open_at(path_flags, path, oflags, flags),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if !vfs_desc.is_dir {
                     return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
@@ -1333,7 +1333,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<String>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => Ok(d.readlink_at(path)),
+            HybridDescriptor::GuestFs(d) => d.readlink_at(path),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if !vfs_desc.is_dir {
                     return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
@@ -1376,7 +1376,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<()>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => d.remove_directory_at(path),
+            HybridDescriptor::GuestFs(d) => d.remove_directory_at(path),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if !vfs_desc.is_dir {
                     return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
@@ -1443,7 +1443,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> wasmtime::Result<Option<Op<()>>> {
         let desc = match self.table.delete(fd)? {
             HybridDescriptor::Vfs(desc) => desc,
-            HybridDescriptor::Plugin(desc) => return Ok(desc.close()),
+            HybridDescriptor::GuestFs(desc) => return Ok(desc.close()),
             _ => return Ok(None),
         };
         if desc.is_dir || !self.ctx.count_close(desc.storage, &desc.path) {
@@ -1525,7 +1525,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                 old_dir.dir.rename(&old_path, &new_dir.dir, &new_path)?;
                 Ok(done(()))
             }
-            (HybridDescriptor::Plugin(old), HybridDescriptor::Plugin(new)) => {
+            (HybridDescriptor::GuestFs(old), HybridDescriptor::GuestFs(new)) => {
                 old.rename_at(old_path, new, new_path)
             }
             // Nothing above the mounts can be renamed or replaced.
@@ -1547,8 +1547,18 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
         new_path: String,
     ) -> HybridFsResult<Op<()>> {
         match (self.table.get(fd)?, self.table.get(new_fd)?) {
-            (HybridDescriptor::Plugin(old), HybridDescriptor::Plugin(new)) => {
+            (HybridDescriptor::GuestFs(old), HybridDescriptor::GuestFs(new)) => {
                 old.link_at(old_flags, old_path, new, new_path)
+            }
+            // A link from one filesystem to another is `EXDEV`, which a
+            // program that can copy instead (pnpm) takes as its cue to.
+            (HybridDescriptor::GuestFs(_), _) | (_, HybridDescriptor::GuestFs(_)) => {
+                Err(crate::VfsError::CrossDevice("link between filesystems".to_string()).into())
+            }
+            (HybridDescriptor::Vfs(old), HybridDescriptor::Vfs(new))
+                if old.storage != new.storage =>
+            {
+                Err(crate::VfsError::CrossDevice("link between storages".to_string()).into())
             }
             _ => {
                 link_at_now()?;
@@ -1557,15 +1567,17 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
         }
     }
 
-    /// Whether `a` and `b` are the same object, if both are a plugin's: the
-    /// plugin is asked. `None` for any other two.
-    pub(crate) fn plugin_same_object(
+    /// Whether `a` and `b` are the same object, if both are a guest
+    /// filesystem's: the guest is asked. `None` for any other two.
+    pub(crate) fn guest_fs_same_object(
         &mut self,
         a: &Resource<HybridDescriptor>,
         b: &Resource<HybridDescriptor>,
     ) -> wasmtime::Result<Option<Op<bool>>> {
         Ok(match (self.table.get(a)?, self.table.get(b)?) {
-            (HybridDescriptor::Plugin(a), HybridDescriptor::Plugin(b)) => Some(a.is_same_object(b)),
+            (HybridDescriptor::GuestFs(a), HybridDescriptor::GuestFs(b)) => {
+                Some(a.is_same_object(b))
+            }
             _ => None,
         })
     }
@@ -1578,7 +1590,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<()>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => d.symlink_at(old_path, new_path),
+            HybridDescriptor::GuestFs(d) => d.symlink_at(old_path, new_path),
             HybridDescriptor::Vfs(_) => {
                 Err(crate::VfsError::PermissionDenied("symlinks not supported".to_string()).into())
             }
@@ -1605,7 +1617,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<()>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => d.unlink_file_at(path),
+            HybridDescriptor::GuestFs(d) => d.unlink_file_at(path),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if !vfs_desc.is_dir {
                     return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
@@ -1688,7 +1700,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<types::MetadataHashValue>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => Ok(d.metadata_hash()),
+            HybridDescriptor::GuestFs(d) => Ok(d.metadata_hash()),
             HybridDescriptor::Vfs(vfs_desc) => {
                 let path = vfs_desc.path.clone();
                 let storage = self.ctx.storage_for(vfs_desc).clone();
@@ -1730,7 +1742,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<Op<types::MetadataHashValue>> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => Ok(d.metadata_hash_at(path_flags, path)),
+            HybridDescriptor::GuestFs(d) => d.metadata_hash_at(path_flags, path),
             HybridDescriptor::Vfs(vfs_desc) => {
                 let full_path = vfs_desc.resolve_path(&path)?;
                 let storage = self.ctx.storage_for(vfs_desc).clone();
@@ -1797,7 +1809,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<DirectoryListing> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => Ok(d.read_directory()),
+            HybridDescriptor::GuestFs(d) => Ok(d.read_directory()),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if !vfs_desc.is_dir {
                     return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
@@ -1883,7 +1895,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<DynInputStream> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => Ok(Box::new(d.input_stream(offset)?)),
+            HybridDescriptor::GuestFs(d) => Ok(Box::new(d.input_stream(offset)?)),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if vfs_desc.is_dir {
                     return Err(crate::VfsError::NotFile(vfs_desc.path.clone()).into());
@@ -1923,7 +1935,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     ) -> HybridFsResult<DynOutputStream> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::Plugin(d) => Ok(Box::new(d.output_stream(offset)?)),
+            HybridDescriptor::GuestFs(d) => Ok(Box::new(d.output_stream(offset)?)),
             HybridDescriptor::Vfs(vfs_desc) => {
                 if vfs_desc.is_dir {
                     return Err(crate::VfsError::NotFile(vfs_desc.path.clone()).into());

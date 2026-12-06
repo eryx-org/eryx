@@ -1,15 +1,24 @@
-//! The filesystem guest: [`eryx_diskfs`] behind the `eryx:guest-fs/filesystem`
-//! interface, kept on the disk it is given as `eryx:disk/device`.
+//! The filesystem guest: [`eryx_diskfs`] exported as plain `wasi:filesystem`,
+//! kept on the disk it is given as `eryx:disk/device`.
 //!
-//! It imports that disk (numbered chunks of bytes) and a clock, and
-//! nothing else: no WASI, no host directory. Everything that knows what a
-//! path or a chunk means is in here, inside the sandbox.
+//! It imports that disk (numbered chunks of bytes) and the wall clock, and
+//! nothing else: no WASI filesystem of its own, no host directory. The host
+//! routes the sandbox's descriptors to this guest's and passes paths on
+//! unread, so everything that knows what a path, an inode or a chunk means
+//! is in here, inside the sandbox. What the disk's chunks are stored as, and
+//! its versions, are the host's: this guest names chunks by number.
+//!
+//! Changes become one consistent state on the disk at `unmount`: the
+//! descriptors' `sync` and `sync-data` succeed without doing anything.
 
 #![deny(unsafe_code)]
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use eryx_diskfs::{ChunkError, Chunks, Errno, Fs, Geometry, Ino, Kind, Options};
+use eryx_diskfs::{Attr, ChunkError, Chunks, Errno, Fs, Geometry, Ino, Kind, Options, ROOT};
 
 mod bindings {
     // The generated glue moves bytes in and out of linear memory.
@@ -24,8 +33,18 @@ mod bindings {
 }
 
 use bindings::eryx::disk::device;
-use bindings::eryx::guest_fs::clock;
-use bindings::exports::eryx::guest_fs::filesystem as wit;
+use bindings::exports::eryx::guest_fs::mount;
+use bindings::exports::wasi::filesystem::types::{
+    self as fst, Advice, DescriptorBorrow, DescriptorFlags, DescriptorStat, DescriptorType,
+    DirectoryEntry, ErrorCode, Filesize, MetadataHashValue, NewTimestamp, OpenFlags, PathFlags,
+};
+use bindings::wasi::clocks::wall_clock::{self, Datetime};
+use bindings::wasi::io::streams::{InputStream, OutputStream};
+
+/// Most bytes one `read` returns.
+const READ_MAX: u64 = 1 << 20;
+/// Directory entries fetched at once.
+const LIST_PAGE: usize = 256;
 
 /// The disk this guest was given.
 struct Device;
@@ -68,191 +87,495 @@ impl Chunks for Device {
 
 /// The mounted filesystem. One per instance.
 static MOUNTED: Mutex<Option<Fs<Device>>> = Mutex::new(None);
+/// Whether `mount` was called: an instance mounts once, so that a
+/// descriptor from one mount can never reach into another.
+static STARTED: AtomicBool = AtomicBool::new(false);
+/// Whether the mount is read-only, for the error a change gets.
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
 
 /// Run `f` on the mounted filesystem.
-fn with<T>(f: impl FnOnce(&mut Fs<Device>) -> Result<T, Errno>) -> Result<T, wit::Errno> {
+fn with<T>(f: impl FnOnce(&mut Fs<Device>) -> Result<T, Errno>) -> Result<T, ErrorCode> {
     // A panic aborts the instance, so the lock is never left poisoned.
     let mut mounted = MOUNTED.lock().unwrap_or_else(|e| e.into_inner());
-    let fs = mounted.as_mut().ok_or(wit::Errno::NotMounted)?;
+    let fs = mounted.as_mut().ok_or(ErrorCode::BadDescriptor)?;
     f(fs).map_err(errno)
 }
 
-fn errno(e: Errno) -> wit::Errno {
+/// Run `f` on the mounted filesystem, for the host: its errors in words.
+fn with_mounted<T>(f: impl FnOnce(&mut Fs<Device>) -> Result<T, Errno>) -> Result<T, String> {
+    let mut mounted = MOUNTED.lock().unwrap_or_else(|e| e.into_inner());
+    let fs = mounted.as_mut().ok_or("the filesystem is not mounted")?;
+    f(fs).map_err(|e| e.to_string())
+}
+
+fn errno(e: Errno) -> ErrorCode {
     match e {
-        Errno::NotFound => wit::Errno::NotFound,
-        Errno::Exists => wit::Errno::Exists,
-        Errno::NotDirectory => wit::Errno::NotDirectory,
-        Errno::IsDirectory => wit::Errno::IsDirectory,
-        Errno::NotEmpty => wit::Errno::NotEmpty,
-        Errno::Invalid => wit::Errno::Invalid,
-        Errno::NotPermitted => wit::Errno::NotPermitted,
-        Errno::NameTooLong => wit::Errno::NameTooLong,
-        Errno::Loop => wit::Errno::Loop,
-        Errno::NoSpace => wit::Errno::NoSpace,
-        Errno::TooBig => wit::Errno::TooBig,
-        Errno::ReadOnly => wit::Errno::ReadOnly,
-        Errno::Io => wit::Errno::Io,
-        Errno::NotFormatted => wit::Errno::NotFormatted,
-        Errno::BadDisk => wit::Errno::UnknownFormat,
+        Errno::NotFound => ErrorCode::NoEntry,
+        Errno::Exists => ErrorCode::Exist,
+        Errno::NotDirectory => ErrorCode::NotDirectory,
+        Errno::IsDirectory => ErrorCode::IsDirectory,
+        Errno::NotEmpty => ErrorCode::NotEmpty,
+        Errno::Invalid => ErrorCode::Invalid,
+        Errno::NotPermitted => ErrorCode::NotPermitted,
+        Errno::NameTooLong => ErrorCode::NameTooLong,
+        Errno::Loop => ErrorCode::Loop,
+        Errno::NoSpace => ErrorCode::InsufficientSpace,
+        Errno::TooBig => ErrorCode::FileTooLarge,
+        Errno::ReadOnly => ErrorCode::ReadOnly,
+        Errno::Io | Errno::NotFormatted | Errno::BadDisk => ErrorCode::Io,
     }
 }
 
-fn attr(a: eryx_diskfs::Attr) -> wit::Attr {
-    wit::Attr {
-        node: a.ino,
-        kind: match a.kind {
-            Kind::File => wit::Kind::File,
-            Kind::Directory => wit::Kind::Directory,
-            Kind::Symlink => wit::Kind::Symlink,
-        },
-        mode: a.mode,
-        links: a.links,
+/// What a change through a descriptor without the right to it gets.
+fn denied() -> ErrorCode {
+    if READ_ONLY.load(Ordering::Relaxed) {
+        ErrorCode::ReadOnly
+    } else {
+        ErrorCode::NotPermitted
+    }
+}
+
+fn now_ns() -> u64 {
+    let t = wall_clock::now();
+    t.seconds
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::from(t.nanoseconds))
+}
+
+fn datetime(ns: u64) -> Datetime {
+    Datetime {
+        seconds: ns / 1_000_000_000,
+        nanoseconds: (ns % 1_000_000_000) as u32,
+    }
+}
+
+fn time(t: NewTimestamp) -> Option<u64> {
+    match t {
+        NewTimestamp::NoChange => None,
+        NewTimestamp::Now => Some(now_ns()),
+        NewTimestamp::Timestamp(d) => Some(
+            d.seconds
+                .saturating_mul(1_000_000_000)
+                .saturating_add(u64::from(d.nanoseconds)),
+        ),
+    }
+}
+
+fn dtype(kind: Kind) -> DescriptorType {
+    match kind {
+        Kind::File => DescriptorType::RegularFile,
+        Kind::Directory => DescriptorType::Directory,
+        Kind::Symlink => DescriptorType::SymbolicLink,
+    }
+}
+
+fn stat_of(a: &Attr) -> DescriptorStat {
+    DescriptorStat {
+        type_: dtype(a.kind),
+        link_count: u64::from(a.links),
         size: a.size,
-        accessed: a.accessed,
-        modified: a.modified,
-        changed: a.changed,
-        created: a.created,
+        data_access_timestamp: Some(datetime(a.accessed)),
+        data_modification_timestamp: Some(datetime(a.modified)),
+        status_change_timestamp: Some(datetime(a.changed)),
     }
 }
 
-/// Bytes the disk holds as text for the host. A name that isn't UTF-8
-/// can't have come through this interface; one that got there another way is
-/// shown with its bad bytes replaced.
+/// With the inode number, the time it was made tells a file from one that
+/// later took its number.
+fn hash_of(a: &Attr) -> MetadataHashValue {
+    MetadataHashValue {
+        lower: a.ino,
+        upper: a.created,
+    }
+}
+
+fn follow(flags: PathFlags) -> bool {
+    flags.contains(PathFlags::SYMLINK_FOLLOW)
+}
+
+/// Bytes the disk holds as text. A name that isn't UTF-8 can't have come in
+/// through `wasi:filesystem`; one that got there another way is shown with
+/// its bad bytes replaced.
 fn text(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
+/// An open file or directory: an inode, never a path.
+struct Desc {
+    ino: Ino,
+    kind: Kind,
+    flags: DescriptorFlags,
+}
+
+impl Drop for Desc {
+    fn drop(&mut self) {
+        if self.kind == Kind::File {
+            // Once unmounted, there is nothing left to release.
+            let _ = with(|fs| fs.release(self.ino));
+        }
+    }
+}
+
+impl Desc {
+    fn dir(&self) -> Result<(), ErrorCode> {
+        match self.kind {
+            Kind::Directory => Ok(()),
+            _ => Err(ErrorCode::NotDirectory),
+        }
+    }
+
+    /// A directory whose entries this descriptor may change.
+    fn mutable_dir(&self) -> Result<(), ErrorCode> {
+        self.dir()?;
+        if self.flags.contains(DescriptorFlags::MUTATE_DIRECTORY) {
+            Ok(())
+        } else {
+            Err(denied())
+        }
+    }
+
+    /// A file this descriptor has `flag` for.
+    fn file(&self, flag: DescriptorFlags) -> Result<(), ErrorCode> {
+        match self.kind {
+            Kind::File if self.flags.contains(flag) => Ok(()),
+            Kind::File => Err(ErrorCode::BadDescriptor),
+            Kind::Directory => Err(ErrorCode::IsDirectory),
+            Kind::Symlink => Err(ErrorCode::BadDescriptor),
+        }
+    }
+
+    /// May change what this descriptor is: its contents or its times.
+    fn changeable(&self) -> Result<(), ErrorCode> {
+        match self.kind {
+            Kind::Directory => self.mutable_dir(),
+            _ => self.file(DescriptorFlags::WRITE),
+        }
+    }
+}
+
+/// A directory's entries, fetched a page at a time as they are read.
+struct DirStream {
+    ino: Ino,
+    listing: RefCell<Listing>,
+}
+
+#[derive(Default)]
+struct Listing {
+    /// The last name fetched: the next page starts after it.
+    after: Option<Vec<u8>>,
+    ready: VecDeque<DirectoryEntry>,
+    done: bool,
+}
+
+impl fst::GuestDirectoryEntryStream for DirStream {
+    fn read_directory_entry(&self) -> Result<Option<DirectoryEntry>, ErrorCode> {
+        let mut listing = self.listing.borrow_mut();
+        if listing.ready.is_empty() && !listing.done {
+            let page = with(|fs| fs.list(self.ino, b"", listing.after.as_deref(), LIST_PAGE))?;
+            listing.done = page.len() < LIST_PAGE;
+            listing.after = page.last().map(|entry| entry.name.clone());
+            listing
+                .ready
+                .extend(page.into_iter().map(|entry| DirectoryEntry {
+                    type_: dtype(entry.attr.kind),
+                    name: text(entry.name),
+                }));
+        }
+        Ok(listing.ready.pop_front())
+    }
+}
+
+impl fst::GuestDescriptor for Desc {
+    // The host makes streams over `read`, `write` and the plugin's `append`.
+    fn read_via_stream(&self, _offset: Filesize) -> Result<InputStream, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    fn write_via_stream(&self, _offset: Filesize) -> Result<OutputStream, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    fn append_via_stream(&self) -> Result<OutputStream, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    fn advise(
+        &self,
+        _offset: Filesize,
+        _length: Filesize,
+        _advice: Advice,
+    ) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    fn sync_data(&self) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    fn get_flags(&self) -> Result<DescriptorFlags, ErrorCode> {
+        Ok(self.flags)
+    }
+
+    fn get_type(&self) -> Result<DescriptorType, ErrorCode> {
+        Ok(dtype(self.kind))
+    }
+
+    fn set_size(&self, size: Filesize) -> Result<(), ErrorCode> {
+        self.file(DescriptorFlags::WRITE)?;
+        with(|fs| fs.set_size(self.ino, b"", size))
+    }
+
+    fn set_times(&self, accessed: NewTimestamp, modified: NewTimestamp) -> Result<(), ErrorCode> {
+        self.changeable()?;
+        with(|fs| fs.set_times(self.ino, b"", false, time(accessed), time(modified)))
+    }
+
+    fn read(&self, length: Filesize, offset: Filesize) -> Result<(Vec<u8>, bool), ErrorCode> {
+        self.file(DescriptorFlags::READ)?;
+        let len = length.min(READ_MAX) as usize;
+        let data = with(|fs| fs.read(self.ino, b"", offset, len))?;
+        let end = data.len() < len;
+        Ok((data, end))
+    }
+
+    fn write(&self, buffer: Vec<u8>, offset: Filesize) -> Result<Filesize, ErrorCode> {
+        self.file(DescriptorFlags::WRITE)?;
+        with(|fs| fs.write(self.ino, b"", offset, &buffer, false)).map(|n| n as u64)
+    }
+
+    fn read_directory(&self) -> Result<fst::DirectoryEntryStream, ErrorCode> {
+        self.dir()?;
+        Ok(fst::DirectoryEntryStream::new(DirStream {
+            ino: self.ino,
+            listing: RefCell::default(),
+        }))
+    }
+
+    fn sync(&self) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    fn create_directory_at(&self, path: String) -> Result<(), ErrorCode> {
+        self.mutable_dir()?;
+        with(|fs| fs.mkdir(self.ino, path.as_bytes(), 0o755)).map(drop)
+    }
+
+    fn stat(&self) -> Result<DescriptorStat, ErrorCode> {
+        with(|fs| fs.stat(self.ino, b"", false)).map(|a| stat_of(&a))
+    }
+
+    fn stat_at(&self, path_flags: PathFlags, path: String) -> Result<DescriptorStat, ErrorCode> {
+        self.dir()?;
+        with(|fs| fs.stat(self.ino, path.as_bytes(), follow(path_flags))).map(|a| stat_of(&a))
+    }
+
+    fn set_times_at(
+        &self,
+        path_flags: PathFlags,
+        path: String,
+        accessed: NewTimestamp,
+        modified: NewTimestamp,
+    ) -> Result<(), ErrorCode> {
+        self.mutable_dir()?;
+        let (accessed, modified) = (time(accessed), time(modified));
+        with(|fs| {
+            fs.set_times(
+                self.ino,
+                path.as_bytes(),
+                follow(path_flags),
+                accessed,
+                modified,
+            )
+        })
+    }
+
+    fn link_at(
+        &self,
+        old_path_flags: PathFlags,
+        old_path: String,
+        new_descriptor: DescriptorBorrow<'_>,
+        new_path: String,
+    ) -> Result<(), ErrorCode> {
+        self.mutable_dir()?;
+        let to = new_descriptor.get::<Desc>();
+        to.mutable_dir()?;
+        with(|fs| {
+            let old = old_path.as_bytes();
+            fs.link(
+                self.ino,
+                old,
+                follow(old_path_flags),
+                to.ino,
+                new_path.as_bytes(),
+            )
+        })
+    }
+
+    fn open_at(
+        &self,
+        path_flags: PathFlags,
+        path: String,
+        open_flags: OpenFlags,
+        flags: DescriptorFlags,
+    ) -> Result<fst::Descriptor, ErrorCode> {
+        self.dir()?;
+        // A descriptor gives out no more than it has.
+        if open_flags.intersects(OpenFlags::CREATE | OpenFlags::TRUNCATE)
+            || flags.intersects(DescriptorFlags::WRITE | DescriptorFlags::MUTATE_DIRECTORY)
+        {
+            self.mutable_dir()?;
+        }
+        let path = path.as_bytes();
+        let attr = with(|fs| {
+            if open_flags.contains(OpenFlags::CREATE) {
+                let exclusive = open_flags.contains(OpenFlags::EXCLUSIVE);
+                fs.create(self.ino, path, 0o644, exclusive, false)
+                    .map(|(attr, _)| attr)
+            } else {
+                fs.stat(self.ino, path, follow(path_flags))
+            }
+        })?;
+        match attr.kind {
+            Kind::Symlink => return Err(ErrorCode::Loop),
+            Kind::File if open_flags.contains(OpenFlags::DIRECTORY) => {
+                return Err(ErrorCode::NotDirectory);
+            }
+            Kind::Directory
+                if flags.contains(DescriptorFlags::WRITE)
+                    || open_flags.contains(OpenFlags::TRUNCATE) =>
+            {
+                return Err(ErrorCode::IsDirectory);
+            }
+            Kind::File if open_flags.contains(OpenFlags::TRUNCATE) => {
+                with(|fs| fs.set_size(attr.ino, b"", 0))?;
+            }
+            _ => {}
+        }
+        // A directory may have its entries changed through it if its parent
+        // may, as POSIX has it: `unlinkat` works on a directory opened
+        // read-only.
+        let flags = match attr.kind {
+            Kind::Directory => flags | (self.flags & DescriptorFlags::MUTATE_DIRECTORY),
+            _ => flags,
+        };
+        // An open file outlives its names, until the descriptor is dropped.
+        if attr.kind == Kind::File {
+            with(|fs| {
+                fs.hold(attr.ino);
+                Ok(())
+            })?;
+        }
+        Ok(fst::Descriptor::new(Desc {
+            ino: attr.ino,
+            kind: attr.kind,
+            flags,
+        }))
+    }
+
+    fn readlink_at(&self, path: String) -> Result<String, ErrorCode> {
+        self.dir()?;
+        with(|fs| fs.read_link(self.ino, path.as_bytes())).map(text)
+    }
+
+    fn remove_directory_at(&self, path: String) -> Result<(), ErrorCode> {
+        self.mutable_dir()?;
+        with(|fs| fs.remove_dir(self.ino, path.as_bytes()))
+    }
+
+    fn rename_at(
+        &self,
+        old_path: String,
+        new_descriptor: DescriptorBorrow<'_>,
+        new_path: String,
+    ) -> Result<(), ErrorCode> {
+        self.mutable_dir()?;
+        let to = new_descriptor.get::<Desc>();
+        to.mutable_dir()?;
+        with(|fs| fs.rename(self.ino, old_path.as_bytes(), to.ino, new_path.as_bytes()))
+    }
+
+    fn symlink_at(&self, old_path: String, new_path: String) -> Result<(), ErrorCode> {
+        self.mutable_dir()?;
+        with(|fs| fs.symlink(old_path.as_bytes(), self.ino, new_path.as_bytes())).map(drop)
+    }
+
+    fn unlink_file_at(&self, path: String) -> Result<(), ErrorCode> {
+        self.mutable_dir()?;
+        with(|fs| fs.remove_file(self.ino, path.as_bytes()))
+    }
+
+    fn is_same_object(&self, other: DescriptorBorrow<'_>) -> bool {
+        other.get::<Desc>().ino == self.ino
+    }
+
+    fn metadata_hash(&self) -> Result<MetadataHashValue, ErrorCode> {
+        with(|fs| fs.stat(self.ino, b"", false)).map(|a| hash_of(&a))
+    }
+
+    fn metadata_hash_at(
+        &self,
+        path_flags: PathFlags,
+        path: String,
+    ) -> Result<MetadataHashValue, ErrorCode> {
+        self.dir()?;
+        with(|fs| fs.stat(self.ino, path.as_bytes(), follow(path_flags))).map(|a| hash_of(&a))
+    }
+}
+
 struct Guest;
 
-impl wit::Guest for Guest {
-    fn mount(read_only: bool, format: bool) -> Result<(), wit::Errno> {
-        let mut mounted = MOUNTED.lock().unwrap_or_else(|e| e.into_inner());
-        if mounted.is_some() {
-            return Err(wit::Errno::NotMounted);
+impl fst::Guest for Guest {
+    type Descriptor = Desc;
+    type DirectoryEntryStream = DirStream;
+
+    fn filesystem_error_code(_err: &bindings::wasi::io::error::Error) -> Option<ErrorCode> {
+        // The guest makes no streams, so no stream error is its.
+        None
+    }
+}
+
+impl mount::Guest for Guest {
+    fn mount(read_only: bool, format: bool) -> Result<fst::Descriptor, String> {
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return Err("the filesystem was mounted already".to_string());
         }
         let options = Options {
             read_only,
             format,
             ..Options::default()
         };
-        *mounted = Some(Fs::mount(Device, options, clock::now).map_err(errno)?);
-        Ok(())
+        let fs = Fs::mount(Device, options, now_ns).map_err(|e| e.to_string())?;
+        READ_ONLY.store(read_only, Ordering::Relaxed);
+        *MOUNTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(fs);
+        let mut flags = DescriptorFlags::READ;
+        if !read_only {
+            flags |= DescriptorFlags::MUTATE_DIRECTORY;
+        }
+        Ok(fst::Descriptor::new(Desc {
+            ino: ROOT,
+            kind: Kind::Directory,
+            flags,
+        }))
     }
 
-    fn stat(base: Ino, path: String, follow: bool) -> Result<wit::Attr, wit::Errno> {
-        with(|fs| fs.stat(base, path.as_bytes(), follow)).map(attr)
+    fn unmount() -> Result<(), String> {
+        let fs = MOUNTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or("the filesystem is not mounted")?;
+        fs.unmount().map(drop).map_err(|e| e.to_string())
     }
 
-    fn read(base: Ino, path: String, offset: u64, len: u32) -> Result<Vec<u8>, wit::Errno> {
-        with(|fs| fs.read(base, path.as_bytes(), offset, len as usize))
+    fn append(file: DescriptorBorrow<'_>, data: Vec<u8>) -> Result<u64, ErrorCode> {
+        let file = file.get::<Desc>();
+        file.file(DescriptorFlags::WRITE)?;
+        with(|fs| fs.append(file.ino, b"", &data, false))
     }
 
-    fn write(
-        base: Ino,
-        path: String,
-        offset: u64,
-        data: Vec<u8>,
-        create: bool,
-    ) -> Result<u32, wit::Errno> {
-        with(|fs| fs.write(base, path.as_bytes(), offset, &data, create)).map(|n| n as u32)
-    }
-
-    fn append(base: Ino, path: String, data: Vec<u8>, create: bool) -> Result<u64, wit::Errno> {
-        with(|fs| fs.append(base, path.as_bytes(), &data, create))
-    }
-
-    fn create(
-        base: Ino,
-        path: String,
-        mode: u32,
-        exclusive: bool,
-        truncate: bool,
-    ) -> Result<(wit::Attr, bool), wit::Errno> {
-        with(|fs| fs.create(base, path.as_bytes(), mode, exclusive, truncate))
-            .map(|(a, made)| (attr(a), made))
-    }
-
-    fn replace(base: Ino, path: String, room: u64) -> Result<(), wit::Errno> {
-        with(|fs| fs.replace(base, path.as_bytes(), room))
-    }
-
-    fn set_size(base: Ino, path: String, size: u64) -> Result<(), wit::Errno> {
-        with(|fs| fs.set_size(base, path.as_bytes(), size))
-    }
-
-    fn set_times(
-        base: Ino,
-        path: String,
-        follow: bool,
-        accessed: Option<u64>,
-        modified: Option<u64>,
-    ) -> Result<(), wit::Errno> {
-        with(|fs| fs.set_times(base, path.as_bytes(), follow, accessed, modified))
-    }
-
-    fn set_mode(base: Ino, path: String, mode: u32) -> Result<(), wit::Errno> {
-        with(|fs| fs.set_mode(base, path.as_bytes(), mode))
-    }
-
-    fn make_directory(base: Ino, path: String, mode: u32) -> Result<wit::Attr, wit::Errno> {
-        with(|fs| fs.mkdir(base, path.as_bytes(), mode)).map(attr)
-    }
-
-    fn make_symlink(target: String, base: Ino, path: String) -> Result<wit::Attr, wit::Errno> {
-        with(|fs| fs.symlink(target.as_bytes(), base, path.as_bytes())).map(attr)
-    }
-
-    fn read_symlink(base: Ino, path: String) -> Result<String, wit::Errno> {
-        with(|fs| fs.read_link(base, path.as_bytes())).map(text)
-    }
-
-    fn link(
-        base: Ino,
-        path: String,
-        follow: bool,
-        to_base: Ino,
-        to_path: String,
-    ) -> Result<(), wit::Errno> {
-        with(|fs| fs.link(base, path.as_bytes(), follow, to_base, to_path.as_bytes()))
-    }
-
-    fn remove_file(base: Ino, path: String) -> Result<(), wit::Errno> {
-        with(|fs| fs.remove_file(base, path.as_bytes()))
-    }
-
-    fn remove_directory(base: Ino, path: String) -> Result<(), wit::Errno> {
-        with(|fs| fs.remove_dir(base, path.as_bytes()))
-    }
-
-    fn rename(base: Ino, path: String, to_base: Ino, to_path: String) -> Result<(), wit::Errno> {
-        with(|fs| fs.rename(base, path.as_bytes(), to_base, to_path.as_bytes()))
-    }
-
-    fn entries(
-        base: Ino,
-        path: String,
-        after: Option<String>,
-        limit: u32,
-    ) -> Result<Vec<wit::Entry>, wit::Errno> {
-        let after = after.as_ref().map(String::as_bytes);
-        with(|fs| fs.list(base, path.as_bytes(), after, limit as usize)).map(|entries| {
-            entries
-                .into_iter()
-                .map(|e| wit::Entry {
-                    name: text(e.name),
-                    attr: attr(e.attr),
-                })
-                .collect()
-        })
-    }
-
-    fn sync() -> Result<(), wit::Errno> {
-        with(Fs::sync)
-    }
-
-    fn get_usage() -> Result<wit::Usage, wit::Errno> {
+    fn get_usage() -> Result<mount::Usage, String> {
         // The interface counts in bytes; this filesystem, in chunks.
-        with(Fs::usage).map(|u| wit::Usage {
+        with_mounted(Fs::usage).map(|u| mount::Usage {
             total_bytes: u.chunks.saturating_mul(u.chunk_bytes),
             free_bytes: u.free_chunks.saturating_mul(u.chunk_bytes),
             meta_bytes: u.meta_chunks.saturating_mul(u.chunk_bytes),
@@ -262,8 +585,8 @@ impl wit::Guest for Guest {
         })
     }
 
-    fn check(data: bool) -> Result<Vec<String>, wit::Errno> {
-        with(|fs| fs.check(data))
+    fn check(data: bool) -> Result<Vec<String>, String> {
+        with_mounted(|fs| fs.check(data))
     }
 }
 

@@ -936,18 +936,13 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             })
             .transpose()?;
         let volumes = mounts.as_deref().map(crate::mounts::Mounts::volumes);
-        // The disks' URL requests share the stream too. `check` let no
-        // disk through on a server that doesn't serve them.
+        // `check` let no disk through on a server that doesn't serve them.
         let mut run_disks = match &self.disks {
-            Some(service) if !disk_specs.is_empty() => Some(crate::disks::Disks::new(
-                disk_specs,
-                Arc::clone(service),
-                server_tx.downgrade(),
-                inbound_closed.clone(),
-            )),
+            Some(service) if !disk_specs.is_empty() => {
+                Some(crate::disks::Disks::new(disk_specs, Arc::clone(service)))
+            }
             _ => None,
         };
-        let disk_urls = run_disks.as_ref().map(crate::disks::Disks::urls);
         // The client still sees the declared names: the wrapper strips the
         // namespace before a call reaches it.
         let cbs = if callback_namespace.is_empty() {
@@ -1029,15 +1024,6 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                         match &mounts_dispatch {
                             Some(mounts) => mounts.reply(resp),
                             None => tracing::debug!("fs_response for a request without mounts"),
-                        }
-                    } else if let Some(client_message::Message::DiskUrlResponse(resp)) =
-                        msg.message
-                    {
-                        match &disk_urls {
-                            Some(urls) => urls.reply(resp),
-                            None => tracing::debug!(
-                                "disk_url_response for a request without disks"
-                            ),
                         }
                     } else if let Some(client_message::Message::CallbackResponse(resp)) =
                         msg.message

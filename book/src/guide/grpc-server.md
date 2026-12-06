@@ -76,7 +76,6 @@ Every flag also has an environment variable, so the server is easy to configure 
 | `--max-disk-memory-bytes` | `ERYX_MAX_DISK_MEMORY_BYTES` | `536870912` (512 MiB) | Most host memory the filesystem of one mounted disk may use, on top of the execution's own memory. Its caches hold up to 112 MiB, and a clone of 25,000 files took 71 MiB; one that needs more than it may have stops, and the run's changes to that disk are lost. |
 | `--disk-stage-bytes` | `ERYX_DISK_STAGE_BYTES` | `67108864` (64 MiB) | Most host memory one mounted disk holds of what the code wrote before the oldest of it is stored. |
 | `--disk-timeout-ms` | `ERYX_DISK_TIMEOUT_MS` | `300000` | Longest a request's disks may take to open before its code starts, and to store their changes after it finishes: each on top of the execution timeout. |
-| `--disk-sign-timeout-ms` | `ERYX_DISK_SIGN_TIMEOUT_MS` | `30000` | Longest a client may take to answer a `DiskUrlRequest` before whatever needed the URLs fails. |
 | `--disk-cache-dir` | `ERYX_DISK_CACHE_DIR` | *(none)* | Directory to keep disks' chunks in between runs, for requests that give a `cache_key`. It holds tenants' file data (compressed, not encrypted), kept apart by key, and can be deleted at any time. Without it nothing of a disk stays on the server once its run ends. |
 | `--disk-cache-bytes` | `ERYX_DISK_CACHE_BYTES` | `4294967296` (4 GiB) | Most bytes `--disk-cache-dir` may hold, all disks together; the least recently used chunks go first. |
 | `--disk-store-dir` | `ERYX_DISK_STORE_DIR` | *(none)* | Directory to keep disks themselves in, for requests whose disk has a `server` store. For a server that runs alone; without it such requests are refused. |
@@ -183,7 +182,7 @@ service Eryx {
 }
 ```
 
-It is **bidirectional streaming**. A `ClientMessage` is an `ExecuteRequest`, a `CallbackResponse`, an `FsResponse` or a `DiskUrlResponse`; a `ServerMessage` is a `CallbackRequest`, `OutputEvent`, `TraceEvent`, `FsRequest`, `DiskUrlRequest` or `ExecuteResult`. The protocol for one execution is:
+It is **bidirectional streaming**. A `ClientMessage` is an `ExecuteRequest`, a `CallbackResponse` or an `FsResponse`; a `ServerMessage` is a `CallbackRequest`, `OutputEvent`, `TraceEvent`, `FsRequest` or `ExecuteResult`. The protocol for one execution is:
 
 1. The client sends an **`ExecuteRequest`** as the first message. This is the only `ExecuteRequest` on the stream — it configures the entire run.
 2. As the script runs, the server streams **`OutputEvent`** messages (stdout/stderr chunks) and, when `enable_tracing` is set, **`TraceEvent`** messages.
@@ -191,7 +190,7 @@ It is **bidirectional streaming**. A `ClientMessage` is an `ExecuteRequest`, a `
 4. The client handles the callback and replies with a **`CallbackResponse`** echoing the same `request_id`. Multiple callbacks can be in flight at once (e.g. from `asyncio.gather`), so responses are matched by `request_id`, not by order.
 5. When execution finishes, the server sends a single **`ExecuteResult`** and closes the stream.
 
-With [mounts](#mounts), the server also sends **`FsRequest`** messages as the code uses them, and the client answers each with an **`FsResponse`** carrying its `op_id`. With [disks](#disks) whose URLs the client signs, it sends **`DiskUrlRequest`** messages from before the code starts until just before the result, each answered with a **`DiskUrlResponse`**.
+With [mounts](#mounts), the server also sends **`FsRequest`** messages as the code uses them, and the client answers each with an **`FsResponse`** carrying its `op_id`.
 
 If the client disconnects, the server cancels the in-flight execution, including CPU-bound code, and returns the sandbox to the pool promptly instead of waiting for timeouts. A client may instead half-close its side of the stream (e.g. grpc-go's `CloseSend()`) and keep reading: execution then runs to completion, but any callback the script awaits after that fails immediately, since no response can arrive, and so does anything that needs the client to answer for a mount or sign a disk's URLs.
 
@@ -324,13 +323,13 @@ Each path comes once, with its strongest use (`path` is relative to `mount`, as 
 
 ### Disks
 
-A mount is a view of the client's files for one run. A disk is a directory of the code's own, which the next run finds as this one left it: a home for an agent, a checkout that stays cloned. `disks: [{path: "/mnt/work", signed_urls: {}}]` makes one; the result's `disks[0].root` names what the run left, and `disks: [{path: "/mnt/work", root: <that root>, signed_urls: {}}]` opens it again.
+A mount is a view of the client's files for one run. A disk is a directory of the code's own, which the next run finds as this one left it: a home for an agent, a checkout that stays cloned. `disks: [{path: "/mnt/work", s3: {...}}]` makes one; the result's `disks[0].root` names what the run left, and `disks: [{path: "/mnt/work", root: <that root>, s3: {...}}]` opens it again.
 
-The server keeps a disk as numbered chunks of bytes (1 MiB by default), each an object in a store, named by the SHA-256 of its bytes. It fetches and stores chunks without reading them. The filesystem that makes files of them runs in the sandbox, as a guest of its own beside the code's, so no path or file name from a disk ever reaches the server: everything the server handles is the client's (a mount path, a root, where the objects are) or a hash it computed itself. A version of a disk is the list of its chunks' hashes, stored as objects too, and its `root` is the 32-byte hash that names that list. [`docs/disks.md`](https://github.com/eryx-org/eryx/blob/main/docs/disks.md) has the design.
+The server keeps a disk as numbered chunks of bytes (1 MiB by default), each an object in a store, named by the SHA-256 of its bytes. It fetches and stores chunks without reading them. The filesystem that makes files of them runs in the sandbox, as a guest of its own beside the code's, and the code's descriptors on a disk are routed to the filesystem's own, so no path or file name from a disk ever reaches the server: everything the server handles is the client's (a mount path, a root, where the objects are) or a hash it computed itself. A version of a disk is the list of its chunks' hashes, stored as objects too, and its `root` is the 32-byte hash that names that list. [`docs/disks.md`](https://github.com/eryx-org/eryx/blob/main/docs/disks.md) has the design.
 
 A run opens one version and may leave another:
 
-- Files are fetched as the code reads them: opening a disk fetches its list of chunks, not its files. A [shallow clone of a 25,000-file repository](https://github.com/eryx-org/eryx/blob/main/docs/disks.md#what-was-measured) is some 360 objects, and a run that reads three files fetches a handful.
+- Files are fetched as the code reads them: opening a disk fetches its list of chunks, not its files. The [working tree of an 85,000-file repository](https://github.com/eryx-org/eryx/blob/main/docs/disks.md#what-was-measured) is some 1,000 objects, and a run that reads three files fetches a handful.
 - What the code changes is stored as new objects. Objects are written once and never changed, so the version the run opened stays whole, and versions share what they have in common.
 - Once the code finishes, the server stores the new version and reports it in `ExecuteResult.disks`, one `DiskResult` for each disk, in the request's order:
 
@@ -349,81 +348,39 @@ Which root is a disk's current one is the client's to record. Two runs that open
 - A disk's path follows the rules of a mount's: under a [`--mount-root`](#running-the-server), and not at, inside or around a mount or another disk.
 - A new disk (no `root`) has `size_bytes` of room, 64 GiB by default: the most it can ever hold. It can't be resized, and room it doesn't use costs nothing, so leave plenty. `chunk_bytes` sets its chunk size (64 KiB to 4 MiB, 1 MiB by default); a disk has at most 1,048,576 chunks.
 - Each disk is stored on its own. With several in a request, one can fail while another has a new root: the run has failed, and which roots to keep is the client's call.
-- A mounted disk costs the server memory beside the code's own: its filesystem (71 MiB for the clone above, at most `--max-disk-memory-bytes`), up to `--disk-stage-bytes` of what the code wrote and hasn't been stored yet, and up to 32 chunks each on their way from and to the store.
-- Files, directories, renames, appends, truncation, sparse files and modification times work as in a local filesystem, for the code and for the shell's commands: `git clone`, `grep -r` and a build all run in one. Symbolic and hard links don't yet; making one fails, as on a mount, and git falls back by itself (`core.symlinks=false`).
+- A mounted disk costs the server memory beside the code's own: its filesystem (at most `--max-disk-memory-bytes`), up to `--disk-stage-bytes` of what the code wrote and hasn't been stored yet, and up to 32 chunks each on their way from and to the store.
+- Files, directories, renames, appends, truncation, sparse files, modification times, and symbolic and hard links work as in a local filesystem, for the code and for the shell's commands: `git clone`, `grep -r`, a build and a `pnpm install` with pnpm's defaults all run in one. The server resolves no path on a disk. A link can't lead from one disk to another (`EXDEV`) or out of a disk (`EPERM`), and a disk's absolute links lead where they did wherever it is mounted next.
 - Like mounts, disks work for every language, aren't saved with `persist_state`, and aren't recorded in a [callback journal](#callback-replay).
 - With a `cache_key`, a server started with `--disk-cache-dir` keeps the disk's chunks in that directory, and a later run with the same key reads them there. Runs with different keys share nothing in the cache, so use one per tenant or per disk. Without a key, or without the directory, every run fetches what it reads from the store.
 
-A disk's objects are in one of three places, set by the `store` each `Disk` names.
-
-#### Signed URLs
-
-With `signed_urls`, the client keeps the store's credentials and the server never has them. When the server needs objects it sends a `DiskUrlRequest`: a `method` (`METHOD_GET` or `METHOD_PUT`) and up to 256 `objects`, each a 32-byte `hash` and, for a `PUT`, its `size`. The client answers with a `DiskUrlResponse` carrying the request's `op_id` and one URL for each object, in order, with any `headers` the request must carry. The server then makes the requests itself. Anything that takes requests authorized by their URL works: S3 presigned URLs, and their equivalents elsewhere.
-
-An S3 presigned URL authorizes one method on one key, so there is no single URL that gives a part of a bucket away. Signing on demand is what does it: **what the client signs is all of the store the server can reach.** To keep a tenant's disk to its own part of a bucket:
-
-- Make each object's key from where that disk's objects are, such as `tenants/12/home/`, and the hash in hex, and sign nothing else. The server names objects only by hash, so there is no key or path for it to get wrong, and nothing it can ask for that lands outside the prefix.
-- Sign each `PUT` for the object's `size` and its hash (`x-amz-checksum-sha256`, the hash in base64), and return the checksum header in `headers`. The store then takes only those bytes under that name, from whoever holds the URL: objects under the prefix are what their names say, and the sizes signed for are what the run can store.
-
-With aws-sdk-go-v2, that is:
-
-```go
-// The answer to one DiskUrlRequest, for the disk kept under prefix.
-func signDiskURLs(ctx context.Context, presign *s3.PresignClient, bucket, prefix string,
-	req *eryxv1.DiskUrlRequest) (*eryxv1.DiskUrlResponse, error) {
-	urls := make([]*eryxv1.DiskUrl, 0, len(req.Objects))
-	for _, object := range req.Objects {
-		if len(object.Hash) != sha256.Size {
-			return nil, errors.New("an object's name is a SHA-256")
-		}
-		key := aws.String(prefix + hex.EncodeToString(object.Hash))
-		var signed *v4.PresignedHTTPRequest
-		var err error
-		switch req.Method {
-		case eryxv1.DiskUrlRequest_METHOD_GET:
-			signed, err = presign.PresignGetObject(ctx,
-				&s3.GetObjectInput{Bucket: &bucket, Key: key},
-				s3.WithPresignExpires(5*time.Minute))
-		case eryxv1.DiskUrlRequest_METHOD_PUT:
-			signed, err = presign.PresignPutObject(ctx, &s3.PutObjectInput{
-				Bucket: &bucket, Key: key,
-				// Signed as headers: the store takes these bytes and no others.
-				ContentLength:  aws.Int64(int64(object.Size)),
-				ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(object.Hash)),
-			}, s3.WithPresignExpires(5*time.Minute))
-		default:
-			return nil, errors.New("unknown method")
-		}
-		if err != nil {
-			return nil, err
-		}
-		url := &eryxv1.DiskUrl{Url: signed.URL}
-		for name, values := range signed.SignedHeader {
-			// The server sends Host and Content-Length itself.
-			if !strings.EqualFold(name, "Host") && !strings.EqualFold(name, "Content-Length") {
-				url.Headers = append(url.Headers, &eryxv1.HttpHeader{Name: name, Value: values[0]})
-			}
-		}
-		urls = append(urls, url)
-	}
-	return &eryxv1.DiskUrlResponse{
-		OpId:   req.OpId,
-		Result: &eryxv1.DiskUrlResponse_Urls{Urls: &eryxv1.DiskUrls{Urls: urls}},
-	}, nil
-}
-```
-
-- Requests come in batches, not one per file: as the disk opens, as the code reads what the server doesn't have (the chunks that follow a miss are fetched with it), as it writes more than `--disk-stage-bytes`, and when its changes are stored. The clone above took 12 of them, and grepping it on a server that had none of it, two dozen. Signing is arithmetic, so answering costs the client no request to the store.
-- Answer until the `ExecuteResult` arrives, and don't half-close the stream before it: the changes are stored after the code finishes. An answer that takes longer than `--disk-sign-timeout-ms` counts as a refusal.
-- Answering with `error` refuses: a read fails in the code with an `OSError` (EIO), and a refused `PUT` means the run's changes can't be stored, which fails the run.
-- A URL is used at once, for one request and its retries (three tries on a `429`, a `5xx` or a failed connection; redirects aren't followed), so five minutes of validity is plenty. The server never logs a URL or quotes one in an error.
-- What the store returns is checked against the hash it was asked for before anything uses it, so a store that loses or alters an object fails the read; it can't change what the code sees.
+A disk's objects are in one of two places, set by the `store` each `Disk` names.
 
 #### S3 credentials
 
-With `s3`, the client sends credentials (`endpoint`, `region`, `bucket`, `prefix`, `access_key_id`, `secret_access_key`, an optional `session_token`, and `path_style` for stores other than AWS's), and the server signs its own requests: nothing is asked of the client during the run. An object's key is `prefix` followed by its hash in hex.
+With `s3`, the client sends credentials (`endpoint`, `region`, `bucket`, `prefix`, `access_key_id`, `secret_access_key`, an optional `session_token`, and `path_style` for stores other than AWS's), and the server signs its own requests: nothing is asked of the client during the run. An object's key is `prefix` followed by its hash in hex. There is no presigned URL for a prefix, only for one object, so credentials are how a part of a bucket is handed over.
 
-The credentials are then all that keeps the server to the disk's part of the bucket, so make them temporary and scope them to the prefix. With AWS, assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else. They travel in the request like [secrets](./secrets.md) do, in plaintext unless the connection has [TLS](#transport-security-tls--mtls). With credentials that can't be scoped, use signed URLs.
+The credentials are then all that keeps the server to the disk's part of the bucket, so make them temporary and scope them to the prefix. With AWS, assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else. Credentials minted for a tenant can serve each of its runs while they last. They travel in the request like [secrets](./secrets.md) do, in plaintext unless the connection has [TLS](#transport-security-tls--mtls).
+
+#### Layers
+
+A disk can be made from a version kept elsewhere: a `layer`, with its own `root`, `store` and `cache_key`. What the layer's version names is read from the layer's store; every other object is the disk's own, and everything a run stores goes to the disk's store. A chunk the layer has is never stored again. This is how many disks start from one prepared version (an installed toolchain, a checkout) without each copying it:
+
+```text
+disks: [{
+  path: "/mnt/work",
+  root: <the layer's root>,                  # the first run opens the layer's version itself
+  s3: {prefix: "tenants/12/work/", ...},     # where this disk's own objects go
+  cache_key: "tenants/12/work",
+  layers: [{root: <the layer's root>, s3: {prefix: "shared/", ...}, cache_key: "shared"}],
+}]
+```
+
+The result's `root` is a version of the disk's own, which holds only what changed; open it next time with the same `layers`. A version made from a layer needs it: opened without it, what the version has of the layer is missing, and reading it fails as a store that lost it does.
+
+- A layer is only read. Its credentials need `s3:GetObject` and nothing more.
+- Its `cache_key` keeps its chunks in the server's cache apart from the disk's. Disks of many tenants made from one layer can share one key for it: what they read of it is the same, and what each of them writes is under its own key.
+- A disk can have up to four layers. An object is read from the first one whose version names it, so a layer that was itself made from another comes after it.
+- A new disk (no `root`) can't have layers: open the layer's own root, as above.
 
 #### A store on the server
 
@@ -593,7 +550,7 @@ This matters for [secrets](./secrets.md): a `SecretConfig.value` is transmitted 
 
   | Metric | Type | Labels | What |
   |--------|------|--------|------|
-  | `eryx_disk_opens_total` | counter | `store`: `signed_urls`, `s3`, `server`; `result`: `ok`, `error` | Disks opened before a run's code started, and those that couldn't be. |
+  | `eryx_disk_opens_total` | counter | `store`: `s3`, `server`; `result`: `ok`, `error` | Disks opened before a run's code started, and those that couldn't be. |
   | `eryx_disk_open_duration_seconds` | histogram | | How long a request's disks took to open and mount, all together. |
   | `eryx_disk_store_duration_seconds` | histogram | | How long a request's disks took to store their changes after the code finished. |
   | `eryx_disk_store_failures_total` | counter | `store` | Disks whose changes couldn't be stored, which fails their run. |
@@ -601,8 +558,7 @@ This matters for [secrets](./secrets.md): a `SecretConfig.value` is transmitted 
   | `eryx_disk_object_bytes_total` | counter | `store`; `op`: `get`, `put` | Their bytes. |
   | `eryx_disk_cache_hits_total` | counter | | Chunks read from `--disk-cache-dir` instead of a store. |
   | `eryx_disk_fs_memory_bytes` | histogram | | The most memory a mounted disk's filesystem had, which `--max-disk-memory-bytes` limits. |
-  | `eryx_disk_url_request_duration_seconds` | histogram | `method`: `get`, `put` | A `DiskUrlRequest`'s round trip, from sending it to the client's answer. |
-- **Tracing** — the server reads the W3C `traceparent`/`tracestate` headers from incoming gRPC metadata, so its spans become children of the caller's trace. When a callback is dispatched, `CallbackRequest.trace_context` carries a `traceparent` so the client can link its callback-handling spans back to the server-side span. An `execute` span whose execution fails (anything but success or suspension) has error status, with the `failure_kind` as its description. Each `FsRequest` has a server-side `fs_request` span (with its `op`, and the failure as `error`; error status if the request itself failed rather than the client answering, e.g., not found), and its `trace_context` carries that span's `traceparent` the same way. So does each `DiskUrlRequest`, whose span is `disk_url_request`.
+- **Tracing** — the server reads the W3C `traceparent`/`tracestate` headers from incoming gRPC metadata, so its spans become children of the caller's trace. When a callback is dispatched, `CallbackRequest.trace_context` carries a `traceparent` so the client can link its callback-handling spans back to the server-side span. An `execute` span whose execution fails (anything but success or suspension) has error status, with the `failure_kind` as its description. Each `FsRequest` has a server-side `fs_request` span (with its `op`, and the failure as `error`; error status if the request itself failed rather than the client answering, e.g., not found), and its `trace_context` carries that span's `traceparent` the same way.
 
 ## Next Steps
 

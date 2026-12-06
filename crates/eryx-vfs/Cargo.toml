@@ -19,16 +19,12 @@ async-trait.workspace = true
 bitflags = "2"
 bytes.workspace = true
 cap-primitives = "4"
-# A disk's device: what the `disk` feature lets a filesystem guest be
-# kept on.
-# The object stores a filesystem plugin's objects are kept in.
+# A disk's device: what a filesystem guest is kept on.
 eryx-disk.workspace = true
 futures.workspace = true
-hex.workspace = true
 # /dev/urandom.
 rand.workspace = true
 serde = { workspace = true, optional = true }
-sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
@@ -43,13 +39,6 @@ rustix = { workspace = true, features = ["fs", "process"] } #unified
 ## Derive serde `Serialize`/`Deserialize` on the snapshot types, enabling
 ## persistence of an `InMemoryStorage` snapshot to bytes.
 serde = ["dep:serde"]
-## `GuestFsStorage`: a storage whose filesystem runs in the sandbox, as a
-## WebAssembly guest of its own. What the guest keeps its files in is a
-## `GuestFsBacking`.
-guest-fs = []
-## A disk of opaque chunks (`eryx-disk`) as a `GuestFsBacking`: any
-## `eryx_disk::Device` is one.
-disk = ["guest-fs"]
 
 # The repo's feature-combinations CI runs `cargo check-all-features -- -p eryx`,
 # which pins `-p eryx` while enumerating every workspace crate's features —
@@ -57,7 +46,7 @@ disk = ["guest-fs"]
 # and errors ("package 'eryx' does not contain this feature"). Exclude it from
 # the powerset; it's exercised directly by eryx-vfs's own tests + downstream.
 [package.metadata.cargo-all-features]
-denylist = ["serde", "guest-fs", "disk"]
+denylist = ["serde"]
 
 [dev-dependencies]
 serde_json.workspace = true
@@ -65,14 +54,6 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 # tests/disk.rs makes a component of the filesystem guest it builds.
 wit-component.workspace = true
-
-[[test]]
-name = "disk"
-required-features = ["disk"]
-
-[[example]]
-name = "disk_tree"
-required-features = ["disk"]
 
 [lints]
 workspace = true

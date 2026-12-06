@@ -59,11 +59,6 @@ pub struct DirEntry {
 /// effect that the rerun would duplicate (for example an append applied
 /// twice), and must not keep holding any resource such as a lock.
 ///
-/// A storage that can't promise that, because an operation does its work
-/// somewhere a dropped future doesn't reach, says so with
-/// [`runs_to_completion`](Self::runs_to_completion). The streams then keep
-/// an operation's future and poll it to its end instead.
-///
 /// Operations run on the sandbox's async fiber, which leaves host code about
 /// 512 KiB of stack. Implementations must not recurse deeply or put large
 /// buffers on the stack: overflowing the fiber aborts the whole process.
@@ -77,21 +72,6 @@ pub trait VfsStorage: Send + Sync {
     /// reach [`InMemoryStorage::snapshot`].
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         None
-    }
-
-    /// Whether an operation, once polled, runs to its end even if its
-    /// future is dropped: one that hands its work to a task of its own, for
-    /// example.
-    ///
-    /// Running such an operation again would do it twice, so the file
-    /// streams keep its future and poll that until it is done, where for
-    /// other storages they drop it and start over. A future of such a
-    /// storage that is left unpolled must hold up nothing else.
-    ///
-    /// The default is `false`, the contract described on the trait. A
-    /// storage wrapping another forwards it.
-    fn runs_to_completion(&self) -> bool {
-        false
     }
 
     /// Read file contents.
@@ -245,10 +225,6 @@ impl std::fmt::Debug for ArcStorage {
 
 #[async_trait]
 impl VfsStorage for ArcStorage {
-    fn runs_to_completion(&self) -> bool {
-        self.0.runs_to_completion()
-    }
-
     async fn read(&self, path: &str) -> VfsResult<Vec<u8>> {
         self.0.read(path).await
     }

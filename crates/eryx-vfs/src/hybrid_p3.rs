@@ -441,8 +441,8 @@ impl<U, S: VfsStorage + Clone + 'static> types::HostDescriptorWithStore<U> for H
         a: Resource<HybridDescriptor>,
         b: Resource<HybridDescriptor>,
     ) -> wasmtime::Result<bool> {
-        if let Some(same) = store.with(|mut s| s.get().plugin_same_object(&a, &b))? {
-            // A plugin that can't answer hasn't shown them to be the same.
+        if let Some(same) = store.with(|mut s| s.get().guest_fs_same_object(&a, &b))? {
+            // A guest that can't answer hasn't shown them to be the same.
             return Ok(same.await.unwrap_or(false));
         }
         store.with(|mut s| s.get().is_same_object_now(&a, &b))

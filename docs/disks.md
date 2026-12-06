@@ -2,27 +2,29 @@
 
 Status: experimental. The gRPC server serves disks
 (`ExecuteRequest.disks`; the [server guide](../book/src/guide/grpc-server.md#disks)
-is the place to start for a client). From Rust a disk is used through
-`eryx-vfs` (feature `disk`) and mounted as a storage volume; `eryx`'s
-builders and the Python and JavaScript bindings don't have them yet.
+is the place to start for a client). From Rust a disk is mounted through
+`eryx-vfs`'s `GuestFsMount`, as a volume (`VolumeMount::guest_fs`); the
+Python and JavaScript bindings don't have them yet.
 
 ## Words
 
 Three things, each with a word of its own:
 
 - A **volume** is what eryx mounts into a sandbox at a path
-  (`VolumeMount`): a host directory, or a storage. That is what the word
-  already meant, and it means nothing else here.
+  (`VolumeMount`): a host directory, a storage, or a filesystem guest's
+  mount. That is what the word already meant, and it means nothing else
+  here.
 - A **disk** is a numbered array of chunks that outlives a run, kept in an
   object store, with versions. It holds nothing a host could serve as
   files.
-- A **filesystem guest** is a WebAssembly component that makes files of
-  whatever it is kept in, and that the host serves as a storage. The one
-  here is kept on a disk; the storage would serve one kept in anything.
+- A **filesystem guest** is a WebAssembly component that makes files of a
+  disk and exports them as `wasi:filesystem`, the interface the sandbox's
+  program uses. The sandbox's descriptors on its mount are routed to the
+  guest's own.
 
-So a disk reaches a sandbox in three steps: a filesystem guest is started
-on it, served as a storage (`GuestFsStorage`), and mounted as a volume
-(`VolumeMount::storage`).
+So a disk reaches a sandbox in two steps: a filesystem guest is started on
+it (`GuestFsMount::mount`), and mounted as a volume
+(`VolumeMount::guest_fs`).
 
 ## What it is for
 
@@ -56,27 +58,29 @@ and an edit uploads a few chunks.
 
 | Crate | Where it runs | What it is |
 | --- | --- | --- |
-| `eryx-disk` | host | A disk: chunks by index, kept in an object store under their hash. Versions, a local cache, read-ahead, S3 access. No Wasmtime, no paths. |
+| `eryx-disk` | host | A disk: chunks by index, kept in an object store under their hash. Versions, versions made from another store's (layers), a local cache, read-ahead, S3 access. No Wasmtime, no paths. |
 | `eryx-diskfs` | sandbox | The filesystem kept on a disk. Plain Rust, no `unsafe`; tested natively. |
-| `eryx-guest-fs` | sandbox | `eryx-diskfs` as a component that imports a disk and a clock and exports the filesystem. |
-| `eryx-vfs` (feature `guest-fs`) | host | `GuestFsStorage`: runs a filesystem guest under Wasmtime and serves it as a `VfsStorage`. It knows nothing of chunks: what the guest keeps its files in is a `GuestFsBacking`. |
-| `eryx-vfs` (feature `disk`) | host | A disk's `Device` as a `GuestFsBacking`: the guest's `eryx:disk/device` import. |
-| `eryx-server` (`disks.rs`) | host | Disks for a request: opened before its code runs, stored after, with their objects behind URLs the client signs, in S3, or in a directory of the server's. |
+| `eryx-guest-fs` | sandbox | `eryx-diskfs` as a component that imports a disk and a clock and exports `wasi:filesystem`. |
+| `eryx-vfs` | host | `GuestFsMount`: runs a filesystem guest under Wasmtime on a `Device`, and has the hybrid VFS route a mount's descriptors to the guest's. It passes the sandbox's paths on unread, and knows nothing of chunks. |
+| `eryx-server` (`disks.rs`) | host | Disks for a request: opened before its code runs, stored after, with their objects in S3 or in a directory of the server's, and layers in stores of their own. |
 
 ```text
  the sandbox's program          the filesystem guest            the host
        |  wasi:filesystem              |                           |
-       +----> HybridVfsCtx ---path---> | paths, inodes, layout     |
-              GuestFsStorage           | ---- get/put(index) ----> | eryx-disk: chunks by index,
+       +---> HybridVfsCtx ---------->  | descriptors, paths,       |
+             routes the descriptor,    | inodes, links, layout     |
+             passes the path unread    | ---- get/put(index) ----> | eryx-disk: chunks by index,
                                        |                           | stored under their hash
 ```
 
 The interfaces are two packages, as the two halves are two things. What a
 filesystem guest is, whatever it is kept in, is
 [`eryx:guest-fs`](../crates/eryx-vfs/wit-guest-fs/guest-fs.wit): it exports
-`filesystem` and may import `clock`. What a disk is to a guest is
-[`eryx:disk`](../crates/eryx-vfs/wit-disk/disk.wit): `device`, chunks
-by index. `eryx-guest-fs` is the guest that puts the first on the second.
+`wasi:filesystem/types` and `mount` (mount once, unmount, how full it is,
+a check of it), and imports the wall clock and `wasi:io`. What a disk is to
+a guest is [`eryx:disk`](../crates/eryx-vfs/wit-disk/disk.wit): `device`,
+chunks by index. `eryx-guest-fs` is the guest that puts the first on the
+second.
 
 ## Over gRPC
 
@@ -90,48 +94,56 @@ names each disk's new root, which the client keeps for the next run. The
 
 A client with many tenants keeps their disks side by side in one bucket,
 and wants a run to reach its own disk's objects and no others. What it
-can hand the server for that depends on what the store can express:
+hands the server for that:
 
 | | What the server holds | What it can reach | What it costs |
 | --- | --- | --- | --- |
-| **Signed URLs** (`signed_urls`) | URLs for the objects it asked for, each good for one request for a few minutes | Exactly the objects the client signed for | A round trip to the client for each batch of objects: 12 for a clone of 25,000 files |
-| **Scoped credentials** (`s3`) | Temporary credentials | Whatever their policy allows: the disk's prefix, if the client scoped them | A call to the store's token service for each run or tenant, and a role to assume |
+| **Scoped credentials** (`s3`) | Temporary credentials | Whatever their policy allows: the disk's prefix, if the client scoped them | A call to the store's token service for each tenant, reused while they last, and a role to assume |
 | **The server's directory** (`server`) | The objects | Its own directory | Storage that outlives the server |
 
 **One URL can't do it.** An S3 presigned URL is a signature over one method
 and one key: there is no presigned prefix, and a URL signed for `tenant-1/`
 opens nothing under it. (A POST policy can cover a prefix, but only for
-uploads.) Access to a part of a bucket is delegated either object by object
-or with credentials whose policy names the prefix.
+uploads.) Access to a part of a bucket is delegated object by object, which
+costs a round trip to the client for every batch of objects a run fetches
+or stores, or with credentials whose policy names the prefix. The server
+takes credentials: a run costs the client nothing while it goes.
 
-**Signed URLs are the default to reach for.** The server asks for a batch of
-objects by hash; the client puts its own prefix in front of each and signs.
-The server never learns a key it could vary: there is nothing in its request
-but hashes. It needs no role or token service, and works with any store that
-takes a signed URL. It also lets the client decide more than where: an
-object to store comes with its size and is named by its SHA-256, so a
-client that signs for both (S3: the `Content-Length` and
-`x-amz-checksum-sha256` headers) has the store itself refuse any other
-bytes under that name, and knows the most a run can add. Even a server that
-was taken over could then put nothing in the bucket but objects that are
-what their names say, under that one prefix, up to the sizes signed for.
-
-**Credentials cost nothing during the run**, and the store enforces the
-prefix. The server holds them for as long as they live, and the store can't
-check that an object is what its name says: a server that was taken over
-could overwrite that tenant's objects. What it reads back is still checked
-against the hash, so the result is a disk that fails to read, not one
-that reads wrong.
+**The store enforces the prefix.** The server holds the credentials for as
+long as they live, and the store can't check that an object is what its
+name says: a server that was taken over could overwrite that tenant's
+objects. What it reads back is still checked against the hash, so the
+result is a disk that fails to read, not one that reads wrong.
 
 Either way the client keeps the pointer: which root is a disk's current
 one, and whether to move it.
+
+### A disk made from another
+
+A disk can start as a copy of a version in another store without that
+version's objects being copied: the version is a **layer** of the disk
+(`Disk.layers`). One version every tenant's disk starts from, a template or
+a toolchain, is kept once in a store of its own, and each tenant's disk
+stores only what its runs changed.
+
+- An object a layer's version names is read from that layer's store, with
+  that layer's cache. Every other object is the disk's own, and so is
+  everything a run stores. A chunk a layer has is never stored again.
+- To make such a disk, open the layer's root itself as the disk's root,
+  with the layer. Open every later version with the same layers: what it
+  has of them is nowhere else. An object is read from the first layer whose
+  version names it, so a layer made from another comes after it.
+- A layer is only read. Credentials for one need `s3:GetObject` on its
+  prefix and nothing else, and every tenant can be given the same ones, and
+  the same `cache_key`: what they read of it is the same.
 
 ## Using it from Rust
 
 ```rust
 use std::sync::Arc;
-use eryx_vfs::{GuestFs, GuestFsOptions, GuestFsStorage};
+use eryx::vfs::{GuestFs, GuestFsMount, GuestFsOptions};
 use eryx_disk::{DirObjects, Geometry, Disk, DiskOptions};
+use tokio::sync::Mutex;
 
 // Once per process: the filesystem guest, from `mise run build-fs-guest`.
 let fs = GuestFs::new(&std::fs::read("crates/eryx-runtime/disk-fs.wasm")?)?;
@@ -147,19 +159,21 @@ let disk = match current_root {
         DiskOptions::default(),
     ),
 };
+let disk = Arc::new(Mutex::new(disk));
 let options = GuestFsOptions { format: current_root.is_none(), ..Default::default() };
-let storage = Arc::new(GuestFsStorage::mount(&fs, disk, "/workspace", options).await?);
+let mount = GuestFsMount::mount(&fs, disk.clone(), options).await?;
 
 let sandbox = eryx::Sandbox::embedded()
-    .with_volume(eryx::VolumeMount::storage("/workspace", storage.clone()))
+    .with_volume(eryx::VolumeMount::guest_fs("/workspace", mount.clone()))
     .build()?;
 sandbox.execute("open('/workspace/notes.md', 'a').write('hello\n')").await?;
 drop(sandbox);
 
-// Land what the run left. `root` is `None` if nothing changed.
-let unmounted = storage.unmount().await?;
-unmounted.synced?;
-let outcome = unmounted.backing.finish().await?;
+// Store what the run left, and land it. `root` is `None` if nothing changed.
+mount.unmount().await?.synced?;
+drop(mount);
+let disk = Arc::into_inner(disk).expect("the mount has let go of it").into_inner();
+let outcome = disk.finish().await?;
 if let Some(root) = outcome.root {
     // Compare-and-swap `current_root` (outcome.base -> root) wherever it is kept.
 }
@@ -169,7 +183,8 @@ Which root is a disk's current one is the caller's to record, and to
 compare and swap: this is where a database row or a pointer object goes.
 `Outcome::hot` is the list of chunk indexes the run read first; passed as
 `DiskOptions::hot` to the next run, they are fetched in one round as the
-disk opens.
+disk opens. `DiskOptions::layers` are [the versions a disk is made
+from](#a-disk-made-from-another).
 
 ## The disk (`eryx-disk`)
 
@@ -194,14 +209,17 @@ disk opens.
   makes no version. `Outcome::failure` says what the store first refused or
   failed at, which the sandbox was only told as a failed call.
 
+- **Layers** (`DiskOptions::layers`, each a `Layer`: a store, a root and
+  a cache) are versions in other stores the disk was made from. An object
+  a layer's version names is read from that layer; every write is the
+  disk's own, and an upload of a chunk a layer has is skipped. See [a disk
+  made from another](#a-disk-made-from-another).
+
 Objects are reached as `MemoryObjects`, `DirObjects` (a directory), or
 `HttpObjects`: plain `GET` and `PUT` of URLs that carry their own
-authorization. Two things hand out such URLs through one trait, `UrlSigner`:
-
-- the caller, signing a batch at a time with credentials it keeps to itself
-  (S3 calls these presigned URLs);
-- `S3Signer`, which signs them here (AWS Signature Version 4) from
-  credentials the caller sent. Scope those to the disk's prefix.
+authorization, from a `UrlSigner`. `S3Signer` is one: it signs each request
+here (AWS Signature Version 4) from credentials the caller sent. Scope
+those to the disk's prefix.
 
 A disk asks for a batch's URLs once (`ObjectStore::prepare`), before it
 fetches or stores the batch, and not at all for what its cache holds. An
@@ -216,12 +234,9 @@ once more.
 signer of the AWS SDK for Rust. What is ours is where an object is (the
 URL its key makes) and which headers a request for it carries.
 
-The store over signed URLs is ours, and not `object_store` or an S3 client,
-because of the first signer: a server that is only ever handed URLs holds
-no credentials and can reach nothing that was not signed for it, and
-neither of those can work from URLs alone. With that store in place,
-credentials are one more way to get the same URLs, so both paths fetch,
-retry and check an object the same way.
+The store is ours, and not `object_store` or an S3 client: fetching,
+retrying and checking an object against its hash is the same whoever signs,
+and a caller with a signer of its own brings it as a `UrlSigner`.
 
 `Cache` is a directory of objects with a bound, least recently used first
 out. `Cache::scope(key)` is a view of it that finds only what the same key
@@ -277,70 +292,70 @@ the kernel are C (lwext4, with GPL-2.0 parts) or young Rust crates. Instead:
 
 It has regular files, directories, symbolic links, hard links, permission
 bits, nanosecond times, sparse files and `rename` that replaces. Paths are
-resolved in the guest: `.`, `..`, links. A change that turns out to be none
-(`mkdir` of a directory that exists, a file opened with `O_CREAT` that is
-there) writes nothing, so that two runs which only do that are not in each
-other's way.
+resolved in the guest: `.`, `..`, links. A disk is its own namespace: a
+link's target that starts with `/` is taken from the disk's root, and the
+root is its own parent. A file that is open when its last name goes
+(`Fs::hold`) is kept, with no name, until it is closed as often as it was
+opened (`Fs::release`), as on any POSIX filesystem; one still open when the
+disk unmounts is in no version. A change that turns out to be none (`mkdir`
+of a directory that exists, a file opened with `O_CREAT` that is there)
+writes nothing, so that two runs which only do that are not in each other's
+way.
 
 `sync` commits the database, closes it, writes what changed and flushes the
-disk. Nothing is ordered or journalled: the disk makes it atomic.
+disk; `unmount` does it once, at the end of a run. Nothing is ordered or
+journalled: the disk makes it atomic.
 `Fs::check` verifies everything that must hold of a filesystem (names lead
 to inodes of the kind they say, link counts, directories know their parent,
 extents lie in packs, the packs' counts of live bytes add up).
 
-## The storage (`eryx_vfs::GuestFsStorage`)
+## The mount (`eryx_vfs::GuestFsMount`)
 
-`GuestFsStorage` implements `VfsStorage` by calling a filesystem guest. The
-mount point is taken off the front of a path and the rest is passed on as a
-string. It is the same for any guest that exports `eryx:guest-fs/filesystem`,
-and knows nothing of chunks or disks.
+`GuestFs::new` compiles a filesystem guest: a component that exports
+`wasi:filesystem/types` and `eryx:guest-fs/mount`, and imports nothing but
+its disk (`eryx:disk/device`), the wall clock and `wasi:io`, for the streams
+its files are read and written through. One that imports more is refused
+there: it is offered nothing else, no more of WASI and no host directory.
+`GuestFsMount::mount` starts one on any `eryx_disk::Device` (a `Disk`, a
+`MemoryDevice`, one of the caller's) and mounts it once;
+`VolumeMount::guest_fs` (or `HybridVfsCtx::add_guest_fs_preopen`) puts it at
+a path in a sandbox.
 
-- What the guest keeps its files in is its **backing** (`GuestFsBacking`):
-  the host's side of the guest's other imports. A backing defines them in
-  the guest's linker, and gets itself back when the filesystem is
-  unmounted. Any `eryx_disk::Device` is one (feature `disk`), offering
-  `eryx:disk/device`; a filesystem kept in something else brings its own.
-- The guest is offered the time and what its backing defines, and nothing
-  else: no WASI and no host directory. One that imports more is not
-  started. `GuestFs::runs_on` checks that before there is anything to
-  mount, as the server does when it starts.
-- It gets a memory limit and a time limit for each call. A guest that traps
-  or runs out of time is not called again: every operation after that fails,
-  and the backing still has every state synced before.
-- Operations run one at a time, in the order they began. One that has begun
-  is finished whatever becomes of its caller: where it was first polled if
-  it can finish there, and otherwise on a task of its own. So a caller that
-  goes away (a sandbox that is stopped) or leaves its operation unpolled (a
-  stream, between a write and the next time its program looks) holds up no
-  other. A storage like this can't be asked to start an operation twice,
-  which the file streams did for storages whose operations leave nothing
-  behind when dropped; `VfsStorage::runs_to_completion` tells them to keep
-  the operation and poll it instead.
-- Errors name the kind of failure and never the path.
-
-### What the host still does with a path
-
-`GuestFsStorage` sits under the hybrid VFS, which still handles the sandbox's
-paths for it as for every storage: it normalizes them (`.` and `..`, by
-text), keeps a descriptor's path, tracks files unlinked while open by path,
-and hashes a path into the inode number the guest sees. None of that names
-anything on the host, and a mistake in it can reach only the same disk. It
-is path code outside the sandbox all the same, and it is why symbolic and
-hard links, which the filesystem has, are not reachable from a program yet:
-the storage interface has no operation for them.
-
-The way to remove it is a descriptor of the guest's: the hybrid VFS holds an
-inode number the guest handed out and forwards each call's path to it
-unread. The guest's interface is made for that (every operation takes a
-directory's inode and a path relative to it).
+- **The sandbox's descriptors on the mount are the guest's.** Each WASI call
+  on one goes to the guest with the guest's handle and the call's path as
+  the program gave it. The host doesn't normalize, keep or hash a path on
+  the mount, or follow a link: it checks only what the hybrid VFS checks on
+  any of its mounts. A path is relative, and one given to the mount's root
+  doesn't climb above it (`EPERM`); the sandbox's absolute paths, and those
+  from its working directory, all come to the root. A link or a rename from
+  one mount to another is `EXDEV`, as from one filesystem to another.
+- **Links are the guest's.** An absolute target is a path in the sandbox, so
+  the guest keeps one inside the mount without the mount point, and
+  `readlink` puts it back: a disk's links lead where they did wherever it
+  is mounted next. One outside the mount, which the guest can't follow, is
+  refused (`EPERM`).
+- **A run's changes land at its end.** A descriptor's `sync` does nothing.
+  `unmount` stores everything as one consistent state, and `abandon` ends
+  the mount storing nothing more; either way the device is the caller's
+  again, and a `Disk` lands the run with `finish`.
+- **Limits.** The guest gets a memory limit and a time limit for each call.
+  A guest that traps or runs out of time is not called again: every call
+  after that fails, and nothing more is stored.
+- **Calls run one at a time, in the order they began.** One that has begun
+  is finished whatever becomes of its caller: a sandbox that is stopped in
+  the middle of one leaves a filesystem that can still be unmounted.
+- Errors the guest answers with reach the program as they are (`EROFS`,
+  `ENOSPC`, `ELOOP`, ...), and never name a path. `usage` and `check` are
+  the filesystem's own account of itself.
 
 ## What was measured
 
 The working tree of a large repository: 84,541 files in 17,389 directories,
-776 MiB, loaded through `GuestFsStorage` with the filesystem guest under
-Wasmtime 51, on a store with 20 ms added to every `GET` and 30 ms to every
-`PUT` (`cargo run --release -p eryx-vfs --features disk --example
-disk_tree`, on an 8-core arm64 VM).
+776 MiB, with the filesystem guest under Wasmtime 51, on a store with 20 ms
+added to every `GET` and 30 ms to every `PUT`, on an 8-core arm64 VM. This
+was measured with the host serving the guest as a path-based storage, before
+the sandbox's descriptors were routed to it; the disk, its store and the
+filesystem are the ones here.
 
 | | Time | Requests to the store |
 | --- | --- | --- |
@@ -358,38 +373,23 @@ disk_tree`, on an 8-core arm64 VM).
 The disk is 1,022 chunks: 246 hold names and inodes, 776 file data. The
 filesystem guest is a 1.3 MiB component and compiles in half a second.
 
-And the whole of it as a client has it: the shipped server binary over gRPC,
-the shell's git (eryx-commands' build of C git) cloning
-`--depth 1 https://github.com/grafana/grafana.git` into a new disk, and a
-second server, with nothing of the disk but its root, grepping the clone.
-The store is LocalStack's S3 on the same machine, checking signatures; the
-client signs every URL, each `PUT` for its bytes
-(`crates/eryx-server/tests/disks_s3.rs`, a release build on the same VM).
-
-| | Time | Requests |
-| --- | --- | --- |
-| `git clone`: 25,570 files, 283 MiB | 11.5 s | 365 PUTs, 135 MiB; 12 requests to the client for URLs |
-| `git status`, `grep -r` and `git grep`, on another server | 13.4 s | 362 GETs, 135 MiB; 23 requests to the client |
-| `git grep` again on that server, with a `cache_key` | | none |
-
-The filesystem guest had 71 MiB of memory at most during the clone. With
-credentials instead of signed URLs, and no `cache_key`, the same grep
-fetched 620 objects: without a cache on the server, what the code reads
-twice is fetched twice.
+pnpm 12 (eryx-recipes' `eryx:pnpm`) installs into a disk with its defaults,
+as on a local one: its store on the disk, each package's files hard links to
+the store's, each dependency a symbolic link into `node_modules/.pnpm`; the
+next run installs again from that store, downloading nothing
+(`crates/eryx/tests/disk_storage.rs`, ignored by default).
 
 ## What is not built
 
-- **Links from a program.** See above: the filesystem has them, the storage
-  interface doesn't.
 - **Giving back the space of overwritten file data.** A pack is freed when
   nothing refers to any of it. One that is partly dead keeps its dead bytes;
-  nothing rewrites it yet. `GuestFsStorage::usage` reports them.
+  nothing rewrites it yet. `GuestFsMount::usage` reports them.
 - **Compacting the database.** Space freed in it is reused, not returned.
 - **Merging two runs that overlapped.** Versions are per disk; a caller
   that loses the compare-and-swap has the run's root and nothing to merge it
   with.
-- **`eryx` builders, Python and JavaScript.** From Rust a disk is mounted
-  as a storage volume, as above; the bindings have none.
+- **Python and JavaScript.** From Rust a disk is mounted as a volume, as
+  above; the bindings have none.
 - **A guest embedded in `eryx`.** The server embeds the filesystem guest
   (its build script, from `mise run build-fs-guest` or
   `ERYX_DISK_FS_WASM`); `GuestFs::new` is handed the component's bytes.
@@ -397,32 +397,43 @@ twice is fetched twice.
   the [manifests](#manifests).
 - **A limit on what a run may store.** A disk's size bounds what a version
   holds, not what a run uploads on the way: code that keeps rewriting more
-  than the server holds in memory stores it each time. A client that signs
-  URLs sees every object's size and can stop signing; with credentials
-  nothing does.
+  than the server holds in memory stores it each time, and nothing outside
+  the server sees it as it goes.
 - **Fetching each object once without a cache.** A server without
   `--disk-cache-dir`, or a disk without a `cache_key`, fetches a chunk
   again each time the filesystem asks for it again.
+- **`..` from a directory below a mount's root** is the guest's to resolve,
+  and the root is its own parent: such a path stays on the disk where the
+  hybrid VFS's other mounts refuse it. And a directory removed while a
+  descriptor has it open reads as gone (`ENOENT`), where POSIX lists it
+  empty.
 
 ## Tests
 
-- `eryx-disk`: the disk against a store that counts, fails or lies; the
-  manifest format byte for byte; S3 signing against AWS's published example;
-  the HTTP store against a server in the test. `tests/s3.rs` (ignored by
-  default) runs against an S3 service that checks signatures.
-  One test makes the same calls with the same lengths and different bytes
-  twice, and requires the host to do exactly the same both times.
-- `eryx-diskfs`: each operation, and the filesystem against a model of one
-  under random operations, with syncs, remounts and runs cut off at their
-  last flush in between (`tests/model.rs`).
-- `eryx-vfs` (`tests/disk.rs`): the storage through the guest; a WASI 0.3
-  program on a disk; programs appending to one file at once; a disk
-  whose storage fails, hangs, or was tampered with.
+- `eryx-disk`: the disk against a store that counts, fails or lies; layers,
+  each with its own store and cache; the manifest format byte for byte; S3
+  signing against AWS's published example; the HTTP store against a server
+  in the test. `tests/s3.rs` (ignored by default) runs against an S3
+  service that checks signatures. One test makes the same calls with the
+  same lengths and different bytes twice, and requires the host to do
+  exactly the same both times.
+- `eryx-diskfs`: each operation, open files outliving their names, and the
+  filesystem against a model of one under random operations, with syncs,
+  remounts and runs cut off at their last flush in between
+  (`tests/model.rs`).
+- `eryx-vfs` (`tests/disk.rs`): a WASI 0.3 program on a mount, its
+  descriptors routed to the guest: files, links as pnpm makes them, paths
+  that would leave the disk, versions, a read-only disk, a full one,
+  programs at once, a program stopped in the middle of a call; a device of
+  the test's own, and one that fails, hangs, or was tampered with.
 - `eryx` (`tests/disk_storage.rs`): Python and the shell with its commands
-  on a disk, across two runs; git cloning into one (ignored by default).
+  on a disk, links included, across runs; git cloning into one and pnpm
+  installing into one (ignored by default).
 - `eryx-server` (`tests/disks.rs`): over gRPC, with the test as the client
-  and as an object store that takes only requests signed for it. Each of
-  the three stores, across runs; a client that won't sign, or signs
-  nonsense; a store that fails or hands out other bytes; failed, suspended
-  and timed-out runs; the cache and the hot list; the shipped binary with
-  its flags. `tests/disks_s3.rs` (ignored by default) is the table above.
+  and as an object store that takes only requests signed for it. Each store,
+  across runs; a disk made from a layer; links across runs and mounts; a
+  store that fails or hands out other bytes; failed, suspended and timed-out
+  runs; the cache and the hot list; the shipped binary with its flags.
+  `tests/disks_s3.rs` (ignored by default) clones a repository into a disk
+  in a real S3 service with scoped credentials, and greps it from another
+  server.

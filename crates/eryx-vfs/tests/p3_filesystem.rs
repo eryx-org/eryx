@@ -344,6 +344,47 @@ async fn p3_guest_cannot_write_to_a_read_only_mount() {
     assert!(!storage.exists("/ro/new").await.unwrap());
 }
 
+/// A storage without links refuses to make one, as a filesystem without
+/// them does (`EPERM`), and a hard link from one storage to another is
+/// between two filesystems (`EXDEV`): what a program that can copy instead,
+/// pnpm for one, takes as its cue to. A file there has one name, and is no
+/// link to read (`EINVAL`) or to refuse opening.
+#[tokio::test]
+async fn p3_storage_without_links_refuses_them() {
+    let other = storage(None);
+    let storage = storage(None);
+    let vfs = || {
+        let mut vfs = ctx(&storage);
+        vfs.add_storage_preopen("/other", other.clone(), DirPerms::all(), FilePerms::all());
+        vfs
+    };
+    storage.mkdir("/data").await.unwrap();
+    storage.write("/data/f", b"x").await.unwrap();
+
+    let denied = (1, "error: PermissionDenied".to_string());
+    assert_eq!(run(vfs(), &["symlink", "f", "/data/l"]).await, denied);
+    assert_eq!(run(vfs(), &["link", "/data/f", "/data/g"]).await, denied);
+    assert_eq!(
+        run(vfs(), &["link", "/data/f", "/other/g"]).await,
+        (1, "error: CrossesDevices".into())
+    );
+    assert_eq!(
+        run(vfs(), &["readlink", "/data/f"]).await,
+        (1, "error: InvalidInput".into())
+    );
+    assert_eq!(
+        run(vfs(), &["readlink", "/data/nope"]).await,
+        (1, "error: NotFound".into())
+    );
+    let (code, out) = run(vfs(), &["lstat", "/data/f"]).await;
+    assert!(code == 0 && out.starts_with("file 1 "), "{out}");
+    assert_eq!(run(vfs(), &["nofollow", "/data/f"]).await, (0, "ok".into()));
+    assert_eq!(run(vfs(), &["types", "/data"]).await, (0, "f file".into()));
+    assert!(!storage.exists("/data/l").await.unwrap());
+    assert!(!storage.exists("/data/g").await.unwrap());
+    assert!(!other.exists("/other/g").await.unwrap());
+}
+
 /// Opt-in: run a Go-built `gh` (wasip3) against the VFS. Set ERYX_TEST_GH_WASM
 /// to its component, e.g. from the `CLI components` workflow's gh artifact.
 #[tokio::test]

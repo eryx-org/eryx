@@ -6,5 +6,10 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[dependencies]
+# wasi-libc's symlink, stat and open, which std only has behind an unstable
+# feature on WASI: as pnpm calls them.
+libc = "0.2.191"
+
 # Not part of the eryx workspace: it only builds for wasm32-wasip3.
 [workspace]

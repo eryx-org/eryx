@@ -4,7 +4,7 @@
 //! reading and writing files through the hybrid VFS.
 
 use std::future::Future;
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
@@ -288,22 +288,6 @@ fn try_now<T>(fut: impl Future<Output = T>) -> Option<T> {
     }
 }
 
-/// A storage operation that is kept until it is done, for a storage whose
-/// operations [run to completion](VfsStorage::runs_to_completion): starting
-/// one again would do it twice.
-type Kept<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-
-/// Poll a kept operation once, without waiting for it.
-fn poll_kept<T>(operation: &mut Kept<T>) -> Option<T> {
-    match operation
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    {
-        Poll::Ready(result) => Some(result),
-        Poll::Pending => None,
-    }
-}
-
 /// Wrap a storage error so `filesystem-error-code` can map it back to an
 /// error code (e.g. `ENOSPC` for a full filesystem).
 fn stream_error(err: VfsError) -> StreamError {
@@ -324,8 +308,6 @@ pub struct VfsInputStream<S: VfsStorage + Clone + 'static> {
     /// Result of a read performed by [`Pollable::ready`], returned by the
     /// next read.
     fetched: Option<VfsResult<Vec<u8>>>,
-    /// A read under way in a storage that finishes what it starts.
-    reading: Option<Kept<VfsResult<Vec<u8>>>>,
     /// Whether the stream has been closed.
     closed: bool,
 }
@@ -339,7 +321,6 @@ impl<S: VfsStorage + Clone + 'static> VfsInputStream<S> {
             position: offset,
             wanted: None,
             fetched: None,
-            reading: None,
             closed: false,
         }
     }
@@ -373,16 +354,9 @@ impl<S: VfsStorage + Clone + 'static> Pollable for VfsInputStream<S> {
     async fn ready(&mut self) {
         // Readiness is the outstanding read (if any) finishing; its result is
         // picked up by the next `read`.
-        if self.fetched.is_some() {
-            return;
-        }
-        if let Some(reading) = self.reading.as_mut() {
-            // By reference: dropping this future leaves the read where it is.
-            let result = reading.as_mut().await;
-            self.reading = None;
-            self.wanted = None;
-            self.fetched = Some(result);
-        } else if let Some(size) = self.wanted {
+        if self.fetched.is_none()
+            && let Some(size) = self.wanted
+        {
             let result = self.start_read(size).await;
             self.wanted = None;
             self.fetched = Some(result);
@@ -402,21 +376,7 @@ impl<S: VfsStorage + Clone + 'static> InputStream for VfsInputStream<S> {
         if let Some(result) = self.fetched.take() {
             return self.finish_read(result, size);
         }
-        let result = if self.storage.runs_to_completion() {
-            // One read at a time, kept until it is done.
-            let mut reading = match self.reading.take() {
-                Some(reading) => reading,
-                None => Box::pin(self.start_read(size)),
-            };
-            let result = poll_kept(&mut reading);
-            if result.is_none() {
-                self.reading = Some(reading);
-            }
-            result
-        } else {
-            try_now(self.start_read(size))
-        };
-        match result {
+        match try_now(self.start_read(size)) {
             Some(result) => {
                 self.wanted = None;
                 self.finish_read(result, size)
@@ -436,7 +396,6 @@ impl<S: VfsStorage + Clone + 'static> InputStream for VfsInputStream<S> {
         if size == 0 {
             return Ok(Bytes::new());
         }
-        self.ready().await;
         if let Some(result) = self.fetched.take() {
             return self.finish_read(result, size);
         }
@@ -464,9 +423,6 @@ pub struct VfsOutputStream<S: VfsStorage + Clone + 'static> {
     /// Failure of a write that finished after `write` returned, reported by
     /// the next stream call.
     error: Option<VfsError>,
-    /// The write of `queued` under way in a storage that finishes what it
-    /// starts.
-    writing: Option<Kept<VfsResult<u64>>>,
     /// Whether the stream has been closed.
     closed: bool,
 }
@@ -489,7 +445,6 @@ impl<S: VfsStorage + Clone + 'static> VfsOutputStream<S> {
             position,
             queued: None,
             error: None,
-            writing: None,
             closed: false,
         }
     }
@@ -531,14 +486,7 @@ impl<S: VfsStorage + Clone + 'static> VfsOutputStream<S> {
         if let Some(err) = self.error.take() {
             return Err(stream_error(err));
         }
-        if let Some(writing) = self.writing.as_mut() {
-            let Some(result) = poll_kept(writing) else {
-                return Ok(false);
-            };
-            self.writing = None;
-            self.queued = None;
-            self.finish_write(result)?;
-        } else if let Some(bytes) = self.queued.clone() {
+        if let Some(bytes) = self.queued.clone() {
             let Some(result) = try_now(self.start_write(bytes)) else {
                 return Ok(false);
             };
@@ -547,33 +495,22 @@ impl<S: VfsStorage + Clone + 'static> VfsOutputStream<S> {
         }
         Ok(true)
     }
-
-    /// Record the outcome of a write that finished after `write` returned.
-    fn finish_late(&mut self, result: VfsResult<u64>) {
-        self.queued = None;
-        match result {
-            // As in `finish_write`: appends stay appends.
-            Ok(end) if self.position.is_some() => self.position = Some(end),
-            Ok(_) => {}
-            Err(err) => self.error = Some(err),
-        }
-    }
 }
 
 #[async_trait::async_trait]
 impl<S: VfsStorage + Clone + 'static> Pollable for VfsOutputStream<S> {
     async fn ready(&mut self) {
-        if let Some(writing) = self.writing.as_mut() {
-            // By reference: dropping this future leaves the write where it
-            // is, to be waited for again.
-            let result = writing.as_mut().await;
-            self.writing = None;
-            self.finish_late(result);
-        } else if let Some(bytes) = self.queued.clone() {
-            // `queued` is only cleared once the write is done, so dropping
-            // this future part-way leaves it to be retried.
+        // `queued` is only cleared once the write is done, so dropping this
+        // future part-way leaves it to be retried.
+        if let Some(bytes) = self.queued.clone() {
             let result = self.start_write(bytes).await;
-            self.finish_late(result);
+            self.queued = None;
+            match result {
+                // As in `finish_write`: appends stay appends.
+                Ok(end) if self.position.is_some() => self.position = Some(end),
+                Ok(_) => {}
+                Err(err) => self.error = Some(err),
+            }
         }
     }
 }
@@ -588,18 +525,6 @@ impl<S: VfsStorage + Clone + 'static> OutputStream for VfsOutputStream<S> {
         }
         if bytes.is_empty() {
             return Ok(());
-        }
-        if self.storage.runs_to_completion() {
-            // Started once and kept: starting it again would write twice.
-            let mut writing: Kept<VfsResult<u64>> = Box::pin(self.start_write(bytes.clone()));
-            return match poll_kept(&mut writing) {
-                Some(result) => self.finish_write(result),
-                None => {
-                    self.writing = Some(writing);
-                    self.queued = Some(bytes);
-                    Ok(())
-                }
-            };
         }
         match try_now(self.start_write(bytes.clone())) {
             Some(result) => self.finish_write(result),
@@ -967,194 +892,6 @@ mod tests {
         finishes(stream.ready()).await;
         stream.flush().unwrap();
         assert_eq!(inner.read("/f").await.unwrap(), b"hello");
-    }
-
-    /// A storage that does its work in a task of its own, as a disk's
-    /// does: once polled an operation runs to its end, whoever is waiting,
-    /// and starting it again does it twice.
-    #[derive(Clone)]
-    struct Detached {
-        inner: Arc<InMemoryStorage>,
-        /// Operations wait here until the test lets them through.
-        gate: Arc<tokio::sync::Semaphore>,
-        started: Arc<std::sync::atomic::AtomicUsize>,
-        keeps_futures: bool,
-    }
-
-    impl Detached {
-        fn new(keeps_futures: bool) -> Self {
-            Self {
-                inner: Arc::new(InMemoryStorage::new()),
-                gate: Arc::new(tokio::sync::Semaphore::new(0)),
-                started: Arc::default(),
-                keeps_futures,
-            }
-        }
-
-        fn started(&self) -> usize {
-            self.started.load(std::sync::atomic::Ordering::Relaxed)
-        }
-
-        /// Let `n` operations through.
-        fn open(&self, n: usize) {
-            self.gate.add_permits(n);
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl VfsStorage for Detached {
-        fn runs_to_completion(&self) -> bool {
-            self.keeps_futures
-        }
-
-        async fn read_at(&self, path: &str, offset: u64, len: u64) -> VfsResult<Vec<u8>> {
-            let (this, path) = (self.clone(), path.to_string());
-            self.started
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tokio::spawn(async move {
-                this.gate.acquire().await.unwrap().forget();
-                this.inner.read_at(&path, offset, len).await
-            })
-            .await
-            .unwrap()
-        }
-
-        async fn append(&self, path: &str, data: &[u8]) -> VfsResult<u64> {
-            let (this, path, data) = (self.clone(), path.to_string(), data.to_vec());
-            self.started
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tokio::spawn(async move {
-                this.gate.acquire().await.unwrap().forget();
-                this.inner.append(&path, &data).await
-            })
-            .await
-            .unwrap()
-        }
-
-        async fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> VfsResult<()> {
-            self.inner.write_at(path, offset, data).await
-        }
-
-        async fn read(&self, path: &str) -> VfsResult<Vec<u8>> {
-            self.inner.read(path).await
-        }
-
-        async fn write(&self, path: &str, data: &[u8]) -> VfsResult<()> {
-            self.inner.write(path, data).await
-        }
-
-        async fn set_size(&self, path: &str, size: u64) -> VfsResult<()> {
-            self.inner.set_size(path, size).await
-        }
-
-        async fn delete(&self, path: &str) -> VfsResult<()> {
-            self.inner.delete(path).await
-        }
-
-        async fn exists(&self, path: &str) -> VfsResult<bool> {
-            self.inner.exists(path).await
-        }
-
-        async fn list(&self, path: &str) -> VfsResult<Vec<crate::DirEntry>> {
-            self.inner.list(path).await
-        }
-
-        async fn stat(&self, path: &str) -> VfsResult<crate::Metadata> {
-            self.inner.stat(path).await
-        }
-
-        async fn mkdir(&self, path: &str) -> VfsResult<()> {
-            self.inner.mkdir(path).await
-        }
-
-        async fn rmdir(&self, path: &str) -> VfsResult<()> {
-            self.inner.rmdir(path).await
-        }
-
-        async fn rename(&self, from: &str, to: &str) -> VfsResult<()> {
-            self.inner.rename(from, to).await
-        }
-    }
-
-    /// Poll `fut` once and drop it, as a `poll` of several pollables does to
-    /// the ones that weren't ready first.
-    async fn poll_once_and_drop(fut: impl Future<Output = ()>) {
-        let mut fut = pin!(fut);
-        let poll = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
-        assert!(poll.is_pending());
-        // Give the storage's task a turn, so the operation is under way.
-        tokio::task::yield_now().await;
-    }
-
-    /// A write to a storage that finishes what it starts is started once,
-    /// however often the stream is asked about it or its wait is abandoned.
-    #[tokio::test]
-    async fn a_write_that_runs_to_completion_is_started_once() {
-        let storage = Detached::new(true);
-        let mut stream = VfsOutputStream::append(storage.clone(), "/log".to_string());
-
-        stream.write(Bytes::from_static(b"line\n")).unwrap();
-        assert_eq!(stream.check_write().unwrap(), 0, "still in progress");
-        stream.flush().unwrap();
-        assert_eq!(stream.check_write().unwrap(), 0);
-        poll_once_and_drop(stream.ready()).await;
-        poll_once_and_drop(stream.ready()).await;
-        assert_eq!(storage.started(), 1);
-
-        storage.open(1);
-        finishes(stream.ready()).await;
-        assert!(stream.check_write().unwrap() > 0);
-        assert_eq!(storage.inner.read("/log").await.unwrap(), b"line\n");
-        assert_eq!(storage.started(), 1);
-
-        // The next write is one more, and a failure is reported by the call
-        // after it.
-        storage.open(2);
-        stream.write(Bytes::from_static(b"next\n")).unwrap();
-        finishes(stream.ready()).await;
-        assert_eq!(storage.inner.read("/log").await.unwrap(), b"line\nnext\n");
-        assert_eq!(storage.started(), 2);
-    }
-
-    /// The contract other storages keep: a write whose future was dropped
-    /// did nothing, so it is started again. On a storage that doesn't keep
-    /// it, that writes twice, which is why such a storage says so.
-    #[tokio::test]
-    async fn a_write_that_is_started_again_lands_twice() {
-        let storage = Detached::new(false);
-        let mut stream = VfsOutputStream::append(storage.clone(), "/log".to_string());
-        storage.open(8);
-        stream.write(Bytes::from_static(b"line\n")).unwrap();
-        finishes(stream.ready()).await;
-        tokio::task::yield_now().await;
-        assert_eq!(storage.started(), 2);
-        assert_eq!(storage.inner.read("/log").await.unwrap(), b"line\nline\n");
-    }
-
-    #[tokio::test]
-    async fn a_read_that_runs_to_completion_is_started_once() {
-        let storage = Detached::new(true);
-        storage.inner.write("/f", b"hello world").await.unwrap();
-        let mut stream = VfsInputStream::new(storage.clone(), "/f".to_string(), 0);
-
-        assert!(stream.read(5).unwrap().is_empty(), "not there yet");
-        assert!(stream.read(5).unwrap().is_empty());
-        poll_once_and_drop(stream.ready()).await;
-        assert_eq!(storage.started(), 1);
-
-        storage.open(1);
-        finishes(stream.ready()).await;
-        assert_eq!(&*stream.read(5).unwrap(), b"hello");
-        assert_eq!(storage.started(), 1);
-
-        // The rest in one blocking read, which waits for a read under way.
-        storage.open(2);
-        assert!(stream.read(100).unwrap().is_empty());
-        assert_eq!(
-            &*finishes(stream.blocking_read(100)).await.unwrap(),
-            b" world"
-        );
-        assert_eq!(storage.started(), 2);
     }
 
     /// Same for a read: a parked read must not block a later writer.

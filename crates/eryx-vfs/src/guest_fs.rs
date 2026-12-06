@@ -1,72 +1,95 @@
-//! A filesystem that runs in the sandbox as a guest of its own, served as a
-//! storage: see [`GuestFsStorage`].
+//! A filesystem that runs in the sandbox as a guest of its own, mounted by
+//! routing a mount's descriptors to it: see [`GuestFsMount`].
+//!
+//! A filesystem guest exports plain `wasi:filesystem` and
+//! `eryx:guest-fs/mount` (`wit-guest-fs/guest-fs.wit`), and imports the
+//! wall clock, the `wasi:io` types the filesystem interface refers to, and
+//! the disk it is kept on (`eryx:disk/device`, `wit-disk`), nothing else.
+//! For each descriptor the sandbox holds on the mount, the hybrid VFS keeps
+//! the guest's own descriptor and forwards each call to it. A path goes on as
+//! the sandbox gave it: the host never resolves one, and `.`, `..`, links
+//! and the layout are the guest's business.
+//!
+//! ```text
+//!  the sandbox's program            the host                     the filesystem guest
+//!        |  wasi:filesystem            |                              |
+//!        +---- descriptor, path -----> | the guest's descriptor ----> | paths, inodes, layout
+//!                                      | <------ get/put(index) ----- |
+//!                                      |  the disk: chunks by index,  |
+//!                                      |  stored under their hash     |
+//! ```
+//!
+//! The disk stays the host's ([`eryx_disk::Disk`]): the guest names chunks
+//! by their index and the host decides which object each is, so a guest can
+//! only ever reach the chunks of the version it was given and what it wrote,
+//! and the root of what a run leaves is computed here, from what was stored.
 
-use std::future::Future;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
-use futures::future::BoxFuture;
+use bytes::{Bytes, BytesMut};
+use eryx_disk::{Device, DeviceError};
+use futures::future::{BoxFuture, FutureExt as _};
 use tokio::sync::Mutex;
-use wasmtime::component::{Component, HasSelf, Linker};
+use wasmtime::component::{Component, HasData, HasSelf, Linker, ResourceAny, ResourceTable};
 use wasmtime::{Config, Engine, Store};
+use wasmtime_wasi_io::poll::Pollable;
+use wasmtime_wasi_io::streams::{InputStream, OutputStream, StreamError, StreamResult};
 
 use crate::error::{VfsError, VfsResult};
 use crate::guest_common::{Carried, Memory, stopped};
-use crate::storage::{DirEntry, Metadata, VfsStorage};
+use crate::hybrid::HybridDescriptor;
+use crate::hybrid_bindings::{HybridFsError, HybridFsResult, types as st};
+use crate::hybrid_host::{DirectoryListing, Op};
+use crate::streams::MAX_READ_CHUNK;
 
 mod bindings {
     wasmtime::component::bindgen!({
         path: "wit-guest-fs",
-        world: "guest",
+        world: "eryx:guest-fs/guest-fs",
         imports: { default: async },
         exports: { default: async },
+        with: {
+            "wasi:io/error": wasmtime_wasi_io::bindings::wasi::io::error,
+            "wasi:io/streams": wasmtime_wasi_io::bindings::wasi::io::streams,
+            "wasi:io/poll": wasmtime_wasi_io::bindings::wasi::io::poll,
+        },
     });
 }
 
-use bindings::eryx::guest_fs::clock;
-use bindings::exports::eryx::guest_fs::filesystem::{Attr, Errno, Kind};
+mod disk_bindings {
+    wasmtime::component::bindgen!({
+        path: "wit-disk",
+        world: "on-disk",
+        imports: { default: async },
+    });
+}
 
-/// The interface a filesystem guest exports.
-const FILESYSTEM: &str = "eryx:guest-fs/filesystem@0.1.0";
-/// The filesystem's root directory, as the guest numbers it.
-const ROOT: u64 = 1;
-/// Most bytes passed to or asked of the guest in one call.
-const PIECE: usize = 1 << 20;
-/// Directory entries asked of the guest in one call.
-const PAGE: u32 = 1024;
-/// The longest path a filesystem resolves, in bytes.
-const MAX_PATH: usize = 4096;
+use bindings::exports::eryx::guest_fs::mount as gm;
+use bindings::exports::wasi::filesystem::types as pt;
+use bindings::wasi::clocks::wall_clock;
+use disk_bindings::eryx::disk::device;
+
+/// The interfaces a filesystem guest must export.
+const EXPORTS: [&str; 2] = ["wasi:filesystem/types@0.2.12", "eryx:guest-fs/mount@0.2.0"];
 /// How often a guest that is computing lets other tasks run, and how finely
 /// its time limit is checked.
 const TICK: Duration = Duration::from_millis(10);
+/// Most bytes a write stream buffers before it sends them to the guest,
+/// matching what the other storages' streams advertise through
+/// `check-write`.
+const WRITE_CHUNK: usize = 64 * 1024;
 
-/// What a filesystem guest keeps its files in: the host's side of it.
-///
-/// A filesystem guest is offered the time, and whatever its backing
-/// offers. So the backing decides everything the guest can reach: it gets
-/// no WASI and no host directory unless a backing hands them over, and one
-/// that imports what its backing doesn't offer is not started.
-///
-/// A disk's device is a backing (with the `disk` feature): it offers
-/// `eryx:disk/device`, numbered chunks of bytes the host stores and never
-/// reads. A filesystem kept in something else brings a backing of its own.
-pub trait GuestFsBacking: Send + Sized + 'static {
-    /// Define what a guest on this backing may import. The functions reach
-    /// the backing through [`GuestFsState::backing`].
-    ///
-    /// # Errors
-    ///
-    /// If the linker doesn't take a definition.
-    fn add_to_linker(linker: &mut Linker<GuestFsState<Self>>) -> wasmtime::Result<()>;
-}
+// ============================================================================
+// The guest, compiled
+// ============================================================================
 
-/// The filesystem guest, compiled: shared by every filesystem mounted with
-/// it.
+/// A filesystem guest, compiled: shared by every mount of it.
 #[derive(Clone)]
 pub struct GuestFs {
     engine: Engine,
-    component: Component,
+    pre: bindings::GuestFsPre<GuestFsState>,
 }
 
 impl std::fmt::Debug for GuestFs {
@@ -81,7 +104,9 @@ impl GuestFs {
     ///
     /// # Errors
     ///
-    /// If the bytes are not a component, or it exports no filesystem.
+    /// If the bytes are not a component, it doesn't export `wasi:filesystem`
+    /// and `eryx:guest-fs/mount`, or it imports anything but its disk, the
+    /// wall clock and `wasi:io`.
     pub fn new(component: &[u8]) -> anyhow::Result<Self> {
         let mut config = Config::new();
         // The guest yields at every tick, which is what lets a call that
@@ -90,9 +115,23 @@ impl GuestFs {
         let engine = Engine::new(&config).map_err(anyhow::Error::from)?;
         let component = Component::new(&engine, component).map_err(anyhow::Error::from)?;
         let kind = component.component_type();
-        if !kind.exports(&engine).any(|(name, _)| name == FILESYSTEM) {
-            anyhow::bail!("the component exports no {FILESYSTEM}");
+        for name in EXPORTS {
+            if !kind.exports(&engine).any(|(export, _)| export == name) {
+                anyhow::bail!("the component exports no {name}");
+            }
         }
+        // Nothing else is offered, so a guest that imports anything else
+        // isn't started.
+        let mut linker = Linker::<GuestFsState>::new(&engine);
+        wasmtime_wasi_io::add_to_linker_async(&mut linker).map_err(anyhow::Error::from)?;
+        wall_clock::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(anyhow::Error::from)?;
+        device::add_to_linker::<_, Attached>(&mut linker, |state| Host(&state.device))
+            .map_err(anyhow::Error::from)?;
+        let pre = linker
+            .instantiate_pre(&component)
+            .map_err(anyhow::Error::from)?;
+        let pre = bindings::GuestFsPre::new(pre).map_err(anyhow::Error::from)?;
 
         let weak = engine.weak();
         std::thread::Builder::new()
@@ -105,51 +144,124 @@ impl GuestFs {
                     std::thread::sleep(TICK);
                 }
             })?;
-        Ok(Self { engine, component })
-    }
-
-    /// Check that this guest can be mounted on a backing of type `B`: that
-    /// it imports nothing but the time and what `B` offers. Mounting checks
-    /// the same; this is for finding out before there is anything to mount.
-    ///
-    /// # Errors
-    ///
-    /// If the guest imports something else, which the error names.
-    pub fn runs_on<B: GuestFsBacking>(&self) -> anyhow::Result<()> {
-        let linker = self.linker::<B>().map_err(anyhow::Error::from)?;
-        linker
-            .instantiate_pre(&self.component)
-            .map(drop)
-            .map_err(anyhow::Error::from)
-    }
-
-    /// Everything a guest on a backing of type `B` is offered: the time and
-    /// what `B` defines. Nothing else is, so nothing else can be asked for.
-    fn linker<B: GuestFsBacking>(&self) -> wasmtime::Result<Linker<GuestFsState<B>>> {
-        let mut linker = Linker::new(&self.engine);
-        clock::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
-        B::add_to_linker(&mut linker)?;
-        Ok(linker)
+        Ok(Self { engine, pre })
     }
 }
 
-/// How to mount a filesystem.
+// ============================================================================
+// A guest's store
+// ============================================================================
+
+/// What a filesystem guest keeps its files in, shared with whoever mounted
+/// it: they keep their own handle, typed, and have the device to themselves
+/// again once the mount has ended.
+pub type SharedDevice = Arc<Mutex<dyn Device>>;
+
+/// What a guest's store holds.
+pub(crate) struct GuestFsState {
+    table: ResourceTable,
+    device: SharedDevice,
+    memory: Memory,
+}
+
+impl wasmtime_wasi_io::IoView for GuestFsState {
+    fn table(&mut self) -> &mut ResourceTable {
+        &mut self.table
+    }
+}
+
+impl wall_clock::Host for GuestFsState {
+    async fn now(&mut self) -> wall_clock::Datetime {
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        wall_clock::Datetime {
+            seconds: since.as_secs(),
+            nanoseconds: since.subsec_nanos(),
+        }
+    }
+
+    async fn resolution(&mut self) -> wall_clock::Datetime {
+        wall_clock::Datetime {
+            seconds: 0,
+            nanoseconds: 1,
+        }
+    }
+}
+
+/// The device a guest's calls go to.
+struct Host<'a>(&'a SharedDevice);
+
+/// Says that a guest's calls to its disk are served by a [`Host`].
+struct Attached;
+
+impl HasData for Attached {
+    type Data<'a> = Host<'a>;
+}
+
+fn device_error(e: DeviceError) -> device::Error {
+    match e {
+        DeviceError::OutOfRange => device::Error::OutOfRange,
+        DeviceError::TooLarge => device::Error::TooLarge,
+        DeviceError::ReadOnly => device::Error::ReadOnly,
+        DeviceError::NoSpace => device::Error::NoSpace,
+        DeviceError::Failed => device::Error::Failed,
+    }
+}
+
+// Everything the guest passes here is a number, which the device checks
+// against its geometry, or bytes, which go to the device as they are.
+impl device::Host for Host<'_> {
+    async fn get_geometry(&mut self) -> device::Geometry {
+        let geometry = self.0.lock().await.geometry();
+        device::Geometry {
+            chunk_max: geometry.chunk_max,
+            chunk_count: geometry.chunk_count,
+        }
+    }
+
+    async fn get(&mut self, index: u32) -> Result<Option<Vec<u8>>, device::Error> {
+        let chunk = self.0.lock().await.get(index).await;
+        chunk
+            .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
+            .map_err(device_error)
+    }
+
+    async fn put(&mut self, index: u32, data: Vec<u8>) -> Result<(), device::Error> {
+        let mut device = self.0.lock().await;
+        device
+            .put(index, Bytes::from(data))
+            .await
+            .map_err(device_error)
+    }
+
+    async fn discard(&mut self, first: u32, count: u32) -> Result<(), device::Error> {
+        let mut device = self.0.lock().await;
+        device.discard(first, count).await.map_err(device_error)
+    }
+
+    async fn flush(&mut self) -> Result<(), device::Error> {
+        self.0.lock().await.flush().await.map_err(device_error)
+    }
+}
+
+// ============================================================================
+// A mount
+// ============================================================================
+
+/// How to mount a filesystem guest.
 #[derive(Debug, Clone)]
 pub struct GuestFsOptions {
-    /// Refuse every change. The guest writes nothing to its backing.
+    /// Refuse every change. The guest is told so, descriptors with write
+    /// access are refused here too, and nothing is stored.
     pub read_only: bool,
-    /// Start an empty filesystem if the backing holds none.
+    /// Start an empty filesystem if the disk holds none.
     pub format: bool,
-    /// Most memory the filesystem guest may use. Default 512 MiB.
+    /// Most memory the guest may use. Default 512 MiB.
     pub max_memory: usize,
-    /// Longest one call into the guest may take, storage included. Default
-    /// two minutes.
+    /// Longest one call into the guest may take, the disk included.
+    /// Default two minutes.
     pub call_timeout: Duration,
-    /// Most bytes one `read` or `read_at` returns. What a read returns is
-    /// held in host memory, which `max_memory` doesn't bound, and a file's
-    /// size is whatever the sandbox set it to: a read that would return
-    /// more fails. Default 64 MiB.
-    pub max_read: u64,
 }
 
 impl Default for GuestFsOptions {
@@ -159,123 +271,54 @@ impl Default for GuestFsOptions {
             format: false,
             max_memory: 512 << 20,
             call_timeout: Duration::from_secs(120),
-            max_read: 64 << 20,
         }
     }
 }
 
-/// What a filesystem guest's store holds. Its backing is all of it that a
-/// [`GuestFsBacking`] sees.
-pub struct GuestFsState<B> {
-    backing: B,
-    memory: Memory,
+/// How full a mounted filesystem is, in bytes of its disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestFsUsage {
+    /// All it has to keep things in.
+    pub total_bytes: u64,
+    /// What file data can still be given.
+    pub free_bytes: u64,
+    /// What its own records take: names, inodes, where a file's bytes are.
+    pub meta_bytes: u64,
+    /// File data in use.
+    pub used_bytes: u64,
+    /// File data nothing refers to any more, and not yet free.
+    pub dead_bytes: u64,
+    /// Files, directories and links.
+    pub entries: u64,
 }
 
-impl<B> std::fmt::Debug for GuestFsState<B> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GuestFsState").finish_non_exhaustive()
-    }
-}
+/// What a guest's answer to a call is: its own, a trap, or none in time.
+type Answer<T> = wasmtime::Result<Result<T, pt::ErrorCode>>;
 
-impl<B> GuestFsState<B> {
-    /// What the guest keeps its files in.
-    pub fn backing(&mut self) -> &mut B {
-        &mut self.backing
-    }
-}
-
-impl<B: Send> clock::Host for GuestFsState<B> {
-    async fn now(&mut self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos() as u64)
-    }
-}
-
-/// Why an operation failed, without the path: a path in this storage is the
-/// sandbox's, and the host has no use for it.
-fn error(e: Errno) -> VfsError {
-    let what = "in a guest filesystem".to_string();
-    match e {
-        Errno::NotFound => VfsError::NotFound(what),
-        Errno::Exists => VfsError::AlreadyExists(what),
-        Errno::NotDirectory => VfsError::NotDirectory(what),
-        Errno::IsDirectory => VfsError::NotFile(what),
-        Errno::NotEmpty => VfsError::DirectoryNotEmpty(what),
-        Errno::Invalid | Errno::Loop => VfsError::InvalidPath(what),
-        Errno::NotPermitted => VfsError::PermissionDenied(what),
-        Errno::NameTooLong => VfsError::NameTooLong(what),
-        Errno::NoSpace | Errno::TooBig => {
-            VfsError::QuotaExceeded("the filesystem is full".to_string())
-        }
-        Errno::ReadOnly => VfsError::PermissionDenied("the filesystem is read-only".to_string()),
-        Errno::Io => VfsError::Io("the filesystem failed".to_string()),
-        Errno::NotFormatted => VfsError::Storage("there is no filesystem to mount".to_string()),
-        Errno::UnknownFormat => {
-            VfsError::Storage("what is stored is not this filesystem".to_string())
-        }
-        Errno::NotMounted => VfsError::Storage("the filesystem is not mounted".to_string()),
-    }
-}
-
-fn time(nanos: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_nanos(nanos)
-}
-
-fn nanos(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos().min(u128::from(u64::MAX)) as u64)
-}
-
-fn metadata(attr: &Attr) -> Metadata {
-    Metadata {
-        is_dir: attr.kind == Kind::Directory,
-        size: attr.size,
-        created: time(attr.created),
-        modified: time(attr.modified),
-        accessed: time(attr.accessed),
-    }
-}
-
-/// One running filesystem guest.
-struct Mounted<B: 'static> {
-    store: Store<GuestFsState<B>>,
-    world: bindings::Guest,
+struct Mounted {
+    store: Store<GuestFsState>,
+    world: bindings::GuestFs,
     timeout: Duration,
-    /// Most bytes one read returns.
-    max_read: u64,
     /// The guest trapped or ran out of time: its memory is in no known
     /// state, so it is not called again.
     failed: bool,
 }
 
-/// Make one call into the guest of `$mounted`: `$call` is the call, with
-/// `$fs` the guest's filesystem and `$store` its store.
-macro_rules! call {
-    ($mounted:expr, |$fs:ident, $store:ident| $call:expr) => {{
-        let mounted: &mut Mounted<_> = $mounted;
-        if mounted.failed {
-            Err(stopped())
-        } else {
-            let timeout = mounted.timeout;
-            let answer = {
-                let ($fs, $store) = (mounted.world.eryx_guest_fs_filesystem(), &mut mounted.store);
-                tokio::time::timeout(timeout, $call).await
-            };
-            mounted.answered(answer)
+impl Mounted {
+    async fn call<T, F>(&mut self, call: F) -> VfsResult<T>
+    where
+        F: for<'a> FnOnce(
+            &'a bindings::GuestFs,
+            &'a mut Store<GuestFsState>,
+        ) -> BoxFuture<'a, Answer<T>>,
+    {
+        if self.failed {
+            return Err(stopped());
         }
-    }};
-}
-
-impl<B: GuestFsBacking> Mounted<B> {
-    /// What a call into the guest came back with: its own answer, a trap,
-    /// or nothing in time.
-    fn answered<T>(
-        &mut self,
-        answer: Result<wasmtime::Result<Result<T, Errno>>, tokio::time::error::Elapsed>,
-    ) -> VfsResult<T> {
+        let answer = tokio::time::timeout(self.timeout, call(&self.world, &mut self.store)).await;
         match answer {
-            Ok(Ok(answer)) => answer.map_err(error),
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(code))) => Err(VfsError::Guest(error_code(code))),
             // A trap, or a call cut off part-way: either way the guest is
             // not where it should be.
             Ok(Err(_)) | Err(_) => {
@@ -285,560 +328,1112 @@ impl<B: GuestFsBacking> Mounted<B> {
         }
     }
 
-    async fn stat(&mut self, path: &str) -> VfsResult<Attr> {
-        call!(self, |fs, store| fs.call_stat(store, ROOT, path, true))
-    }
-
-    async fn read_at(&mut self, path: &str, offset: u64, len: u64) -> VfsResult<Vec<u8>> {
-        // A file is as long as the sandbox says, holes and all, and what is
-        // read of it is held here: asked for more than a read may return,
-        // find out first how much there is.
-        if len > self.max_read {
-            let size = self.stat(path).await?.size;
-            if size.saturating_sub(offset).min(len) > self.max_read {
-                return Err(VfsError::Storage(
-                    "the file is too large to read at once".to_string(),
-                ));
+    /// Make one call of the guest's `mount` interface, whose errors are
+    /// words: what it answered, a trap, or none in time.
+    async fn lifecycle<T, F>(&mut self, call: F) -> VfsResult<T>
+    where
+        F: for<'a> FnOnce(
+            &'a gm::Guest,
+            &'a mut Store<GuestFsState>,
+        ) -> BoxFuture<'a, wasmtime::Result<Result<T, String>>>,
+    {
+        if self.failed {
+            return Err(stopped());
+        }
+        let answer = tokio::time::timeout(
+            self.timeout,
+            call(self.world.eryx_guest_fs_mount(), &mut self.store),
+        )
+        .await;
+        match answer {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(why))) => Err(VfsError::Storage(why)),
+            Ok(Err(_)) | Err(_) => {
+                self.failed = true;
+                Err(stopped())
             }
         }
-        let mut out = Vec::new();
-        while (out.len() as u64) < len {
-            let want = (len - out.len() as u64).min(PIECE as u64) as u32;
-            let at = offset.saturating_add(out.len() as u64);
-            let piece = call!(self, |fs, store| fs.call_read(store, ROOT, path, at, want))?;
-            let end = piece.len() < want as usize;
-            out.extend_from_slice(&piece);
-            if end {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    /// Write all of `data` at `offset`, a piece at a time, making the file
-    /// if it isn't there.
-    async fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<()> {
-        if data.is_empty() {
-            // Nothing to write, but the file is made.
-            return self.create(path, false, false).await.map(drop);
-        }
-        let mut done = 0;
-        while done < data.len() {
-            let piece = &data[done..data.len().min(done + PIECE)];
-            let at = offset
-                .checked_add(done as u64)
-                .ok_or_else(|| error(Errno::TooBig))?;
-            let written = call!(self, |fs, store| fs
-                .call_write(store, ROOT, path, at, piece, true))?;
-            if (written as usize) < piece.len() {
-                return Err(error(Errno::NoSpace));
-            }
-            done += written as usize;
-        }
-        Ok(())
-    }
-
-    /// Make a file unless something is there. Returns whether it was made.
-    async fn create(&mut self, path: &str, exclusive: bool, truncate: bool) -> VfsResult<bool> {
-        call!(self, |fs, store| fs
-            .call_create(store, ROOT, path, 0o644, exclusive, truncate))
-        .map(|(_, made)| made)
-    }
-
-    /// Make `data` the file's whole contents: all of it, or the file is
-    /// left as it was. The filesystem needs room for the new contents while
-    /// it still holds the old ones.
-    async fn write(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
-        if data.is_empty() {
-            return self.create(path, false, true).await.map(drop);
-        }
-        // The guest empties the file only once it knows the new contents
-        // fit, and nothing else gets between that and the writes: this is
-        // one job.
-        let room = data.len() as u64;
-        call!(self, |fs, store| fs.call_replace(store, ROOT, path, room))?;
-        self.write_at(path, 0, data).await
-    }
-
-    async fn append(&mut self, path: &str, data: &[u8]) -> VfsResult<u64> {
-        // The first piece finds the end; the rest follows it. Nothing else
-        // runs in between: this is one job.
-        let first = &data[..data.len().min(PIECE)];
-        let end = call!(self, |fs, store| fs
-            .call_append(store, ROOT, path, first, true))?;
-        if data.len() > first.len() {
-            self.write_at(path, end, &data[first.len()..]).await?;
-        }
-        Ok(end + (data.len() - first.len()) as u64)
-    }
-
-    async fn list(&mut self, path: &str) -> VfsResult<Vec<DirEntry>> {
-        let mut out: Vec<DirEntry> = Vec::new();
-        loop {
-            let after = out.last().map(|entry| entry.name.clone());
-            let page = call!(self, |fs, store| fs.call_entries(
-                store,
-                ROOT,
-                path,
-                after.as_deref(),
-                PAGE
-            ))?;
-            let end = page.len() < PAGE as usize;
-            out.extend(page.into_iter().map(|entry| DirEntry {
-                metadata: metadata(&entry.attr),
-                name: entry.name,
-            }));
-            if end {
-                return Ok(out);
-            }
-        }
-    }
-
-    async fn sync(&mut self) -> VfsResult<()> {
-        call!(self, |fs, store| fs.call_sync(store))
     }
 }
 
-/// What is left once a filesystem is unmounted.
-#[derive(Debug)]
-pub struct Unmounted<B> {
-    /// What the filesystem was kept in, for the caller to finish.
-    pub backing: B,
-    /// Whether everything the filesystem held reached its backing as one
-    /// consistent state. If not, the backing still has every state synced
-    /// before.
-    pub synced: VfsResult<()>,
-    /// The most memory the filesystem guest had, in bytes: what
-    /// [`GuestFsOptions::max_memory`] is a limit on.
-    pub memory_peak: usize,
-}
-
-/// A storage whose filesystem runs in the sandbox.
-///
-/// Every other storage in this crate keeps files on the host: in a map keyed
-/// by path, or in a host directory. This one keeps none. The filesystem is a
-/// WebAssembly guest of its own (a [`GuestFs`]), run here under Wasmtime,
-/// and a path that reaches this storage is passed to the guest as it is;
-/// what it means is decided inside the sandbox. What the guest keeps its
-/// files in is its [backing](GuestFsBacking): for `eryx-guest-fs`, a
-/// disk's device, numbered chunks of bytes that the host stores without
-/// reading.
-///
-/// ```text
-///  the sandbox's program          the filesystem guest          the host
-///        |  wasi:filesystem              |                         |
-///        +----> HybridVfsCtx ---path---> | (paths, inodes, layout) |
-///               GuestFsStorage           | --- its backing ------> | a device: chunks by index,
-///                                        |                         | stored under their hash
-/// ```
-///
-/// The guest imports the time and what its backing offers, and nothing
-/// else: no WASI, no host directory. It gets a memory limit and a time
-/// limit for each call, like any other guest. One that traps or runs out
-/// of time is not used again: everything after fails, and what it last
-/// synced is what its backing has.
-///
-/// Operations run one at a time, in the order they began. One that has
-/// begun is finished whatever becomes of its caller: where it was first
-/// polled if it can finish there, and otherwise on a task of its own, so a
-/// caller that leaves it unpolled or goes away holds up no other
-/// operation. See [`VfsStorage::runs_to_completion`].
-///
-/// The files are at their guest paths below `mount_path`, as for any
-/// storage that is mounted: mount it with a volume mount at the same path.
-///
-/// A run's changes have not reached the backing until
-/// [`sync`](Self::sync) or [`unmount`](Self::unmount).
-pub struct GuestFsStorage<B: GuestFsBacking> {
-    mount_path: String,
-    /// The guest: used by one operation at a time, in the order they began.
-    /// Gone once the filesystem is unmounted.
-    mounted: Arc<Mutex<Option<Mounted<B>>>>,
+struct Inner {
+    mounted: Mutex<Option<Mounted>>,
+    /// The guest's root directory.
+    root: ResourceAny,
+    read_only: bool,
     runtime: tokio::runtime::Handle,
 }
 
-impl<B: GuestFsBacking> std::fmt::Debug for GuestFsStorage<B> {
+/// A filesystem a guest serves: one instance of the guest, mounted on a
+/// disk. Mount it in a sandbox with a volume mount; its clones are the same
+/// mount.
+///
+/// Operations run one at a time, in the order they began, and one that has
+/// begun is carried to its end whatever becomes of its caller (where it was
+/// first polled if it finishes there, and otherwise on a task of its own).
+/// A guest that traps or runs out of time is not called again, and what it
+/// had not stored is lost.
+#[derive(Clone)]
+pub struct GuestFsMount {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for GuestFsMount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GuestFsStorage")
-            .field("mount_path", &self.mount_path)
+        f.debug_struct("GuestFsMount")
+            .field("read_only", &self.inner.read_only)
             .finish_non_exhaustive()
     }
 }
 
-impl<B: GuestFsBacking> GuestFsStorage<B> {
-    /// Start a filesystem guest on `backing` and mount its filesystem, to
-    /// be served at `mount_path` in the sandbox.
+/// What a mount left, once unmounted.
+#[derive(Debug)]
+pub struct Unmounted {
+    /// Whether everything the filesystem held reached its disk as one
+    /// consistent state. If not, the disk still has every state flushed
+    /// before.
+    pub synced: VfsResult<()>,
+    /// The most memory the guest had, in bytes: what
+    /// [`GuestFsOptions::max_memory`] is a limit on.
+    pub memory_peak: usize,
+}
+
+impl GuestFsMount {
+    /// Start `fs` on `device` and mount the filesystem it holds. Whoever
+    /// mounts keeps their own handle on `device`, and has it to themselves
+    /// again once the mount has ended ([`unmount`](Self::unmount) or
+    /// [`abandon`](Self::abandon)): with [`eryx_disk::Disk`], that is when
+    /// the run's version is made from what was stored.
     ///
-    /// Must be called within a Tokio runtime: an operation whose caller
-    /// goes away is finished on it.
+    /// Must be called within a Tokio runtime: an operation whose caller goes
+    /// away is finished on it.
     ///
     /// # Errors
     ///
-    /// If the guest can't be started (it imports something its backing
-    /// doesn't offer, say), or the backing holds no filesystem (and
-    /// `options.format` is not set) or one this guest can't mount.
-    pub async fn mount(
+    /// If the guest doesn't start, or can't mount what the disk holds.
+    pub async fn mount<D: Device + 'static>(
         fs: &GuestFs,
-        backing: B,
-        mount_path: impl Into<String>,
+        device: Arc<Mutex<D>>,
         options: GuestFsOptions,
     ) -> VfsResult<Self> {
         let start =
             |e: wasmtime::Error| VfsError::Storage(format!("the filesystem did not start: {e}"));
-        let linker = fs.linker::<B>().map_err(start)?;
-        let memory = Memory {
-            limit: options.max_memory,
-            peak: 0,
+        let state = GuestFsState {
+            table: ResourceTable::new(),
+            device,
+            memory: Memory {
+                limit: options.max_memory,
+                peak: 0,
+            },
         };
-        let mut store = Store::new(&fs.engine, GuestFsState { backing, memory });
+        let mut store = Store::new(&fs.engine, state);
         store.limiter(|state| &mut state.memory);
         store.set_epoch_deadline(1);
         store.epoch_deadline_async_yield_and_update(1);
-        let world = bindings::Guest::instantiate_async(&mut store, &fs.component, &linker)
-            .await
-            .map_err(start)?;
-        let mut mounted = Mounted {
-            store,
-            world,
-            timeout: options.call_timeout,
-            max_read: options.max_read,
-            failed: false,
+        let world = fs.pre.instantiate_async(&mut store).await.map_err(start)?;
+        let mounting = tokio::time::timeout(
+            options.call_timeout,
+            world
+                .eryx_guest_fs_mount()
+                .call_mount(&mut store, options.read_only, options.format),
+        )
+        .await;
+        let root = match mounting {
+            Ok(Ok(Ok(root))) => root,
+            Ok(Ok(Err(refusal))) => {
+                return Err(VfsError::Storage(format!(
+                    "the filesystem could not be mounted: {refusal}"
+                )));
+            }
+            Ok(Err(e)) => return Err(start(e)),
+            Err(_) => {
+                return Err(VfsError::Storage(
+                    "the filesystem took too long to mount".to_string(),
+                ));
+            }
         };
-        let (read_only, format) = (options.read_only, options.format);
-        call!(&mut mounted, |fs, store| fs
-            .call_mount(store, read_only, format))?;
-
         Ok(Self {
-            mount_path: normalize(&mount_path.into()),
-            mounted: Arc::new(Mutex::new(Some(mounted))),
-            runtime: tokio::runtime::Handle::current(),
+            inner: Arc::new(Inner {
+                mounted: Mutex::new(Some(Mounted {
+                    store,
+                    world,
+                    timeout: options.call_timeout,
+                    failed: false,
+                })),
+                root,
+                read_only: options.read_only,
+                runtime: tokio::runtime::Handle::current(),
+            }),
         })
     }
 
-    /// Have the filesystem store everything it holds in its backing, as one
-    /// consistent state.
+    /// Whether the mount refuses every change.
+    #[must_use]
+    pub fn read_only(&self) -> bool {
+        self.inner.read_only
+    }
+
+    /// Store everything the filesystem holds on its disk, as one consistent
+    /// state, and end the mount. Every operation on it fails afterwards, and
+    /// the device is no longer the mount's, whether or not it was all
+    /// stored ([`Unmounted::synced`]). A read-only mount stores nothing: it
+    /// is ended.
     ///
     /// # Errors
     ///
-    /// If the backing could not store it. Then the filesystem has stopped.
-    pub async fn sync(&self) -> VfsResult<()> {
-        self.run(|mounted| Box::pin(mounted.sync())).await
-    }
-
-    /// Sync, stop the filesystem guest and give the backing back.
-    /// Everything asked of the storage after this fails.
-    ///
-    /// # Errors
-    ///
-    /// If the filesystem was already unmounted.
-    pub async fn unmount(&self) -> VfsResult<Unmounted<B>> {
-        self.take(true).await
-    }
-
-    /// Stop the filesystem guest without storing what it holds, and give
-    /// the backing back: it has what was last synced and nothing after.
-    /// Everything asked of the storage after this fails.
-    ///
-    /// # Errors
-    ///
-    /// If the filesystem was already unmounted.
-    pub async fn abandon(&self) -> VfsResult<B> {
-        Ok(self.take(false).await?.backing)
-    }
-
-    /// Take the guest away, after a last sync if `sync`.
-    async fn take(&self, sync: bool) -> VfsResult<Unmounted<B>> {
-        let mounted = self.mounted.clone();
-        self.carry(async move {
-            let mut mounted = mounted.lock().await.take().ok_or_else(stopped)?;
-            let synced = match sync {
-                true => mounted.sync().await,
-                false => Ok(()),
-            };
-            let state = mounted.store.into_data();
-            Ok(Unmounted {
-                backing: state.backing,
-                synced,
-                memory_peak: state.memory.peak,
-            })
+    /// If the mount already ended.
+    pub async fn unmount(&self) -> VfsResult<Unmounted> {
+        let mut mounted = self.inner.mounted.lock().await.take().ok_or_else(stopped)?;
+        let synced = if self.inner.read_only {
+            Ok(())
+        } else {
+            mounted
+                .lifecycle(|g, s| Box::pin(async move { g.call_unmount(s).await }))
+                .await
+        };
+        Ok(Unmounted {
+            synced,
+            memory_peak: mounted.store.data().memory.peak,
         })
-        .await
     }
 
-    /// How full the filesystem is, as it counts.
+    /// End the mount without storing anything more. Every operation on it
+    /// fails afterwards, and the device is no longer the mount's.
+    pub async fn abandon(&self) {
+        self.inner.mounted.lock().await.take();
+    }
+
+    /// How full the filesystem is.
     ///
     /// # Errors
     ///
-    /// If the filesystem has stopped.
+    /// If the mount ended, or the guest could not say.
     pub async fn usage(&self) -> VfsResult<GuestFsUsage> {
-        self.run(|mounted| {
-            Box::pin(async move {
-                let usage = call!(mounted, |fs, store| fs.call_get_usage(store))?;
-                Ok(GuestFsUsage {
-                    total_bytes: usage.total_bytes,
-                    free_bytes: usage.free_bytes,
-                    meta_bytes: usage.meta_bytes,
-                    used_bytes: usage.used_bytes,
-                    dead_bytes: usage.dead_bytes,
-                    entries: usage.nodes,
-                })
-            })
+        let usage = self
+            .lifecycle(|g, s| Box::pin(async move { g.call_get_usage(s).await }))
+            .await?;
+        Ok(GuestFsUsage {
+            total_bytes: usage.total_bytes,
+            free_bytes: usage.free_bytes,
+            meta_bytes: usage.meta_bytes,
+            used_bytes: usage.used_bytes,
+            dead_bytes: usage.dead_bytes,
+            entries: usage.nodes,
         })
-        .await
     }
 
-    /// Have the guest check its filesystem, reading all file data too if
-    /// `data`. Returns what is wrong, a line for each problem, and nothing
-    /// for a sound filesystem.
-    ///
-    /// The lines are the guest's words and may quote names from the
-    /// filesystem: show them, don't act on them.
+    /// What doesn't hold of the filesystem: a line for each problem, none
+    /// if it is sound. With `data`, every file's data is read too.
     ///
     /// # Errors
     ///
-    /// If the filesystem has stopped.
+    /// If the mount ended, or the guest could not check.
     pub async fn check(&self, data: bool) -> VfsResult<Vec<String>> {
-        self.run(move |mounted| {
-            Box::pin(async move { call!(mounted, |fs, store| fs.call_check(store, data)) })
-        })
-        .await
+        self.lifecycle(move |g, s| Box::pin(async move { g.call_check(s, data).await }))
+            .await
     }
 
-    /// Run `job` on the guest, after the operations begun before it.
-    async fn run<T: Send + 'static>(
-        &self,
-        job: impl for<'a> FnOnce(&'a mut Mounted<B>) -> BoxFuture<'a, VfsResult<T>> + Send + 'static,
-    ) -> VfsResult<T> {
-        let mounted = self.mounted.clone();
-        self.carry(async move {
-            match mounted.lock().await.as_mut() {
-                Some(mounted) => job(mounted).await,
+    /// A call of the guest's `mount` interface, carried to its end.
+    async fn lifecycle<T, F>(&self, call: F) -> VfsResult<T>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(
+                &'a gm::Guest,
+                &'a mut Store<GuestFsState>,
+            ) -> BoxFuture<'a, wasmtime::Result<Result<T, String>>>
+            + Send
+            + 'static,
+    {
+        let inner = self.inner.clone();
+        let operation = async move {
+            let mut mounted = inner.mounted.lock().await;
+            match mounted.as_mut() {
+                Some(mounted) => mounted.lifecycle(call).await,
                 None => Err(stopped()),
             }
-        })
-        .await
-    }
-
-    /// `operation`, to be finished whether or not what this returns is.
-    fn carry<T: Send + 'static>(
-        &self,
-        operation: impl Future<Output = VfsResult<T>> + Send + 'static,
-    ) -> Carried<T> {
+        }
+        .boxed();
         Carried {
-            operation: Some(Box::pin(operation)),
+            operation: Some(operation),
             task: None,
-            runtime: self.runtime.clone(),
+            runtime: self.inner.runtime.clone(),
         }
-    }
-
-    /// `path` as the guest knows it: below the filesystem's root, not the
-    /// sandbox's.
-    ///
-    /// The one thing done to a path here is taking the mount point, which
-    /// the host chose, off its front. What is left is the guest's to read.
-    fn inside(&self, path: &str) -> VfsResult<String> {
-        // Longer than any path a filesystem takes: not worth copying into
-        // the guest to be told so.
-        if path.len() > self.mount_path.len() + MAX_PATH {
-            return Err(VfsError::NameTooLong("in a guest filesystem".to_string()));
-        }
-        let rest = if self.mount_path == "/" {
-            Some(path)
-        } else {
-            path.strip_prefix(self.mount_path.as_str())
-                .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
-        rest.map(|rest| rest.trim_start_matches('/').to_string())
-            .ok_or_else(|| VfsError::NotFound("outside the filesystem".to_string()))
-    }
-}
-
-/// A mount path without a trailing slash.
-fn normalize(path: &str) -> String {
-    match path.trim_end_matches('/') {
-        "" => "/".to_string(),
-        path => path.to_string(),
-    }
-}
-
-/// How full a filesystem is, as its guest counts, in bytes of what it is
-/// kept in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GuestFsUsage {
-    /// All it has to keep things in.
-    pub total_bytes: u64,
-    /// What file data can still be given.
-    pub free_bytes: u64,
-    /// What the filesystem's own records take: names, file metadata, where
-    /// a file's bytes are.
-    pub meta_bytes: u64,
-    /// File data in use.
-    pub used_bytes: u64,
-    /// File data that nothing refers to any more, and that is not yet free.
-    pub dead_bytes: u64,
-    /// Files, directories and links.
-    pub entries: u64,
-}
-
-#[async_trait]
-impl<B: GuestFsBacking> VfsStorage for GuestFsStorage<B> {
-    fn runs_to_completion(&self) -> bool {
-        true
-    }
-
-    async fn read(&self, path: &str) -> VfsResult<Vec<u8>> {
-        let path = self.inside(path)?;
-        self.run(|mounted| Box::pin(async move { mounted.read_at(&path, 0, u64::MAX).await }))
-            .await
-    }
-
-    async fn read_at(&self, path: &str, offset: u64, len: u64) -> VfsResult<Vec<u8>> {
-        let path = self.inside(path)?;
-        self.run(move |mounted| Box::pin(async move { mounted.read_at(&path, offset, len).await }))
-            .await
-    }
-
-    async fn write(&self, path: &str, data: &[u8]) -> VfsResult<()> {
-        let (path, data) = (self.inside(path)?, data.to_vec());
-        self.run(|mounted| Box::pin(async move { mounted.write(&path, &data).await }))
-            .await
-    }
-
-    async fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> VfsResult<()> {
-        let (path, data) = (self.inside(path)?, data.to_vec());
-        self.run(move |mounted| {
-            Box::pin(async move { mounted.write_at(&path, offset, &data).await })
-        })
         .await
     }
 
-    async fn append(&self, path: &str, data: &[u8]) -> VfsResult<u64> {
-        let (path, data) = (self.inside(path)?, data.to_vec());
-        self.run(|mounted| Box::pin(async move { mounted.append(&path, &data).await }))
-            .await
+    /// The root directory, as a sandbox descriptor, for the mount at `at`
+    /// (a normalized sandbox path).
+    pub(crate) fn root_descriptor(&self, at: &str) -> GuestFsDescriptor {
+        let mut flags = st::DescriptorFlags::READ;
+        if !self.inner.read_only {
+            flags |= st::DescriptorFlags::MUTATE_DIRECTORY;
+        }
+        GuestFsDescriptor {
+            mount: self.clone(),
+            at: Arc::from(at),
+            handle: self.inner.root,
+            kind: st::DescriptorType::Directory,
+            flags,
+            root: true,
+        }
     }
 
-    async fn create_file(&self, path: &str, exclusive: bool) -> VfsResult<bool> {
-        let path = self.inside(path)?;
-        self.run(move |mounted| {
+    /// Make `call` on the guest: one at a time, carried to its end.
+    fn run<T, F>(&self, call: F) -> Carried<T>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(
+                &'a bindings::GuestFs,
+                &'a mut Store<GuestFsState>,
+            ) -> BoxFuture<'a, Answer<T>>
+            + Send
+            + 'static,
+    {
+        let inner = self.inner.clone();
+        let operation = async move {
+            let mut mounted = inner.mounted.lock().await;
+            match mounted.as_mut() {
+                Some(mounted) => mounted.call(call).await,
+                None => Err(stopped()),
+            }
+        }
+        .boxed();
+        Carried {
+            operation: Some(operation),
+            task: None,
+            runtime: self.inner.runtime.clone(),
+        }
+    }
+}
+
+/// `run` a call, as an operation of the hybrid VFS.
+fn op<T: Send + 'static, U: Send + 'static>(
+    carried: Carried<T>,
+    then: impl FnOnce(T) -> U + Send + 'static,
+) -> Op<U> {
+    Box::pin(async move { carried.await.map(then).map_err(HybridFsError::from) })
+}
+
+/// The guest's descriptor operations, given its exports.
+macro_rules! descriptor {
+    ($world:ident) => {
+        $world.wasi_filesystem_types().descriptor()
+    };
+}
+
+// ============================================================================
+// Descriptors
+// ============================================================================
+
+/// A descriptor the sandbox holds on a guest filesystem's mount: the guest's handle,
+/// and nothing of a path.
+pub struct GuestFsDescriptor {
+    mount: GuestFsMount,
+    /// Where the sandbox has the mount: see [`GuestFsDescriptor::symlink_at`].
+    at: Arc<str>,
+    handle: ResourceAny,
+    kind: st::DescriptorType,
+    flags: st::DescriptorFlags,
+    /// The mount's root, which outlives the sandbox's handles on it.
+    root: bool,
+}
+
+impl std::fmt::Debug for GuestFsDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuestFsDescriptor")
+            .field("kind", &self.kind)
+            .field("flags", &self.flags)
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A link's target as the guest keeps it, for a mount at `at`: see
+/// [`GuestFsDescriptor::symlink_at`].
+fn target_inside(at: &str, target: String) -> HybridFsResult<String> {
+    if !target.starts_with('/') || at == "/" {
+        return Ok(target);
+    }
+    match target.strip_prefix(at) {
+        Some("") => Ok("/".to_string()),
+        Some(rest) if rest.starts_with('/') => Ok(rest.to_string()),
+        _ => Err(VfsError::PermissionDenied(format!(
+            "{target}: a symbolic link out of the filesystem mounted at {at}"
+        ))
+        .into()),
+    }
+}
+
+/// A target the guest keeps, as the sandbox reads it.
+fn target_outside(at: &str, target: String) -> String {
+    if !target.starts_with('/') || at == "/" {
+        return target;
+    }
+    match target.as_str() {
+        "/" => at.to_string(),
+        _ => format!("{at}{target}"),
+    }
+}
+
+fn refused(code: st::ErrorCode) -> HybridFsError {
+    VfsError::Guest(code).into()
+}
+
+impl GuestFsDescriptor {
+    pub(crate) fn kind(&self) -> st::DescriptorType {
+        self.kind
+    }
+
+    pub(crate) fn flags(&self) -> st::DescriptorFlags {
+        self.flags
+    }
+
+    /// Whether `other` is on the same mount, which a rename or link needs.
+    fn same_mount(&self, other: &GuestFsDescriptor) -> HybridFsResult<()> {
+        if Arc::ptr_eq(&self.mount.inner, &other.mount.inner) {
+            Ok(())
+        } else {
+            Err(VfsError::CrossDevice("between filesystems".to_string()).into())
+        }
+    }
+
+    fn writable_file(&self) -> HybridFsResult<()> {
+        if self.kind == st::DescriptorType::Directory {
+            return Err(refused(st::ErrorCode::IsDirectory));
+        }
+        if !self.flags.contains(st::DescriptorFlags::WRITE) {
+            return Err(refused(st::ErrorCode::BadDescriptor));
+        }
+        Ok(())
+    }
+
+    /// Check a path the sandbox gives this descriptor as the hybrid VFS
+    /// checks one on any of its mounts: relative, and not out of the mount
+    /// (`EPERM`). A path that climbs above a directory below the mount's
+    /// root is the guest's to resolve, which takes the root as its own
+    /// parent: nothing leads out of a filesystem. The sandbox's absolute
+    /// paths, and those from its working directory, come to the root.
+    fn inside(&self, path: &str) -> HybridFsResult<()> {
+        let escapes = || VfsError::PermissionDenied(format!("{path}: out of the mount")).into();
+        if path.starts_with('/') {
+            return Err(escapes());
+        }
+        if self.root {
+            let mut depth = 0usize;
+            for name in path.split('/') {
+                match name {
+                    "" | "." => {}
+                    ".." => depth = depth.checked_sub(1).ok_or_else(escapes)?,
+                    _ => depth += 1,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mutable(&self) -> HybridFsResult<()> {
+        if self.mount.inner.read_only {
+            Err(refused(st::ErrorCode::ReadOnly))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn stat(&self) -> Op<st::DescriptorStat> {
+        let handle = self.handle;
+        op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move { descriptor!(w).call_stat(s, handle).await })
+            }),
+            stat,
+        )
+    }
+
+    pub(crate) fn stat_at(
+        &self,
+        flags: st::PathFlags,
+        path: String,
+    ) -> HybridFsResult<Op<st::DescriptorStat>> {
+        self.inside(&path)?;
+        let (handle, flags) = (self.handle, path_flags(flags));
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move { descriptor!(w).call_stat_at(s, handle, flags, &path).await })
+            }),
+            stat,
+        ))
+    }
+
+    pub(crate) fn set_size(&self, size: u64) -> HybridFsResult<Op<()>> {
+        self.writable_file()?;
+        let handle = self.handle;
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move { descriptor!(w).call_set_size(s, handle, size).await })
+            }),
+            drop,
+        ))
+    }
+
+    pub(crate) fn set_times(
+        &self,
+        atim: st::NewTimestamp,
+        mtim: st::NewTimestamp,
+    ) -> HybridFsResult<Op<()>> {
+        self.mutable()?;
+        let (handle, atim, mtim) = (self.handle, timestamp(atim), timestamp(mtim));
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move { descriptor!(w).call_set_times(s, handle, atim, mtim).await })
+            }),
+            drop,
+        ))
+    }
+
+    pub(crate) fn set_times_at(
+        &self,
+        flags: st::PathFlags,
+        path: String,
+        atim: st::NewTimestamp,
+        mtim: st::NewTimestamp,
+    ) -> HybridFsResult<Op<()>> {
+        self.mutable()?;
+        self.inside(&path)?;
+        let (handle, flags) = (self.handle, path_flags(flags));
+        let (atim, mtim) = (timestamp(atim), timestamp(mtim));
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move {
+                    descriptor!(w)
+                        .call_set_times_at(s, handle, flags, &path, atim, mtim)
+                        .await
+                })
+            }),
+            drop,
+        ))
+    }
+
+    pub(crate) fn read(&self, len: u64, offset: u64) -> Op<(Vec<u8>, bool)> {
+        // What is read is held here, and the sandbox chooses how much to
+        // ask for.
+        let (handle, len) = (self.handle, len.min(MAX_READ_CHUNK as u64));
+        op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move { descriptor!(w).call_read(s, handle, len, offset).await })
+            }),
+            // No more than was asked for, whatever the guest answers.
+            move |(mut data, end)| {
+                let more = data.len() as u64 > len;
+                data.truncate(len as usize);
+                (data, end && !more)
+            },
+        )
+    }
+
+    pub(crate) fn write(&self, buf: Vec<u8>, offset: u64) -> HybridFsResult<Op<u64>> {
+        self.writable_file()?;
+        let handle = self.handle;
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move { descriptor!(w).call_write(s, handle, &buf, offset).await })
+            }),
+            |written| written,
+        ))
+    }
+
+    pub(crate) fn create_directory_at(&self, path: String) -> HybridFsResult<Op<()>> {
+        self.mutable()?;
+        self.inside(&path)?;
+        let handle = self.handle;
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move {
+                    descriptor!(w)
+                        .call_create_directory_at(s, handle, &path)
+                        .await
+                })
+            }),
+            drop,
+        ))
+    }
+
+    pub(crate) fn open_at(
+        &self,
+        path_flags_: st::PathFlags,
+        path: String,
+        oflags: st::OpenFlags,
+        flags: st::DescriptorFlags,
+    ) -> HybridFsResult<Op<HybridDescriptor>> {
+        self.inside(&path)?;
+        let writes = flags.contains(st::DescriptorFlags::WRITE)
+            || oflags.intersects(st::OpenFlags::CREATE | st::OpenFlags::TRUNCATE);
+        if writes {
+            self.mutable()?;
+        }
+        let handle = self.handle;
+        let (pflags, oflags_, dflags) = (
+            path_flags(path_flags_),
+            open_flags(oflags),
+            to_guest_flags(flags),
+        );
+        let (mount, at, inherited) = (self.mount.clone(), self.at.clone(), self.flags);
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move {
+                    let opened = match descriptor!(w)
+                        .call_open_at(&mut *s, handle, pflags, &path, oflags_, dflags)
+                        .await?
+                    {
+                        Ok(opened) => opened,
+                        Err(code) => return Ok(Err(code)),
+                    };
+                    match descriptor!(w).call_get_type(&mut *s, opened).await? {
+                        Ok(kind) => Ok(Ok((opened, kind))),
+                        Err(code) => {
+                            opened.resource_drop_async(&mut *s).await?;
+                            Ok(Err(code))
+                        }
+                    }
+                })
+            }),
+            move |(opened, kind)| {
+                let kind = dtype(kind);
+                // As the guest has it: a directory may be changed through
+                // if its parent may.
+                let flags = match kind {
+                    st::DescriptorType::Directory => {
+                        flags | (inherited & st::DescriptorFlags::MUTATE_DIRECTORY)
+                    }
+                    _ => flags,
+                };
+                HybridDescriptor::GuestFs(GuestFsDescriptor {
+                    mount,
+                    at,
+                    handle: opened,
+                    kind,
+                    flags,
+                    root: false,
+                })
+            },
+        ))
+    }
+
+    /// A link's target, as [`symlink_at`](Self::symlink_at) was given it.
+    pub(crate) fn readlink_at(&self, path: String) -> HybridFsResult<Op<String>> {
+        self.inside(&path)?;
+        let handle = self.handle;
+        let at = self.at.clone();
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move { descriptor!(w).call_readlink_at(s, handle, &path).await })
+            }),
+            move |target| target_outside(&at, target),
+        ))
+    }
+
+    pub(crate) fn remove_directory_at(&self, path: String) -> HybridFsResult<Op<()>> {
+        self.mutable()?;
+        self.inside(&path)?;
+        let handle = self.handle;
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move {
+                    descriptor!(w)
+                        .call_remove_directory_at(s, handle, &path)
+                        .await
+                })
+            }),
+            drop,
+        ))
+    }
+
+    pub(crate) fn unlink_file_at(&self, path: String) -> HybridFsResult<Op<()>> {
+        self.mutable()?;
+        self.inside(&path)?;
+        let handle = self.handle;
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move { descriptor!(w).call_unlink_file_at(s, handle, &path).await })
+            }),
+            drop,
+        ))
+    }
+
+    /// Make a symbolic link to `target`.
+    ///
+    /// The guest follows a link itself, from the link's directory, or from
+    /// the filesystem's root for an absolute target: a filesystem is its
+    /// own namespace, wherever it is mounted. An absolute target is a path
+    /// in the sandbox, though, so the guest keeps one inside the mount
+    /// without the mount point (and [`readlink_at`](Self::readlink_at) puts
+    /// it back), and one outside the mount, which the guest can't follow,
+    /// can't be made (`EPERM`).
+    pub(crate) fn symlink_at(&self, target: String, path: String) -> HybridFsResult<Op<()>> {
+        self.mutable()?;
+        self.inside(&path)?;
+        let target = target_inside(&self.at, target)?;
+        let handle = self.handle;
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move {
+                    descriptor!(w)
+                        .call_symlink_at(s, handle, &target, &path)
+                        .await
+                })
+            }),
+            drop,
+        ))
+    }
+
+    pub(crate) fn link_at(
+        &self,
+        old_flags: st::PathFlags,
+        old_path: String,
+        new: &GuestFsDescriptor,
+        new_path: String,
+    ) -> HybridFsResult<Op<()>> {
+        self.mutable()?;
+        self.same_mount(new)?;
+        self.inside(&old_path)?;
+        new.inside(&new_path)?;
+        let (handle, to, flags) = (self.handle, new.handle, path_flags(old_flags));
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move {
+                    descriptor!(w)
+                        .call_link_at(s, handle, flags, &old_path, to, &new_path)
+                        .await
+                })
+            }),
+            drop,
+        ))
+    }
+
+    pub(crate) fn rename_at(
+        &self,
+        old_path: String,
+        new: &GuestFsDescriptor,
+        new_path: String,
+    ) -> HybridFsResult<Op<()>> {
+        self.mutable()?;
+        self.same_mount(new)?;
+        self.inside(&old_path)?;
+        new.inside(&new_path)?;
+        let (handle, to) = (self.handle, new.handle);
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move {
+                    descriptor!(w)
+                        .call_rename_at(s, handle, &old_path, to, &new_path)
+                        .await
+                })
+            }),
+            drop,
+        ))
+    }
+
+    pub(crate) fn metadata_hash(&self) -> Op<st::MetadataHashValue> {
+        let handle = self.handle;
+        op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move { descriptor!(w).call_metadata_hash(s, handle).await })
+            }),
+            metadata_hash,
+        )
+    }
+
+    pub(crate) fn metadata_hash_at(
+        &self,
+        flags: st::PathFlags,
+        path: String,
+    ) -> HybridFsResult<Op<st::MetadataHashValue>> {
+        self.inside(&path)?;
+        let (handle, flags) = (self.handle, path_flags(flags));
+        Ok(op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move {
+                    descriptor!(w)
+                        .call_metadata_hash_at(s, handle, flags, &path)
+                        .await
+                })
+            }),
+            metadata_hash,
+        ))
+    }
+
+    /// Whether `other` is the same file or directory: never one on another
+    /// mount.
+    pub(crate) fn is_same_object(&self, other: &GuestFsDescriptor) -> Op<bool> {
+        if self.same_mount(other).is_err() {
+            return Box::pin(std::future::ready(Ok(false)));
+        }
+        let (handle, other) = (self.handle, other.handle);
+        op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move {
+                    descriptor!(w)
+                        .call_is_same_object(s, handle, other)
+                        .await
+                        .map(Ok)
+                })
+            }),
+            |same| same,
+        )
+    }
+
+    pub(crate) fn read_directory(&self) -> DirectoryListing {
+        let handle = self.handle;
+        let listing = self.mount.run(move |w, s| {
             Box::pin(async move {
-                match mounted.create(&path, exclusive, false).await {
-                    // Something is there, which is all a caller that didn't
-                    // ask to be the one to make it wants to know.
-                    Err(VfsError::NotFile(_)) if !exclusive => Ok(false),
-                    made => made,
+                let types = w.wasi_filesystem_types();
+                let stream = match types
+                    .descriptor()
+                    .call_read_directory(&mut *s, handle)
+                    .await?
+                {
+                    Ok(stream) => stream,
+                    Err(code) => return Ok(Err(code)),
+                };
+                let mut entries = Vec::new();
+                let end = loop {
+                    match types
+                        .directory_entry_stream()
+                        .call_read_directory_entry(&mut *s, stream)
+                        .await?
+                    {
+                        Ok(Some(entry)) => entries.push(entry),
+                        Ok(None) => break Ok(entries),
+                        Err(code) => break Err(code),
+                    }
+                };
+                stream.resource_drop_async(&mut *s).await?;
+                Ok(end)
+            })
+        });
+        Box::pin(async move {
+            let entries = listing.await?;
+            Ok(entries
+                .into_iter()
+                .map(|entry| st::DirectoryEntry {
+                    type_: dtype(entry.type_),
+                    name: entry.name,
+                })
+                .collect())
+        })
+    }
+
+    /// Close the descriptor. The root stays the mount's.
+    pub(crate) fn close(self) -> Option<Op<()>> {
+        if self.root {
+            return None;
+        }
+        let handle = self.handle;
+        Some(op(
+            self.mount.run(move |_, s| {
+                Box::pin(async move { handle.resource_drop_async(s).await.map(Ok) })
+            }),
+            drop,
+        ))
+    }
+
+    pub(crate) fn input_stream(&self, offset: u64) -> HybridFsResult<GuestFsInputStream> {
+        if self.kind == st::DescriptorType::Directory {
+            return Err(refused(st::ErrorCode::IsDirectory));
+        }
+        Ok(GuestFsInputStream {
+            mount: self.mount.clone(),
+            handle: self.handle,
+            offset,
+            buf: Bytes::new(),
+            end: false,
+            failed: None,
+            pending: None,
+        })
+    }
+
+    /// A write stream at `offset`, or appending when it is `None`.
+    pub(crate) fn output_stream(&self, offset: Option<u64>) -> HybridFsResult<GuestFsOutputStream> {
+        self.writable_file()?;
+        Ok(GuestFsOutputStream {
+            mount: self.mount.clone(),
+            handle: self.handle,
+            offset,
+            buf: BytesMut::new(),
+            failed: None,
+            pending: None,
+        })
+    }
+}
+
+// ============================================================================
+// Streams, over the guest's positional reads and writes
+// ============================================================================
+
+fn stream_error(e: VfsError) -> StreamError {
+    StreamError::LastOperationFailed(wasmtime::Error::new(e))
+}
+
+/// Poll `carried` once where it is, without waiting: an operation that can't
+/// finish here goes on on a task of its own.
+fn poll_once<T: Send + 'static>(carried: &mut Carried<T>) -> Option<VfsResult<T>> {
+    match std::pin::Pin::new(carried).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => Some(result),
+        Poll::Pending => None,
+    }
+}
+
+/// A read stream over a guest's file. The read it has in flight is its own:
+/// a `ready` that is dropped leaves it running, and the next one waits for
+/// it.
+pub(crate) struct GuestFsInputStream {
+    mount: GuestFsMount,
+    handle: ResourceAny,
+    offset: u64,
+    buf: Bytes,
+    end: bool,
+    failed: Option<VfsError>,
+    pending: Option<Carried<(Vec<u8>, bool)>>,
+}
+
+#[async_trait::async_trait]
+impl Pollable for GuestFsInputStream {
+    async fn ready(&mut self) {
+        if !self.buf.is_empty() || self.end || self.failed.is_some() {
+            return;
+        }
+        if self.pending.is_none() {
+            let (handle, offset) = (self.handle, self.offset);
+            self.pending = Some(self.mount.run(move |w, s| {
+                Box::pin(async move {
+                    descriptor!(w)
+                        .call_read(s, handle, MAX_READ_CHUNK as u64, offset)
+                        .await
+                })
+            }));
+        }
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        let done = pending.await;
+        self.pending = None;
+        match done {
+            Ok((mut data, end)) => {
+                // No more than was asked for, whatever the guest answers.
+                data.truncate(MAX_READ_CHUNK);
+                self.offset += data.len() as u64;
+                self.end = end || data.is_empty();
+                self.buf = Bytes::from(data);
+            }
+            Err(e) => self.failed = Some(e),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl InputStream for GuestFsInputStream {
+    fn read(&mut self, size: usize) -> StreamResult<Bytes> {
+        if let Some(e) = self.failed.take() {
+            return Err(stream_error(e));
+        }
+        if !self.buf.is_empty() {
+            let n = size.min(self.buf.len());
+            return Ok(self.buf.split_to(n));
+        }
+        if self.end {
+            return Err(StreamError::Closed);
+        }
+        Ok(Bytes::new())
+    }
+}
+
+/// A write stream over a guest's file. What is written goes to the guest
+/// when the stream is flushed, polled or dropped, and that write, once
+/// begun, is finished whatever becomes of the stream.
+pub(crate) struct GuestFsOutputStream {
+    mount: GuestFsMount,
+    handle: ResourceAny,
+    /// Where the next byte goes; `None` appends.
+    offset: Option<u64>,
+    buf: BytesMut,
+    failed: Option<VfsError>,
+    pending: Option<Carried<u64>>,
+}
+
+impl GuestFsOutputStream {
+    /// Send what is buffered to the guest, if nothing is in flight.
+    fn start(&mut self) {
+        if self.pending.is_some() || self.buf.is_empty() || self.failed.is_some() {
+            return;
+        }
+        let (handle, offset) = (self.handle, self.offset);
+        let data = self.buf.split().to_vec();
+        let len = data.len() as u64;
+        let mut carried = self.mount.run(move |w, s| {
+            Box::pin(async move {
+                match offset {
+                    Some(at) => {
+                        let written = descriptor!(w)
+                            .call_write(&mut *s, handle, &data, at)
+                            .await?;
+                        Ok(written.and_then(|n| {
+                            if n == len {
+                                Ok(n)
+                            } else {
+                                Err(pt::ErrorCode::InsufficientSpace)
+                            }
+                        }))
+                    }
+                    // The new size is the guest's to know; the stream only
+                    // counts what it wrote.
+                    None => Ok(w
+                        .eryx_guest_fs_mount()
+                        .call_append(&mut *s, handle, &data)
+                        .await?
+                        .map(|_| len)),
                 }
             })
-        })
-        .await
-    }
-
-    async fn set_size(&self, path: &str, size: u64) -> VfsResult<()> {
-        let path = self.inside(path)?;
-        self.run(move |mounted| {
-            Box::pin(async move {
-                call!(mounted, |fs, store| fs
-                    .call_set_size(store, ROOT, &path, size))
-            })
-        })
-        .await
-    }
-
-    async fn delete(&self, path: &str) -> VfsResult<()> {
-        let path = self.inside(path)?;
-        self.run(|mounted| {
-            Box::pin(
-                async move { call!(mounted, |fs, store| fs.call_remove_file(store, ROOT, &path)) },
-            )
-        })
-        .await
-    }
-
-    async fn exists(&self, path: &str) -> VfsResult<bool> {
-        match self.stat(path).await {
-            Ok(_) => Ok(true),
-            Err(VfsError::NotFound(_) | VfsError::NotDirectory(_)) => Ok(false),
-            Err(e) => Err(e),
+        });
+        match poll_once(&mut carried) {
+            Some(done) => self.finished(done),
+            None => self.pending = Some(carried),
         }
     }
 
-    async fn list(&self, path: &str) -> VfsResult<Vec<DirEntry>> {
-        let path = self.inside(path)?;
-        self.run(|mounted| Box::pin(async move { mounted.list(&path).await }))
-            .await
-    }
-
-    async fn stat(&self, path: &str) -> VfsResult<Metadata> {
-        let path = self.inside(path)?;
-        self.run(|mounted| Box::pin(async move { Ok(metadata(&mounted.stat(&path).await?)) }))
-            .await
-    }
-
-    async fn mkdir(&self, path: &str) -> VfsResult<()> {
-        let path = self.inside(path)?;
-        self.run(|mounted| {
-            Box::pin(async move {
-                call!(mounted, |fs, store| fs
-                    .call_make_directory(store, ROOT, &path, 0o755))
-                .map(drop)
-            })
-        })
-        .await
-    }
-
-    async fn rmdir(&self, path: &str) -> VfsResult<()> {
-        let path = self.inside(path)?;
-        if path.is_empty() {
-            return Err(VfsError::PermissionDenied(
-                "cannot remove the filesystem's root".to_string(),
-            ));
+    /// A write to the guest finished, having written `done` bytes.
+    fn finished(&mut self, done: VfsResult<u64>) {
+        match done {
+            Ok(written) => {
+                if let Some(at) = &mut self.offset {
+                    *at += written;
+                }
+            }
+            Err(e) => self.failed = Some(e),
         }
-        self.run(|mounted| {
-            Box::pin(async move {
-                call!(mounted, |fs, store| fs
-                    .call_remove_directory(store, ROOT, &path))
-            })
-        })
-        .await
     }
+}
 
-    async fn rename(&self, from: &str, to: &str) -> VfsResult<()> {
-        let (from, to) = (self.inside(from)?, self.inside(to)?);
-        self.run(|mounted| {
-            Box::pin(async move {
-                call!(mounted, |fs, store| fs
-                    .call_rename(store, ROOT, &from, ROOT, &to))
-            })
-        })
-        .await
+#[async_trait::async_trait]
+impl Pollable for GuestFsOutputStream {
+    async fn ready(&mut self) {
+        self.start();
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        let done = pending.await;
+        self.pending = None;
+        self.finished(done);
     }
+}
 
-    async fn set_times(
-        &self,
-        path: &str,
-        accessed: Option<SystemTime>,
-        modified: Option<SystemTime>,
-    ) -> VfsResult<()> {
-        let path = self.inside(path)?;
-        let (accessed, modified) = (accessed.map(nanos), modified.map(nanos));
-        self.run(move |mounted| {
-            Box::pin(async move {
-                call!(mounted, |fs, store| fs
-                    .call_set_times(store, ROOT, &path, true, accessed, modified))
-            })
-        })
-        .await
-    }
-
-    /// The mount point is the filesystem's root, which is always there.
-    /// Nothing else can be made without calling the guest, which takes a
-    /// task.
-    fn mkdir_sync(&self, path: &str) -> VfsResult<()> {
-        match self.inside(path) {
-            Ok(rest) if rest.is_empty() => Ok(()),
-            _ => Err(VfsError::Unsupported(
-                "a guest filesystem makes directories only when asked from a task".to_string(),
-            )),
+#[async_trait::async_trait]
+impl OutputStream for GuestFsOutputStream {
+    fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
+        if let Some(e) = self.failed.take() {
+            return Err(stream_error(e));
         }
+        self.buf.extend_from_slice(&bytes);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> StreamResult<()> {
+        self.start();
+        Ok(())
+    }
+
+    fn check_write(&mut self) -> StreamResult<usize> {
+        if let Some(e) = self.failed.take() {
+            return Err(stream_error(e));
+        }
+        if self.pending.is_some() || !self.buf.is_empty() {
+            return Ok(0);
+        }
+        Ok(WRITE_CHUNK)
+    }
+}
+
+impl Drop for GuestFsOutputStream {
+    fn drop(&mut self) {
+        // What was written and not yet flushed still goes to the guest.
+        self.start();
+    }
+}
+
+// ============================================================================
+// Conversions between the guest's copy of wasi:filesystem's types and the
+// sandbox's
+// ============================================================================
+
+macro_rules! same_enum {
+    ($name:ident: $from:ty => $to:ty { $($v:ident),* $(,)? }) => {
+        fn $name(e: $from) -> $to {
+            type F = $from;
+            type T = $to;
+            match e { $(F::$v => T::$v),* }
+        }
+    };
+}
+
+same_enum!(error_code: pt::ErrorCode => st::ErrorCode {
+    Access, WouldBlock, Already, BadDescriptor, Busy, Deadlock, Quota, Exist, FileTooLarge,
+    IllegalByteSequence, InProgress, Interrupted, Invalid, Io, IsDirectory, Loop, TooManyLinks,
+    MessageSize, NameTooLong, NoDevice, NoEntry, NoLock, InsufficientMemory, InsufficientSpace,
+    NotDirectory, NotEmpty, NotRecoverable, Unsupported, NoTty, NoSuchDevice, Overflow,
+    NotPermitted, Pipe, ReadOnly, InvalidSeek, TextFileBusy, CrossDevice,
+});
+same_enum!(dtype: pt::DescriptorType => st::DescriptorType {
+    Unknown, BlockDevice, CharacterDevice, Directory, Fifo, SymbolicLink, RegularFile, Socket,
+});
+
+macro_rules! same_flags {
+    ($name:ident: $from:ty => $to:ty { $($f:ident),* $(,)? }) => {
+        fn $name(f: $from) -> $to {
+            type F = $from;
+            type T = $to;
+            let mut out = T::empty();
+            $(if f.contains(F::$f) { out |= T::$f; })*
+            out
+        }
+    };
+}
+
+same_flags!(path_flags: st::PathFlags => pt::PathFlags { SYMLINK_FOLLOW });
+same_flags!(open_flags: st::OpenFlags => pt::OpenFlags { CREATE, DIRECTORY, EXCLUSIVE, TRUNCATE });
+same_flags!(to_guest_flags: st::DescriptorFlags => pt::DescriptorFlags {
+    READ, WRITE, FILE_INTEGRITY_SYNC, DATA_INTEGRITY_SYNC, REQUESTED_WRITE_SYNC, MUTATE_DIRECTORY,
+});
+
+fn datetime(d: wall_clock::Datetime) -> st::Datetime {
+    st::Datetime {
+        seconds: d.seconds,
+        nanoseconds: d.nanoseconds,
+    }
+}
+
+fn stat(s: pt::DescriptorStat) -> st::DescriptorStat {
+    st::DescriptorStat {
+        type_: dtype(s.type_),
+        link_count: s.link_count,
+        size: s.size,
+        data_access_timestamp: s.data_access_timestamp.map(datetime),
+        data_modification_timestamp: s.data_modification_timestamp.map(datetime),
+        status_change_timestamp: s.status_change_timestamp.map(datetime),
+    }
+}
+
+fn timestamp(t: st::NewTimestamp) -> pt::NewTimestamp {
+    match t {
+        st::NewTimestamp::NoChange => pt::NewTimestamp::NoChange,
+        st::NewTimestamp::Now => pt::NewTimestamp::Now,
+        st::NewTimestamp::Timestamp(d) => pt::NewTimestamp::Timestamp(wall_clock::Datetime {
+            seconds: d.seconds,
+            nanoseconds: d.nanoseconds,
+        }),
+    }
+}
+
+fn metadata_hash(h: pt::MetadataHashValue) -> st::MetadataHashValue {
+    st::MetadataHashValue {
+        lower: h.lower,
+        upper: h.upper,
     }
 }

@@ -21,11 +21,6 @@ service Eryx {
   // With mounts, the server also sends FsRequest messages as the code uses
   // them, and the client answers each with an FsResponse. With writable
   // mounts, it sends FsChange messages just before the ExecuteResult.
-  //
-  // With disks whose objects the client signs URLs for, the server sends
-  // DiskUrlRequest messages from before the code starts until just before
-  // the ExecuteResult, and the client answers each with a
-  // DiskUrlResponse.
   rpc Execute(stream ClientMessage) returns (stream ServerMessage);
 
   // What this server is and supports. A server older than this RPC answers
@@ -77,8 +72,6 @@ message ClientMessage {
     CallbackResponse callback_response = 2;
     // The answer to an FsRequest, for one of the request's mounts.
     FsResponse fs_response = 3;
-    // The answer to a DiskUrlRequest, for one of the request's disks.
-    DiskUrlResponse disk_url_response = 4;
   }
 }
 
@@ -98,9 +91,6 @@ message ServerMessage {
     // A path the code used on a mount with report_access. All of a run's
     // come after its FsChanges, before ExecuteResult.
     FsAccess fs_access = 7;
-    // Objects of one of the request's disks the server needs URLs for,
-    // for the client to answer with a DiskUrlResponse.
-    DiskUrlRequest disk_url_request = 8;
   }
 }
 
@@ -320,10 +310,12 @@ message ExecuteRequest {
 // root it is given. Like mounts, disks aren't saved with persist_state
 // nor recorded in a callback journal.
 //
-// Files, directories, renames, appends, truncation, sparse files and
-// modification times work as in a local filesystem, for the code and for
-// the shell's commands alike. Symbolic and hard links don't yet: making
-// one fails, as on a mount. A disk has one writer at a time per version:
+// Files, directories, renames, appends, truncation, sparse files,
+// modification times, and symbolic and hard links work as in a local
+// filesystem, for the code and for the shell's commands alike: the code's
+// descriptors on a disk are routed to the filesystem's own, and the server
+// never resolves a path on one. A link can't cross from one disk to another
+// or out of a disk (EXDEV). A disk has one writer at a time per version:
 // runs that write to the same root don't see each other's changes.
 message Disk {
   // Where the code sees it: a path as Mount.path takes, under one of the
@@ -348,10 +340,6 @@ message Disk {
   // what the server reads back is checked against its name before
   // anything uses it, so a store can lose a disk but not alter one.
   oneof store {
-    // In a store the client keeps the credentials of: the server asks for
-    // a URL for each object it needs (DiskUrlRequest), the client signs
-    // them, and the server fetches and stores the objects itself.
-    SignedUrlStore signed_urls = 4;
     // In S3, or a store that speaks its protocol, with credentials the
     // server signs its own requests with.
     S3Store s3 = 5;
@@ -390,20 +378,38 @@ message Disk {
   // the server keeps nothing of the disk once the run ends. What the
   // cache returns is checked against the chunk's hash like anything else.
   string cache_key = 10;
+
+  // Versions in stores of their own that `root` was made from, read-only:
+  // a disk that starts as a copy of another, such as one every tenant's
+  // disk starts from, without that version's objects being copied. An
+  // object a layer's version names is read from that layer's store; every
+  // other object is the disk's own, and so is everything the run stores. A
+  // chunk a layer has is never stored again, so the disk's store holds only
+  // what changed.
+  //
+  // To make such a disk, open the layer's root itself as `root`, with the
+  // layer. Open every later version with the same layers: what it has of
+  // them is nowhere else. An object is read from the first layer whose
+  // version names it, so a layer made from another comes after it. Only
+  // with a root (INVALID_ARGUMENT otherwise); at most 4.
+  repeated DiskLayer layers = 11;
 }
 
-// The client signs a URL for each object: see Disk.signed_urls and
-// DiskUrlRequest. The server never has the store's credentials, only
-// URLs for the objects the client chose to sign.
-//
-// The store is anything that takes HTTP requests authorized by their URL
-// (and the headers returned with it): S3 presigned URLs, and their
-// equivalents elsewhere. A GET must answer 200 with the bytes a PUT of the
-// same object stored, or 404 if there are none; a PUT, whose body is the
-// object, must answer 2xx once they are stored, and may be repeated. The
-// server tries a request that fails with 429 or 5xx, or below HTTP, three
-// times in all, and doesn't follow redirects.
-message SignedUrlStore {}
+// A version a disk is made from; see Disk.layers.
+message DiskLayer {
+  // The layer's version: a DiskResult.root, 32 bytes.
+  bytes root = 1;
+  // Where the layer's objects are, as Disk.store. One is required. The
+  // server only reads it.
+  oneof store {
+    S3Store s3 = 2;
+    ServerStore server = 3;
+  }
+  // As Disk.cache_key, for the layer's objects. A layer every tenant's
+  // disk is made from can have one key for all of them: what they read of
+  // it is the same.
+  string cache_key = 4;
+}
 
 // S3 credentials for the server to sign its requests with: see Disk.s3.
 //
@@ -411,9 +417,9 @@ message SignedUrlStore {}
 // credentials are all that keeps the server to this disk's part of the
 // bucket, so make them temporary and scope them to the prefix: with AWS,
 // a role assumed with a session policy that allows s3:GetObject and
-// s3:PutObject on arn:aws:s3:::BUCKET/PREFIX* and nothing else. They're
-// sent in plaintext over the gRPC connection, like SecretConfig.value.
-// With credentials that can't be scoped, use signed_urls instead.
+// s3:PutObject on arn:aws:s3:::BUCKET/PREFIX* and nothing else (for a
+// layer, s3:GetObject alone). They're sent in plaintext over the gRPC
+// connection, like SecretConfig.value.
 message S3Store {
   // The service's URL, without a bucket or a path:
   // "https://s3.eu-west-1.amazonaws.com", "http://minio:9000".
@@ -442,91 +448,6 @@ message ServerStore {
   string name = 1;
 }
 
-// Objects of a disk the server is about to fetch or store, for a disk
-// with Disk.signed_urls: answer with a DiskUrlResponse carrying the
-// op_id and a URL for each.
-//
-// What the client signs is all of the store the server can reach, so this
-// is where a client keeps a run to its own disk. Make each object's key
-// from where this disk's objects are (a prefix that names the tenant and
-// the disk) and `hash` in hex, and sign nothing else: the server names
-// objects only by hash, so there is no key for it to get wrong. An object
-// to store comes with its size, and its hash is its name, so a signature
-// can cover both: with S3, sign the Content-Length and
-// x-amz-checksum-sha256 (the hash in base64) headers and return the
-// latter in DiskUrl.headers. The store then takes only those bytes under
-// that name, whoever holds the URL, and the sizes add up to what the run
-// can store.
-//
-// Requests come in batches: as the disk opens (before the code starts),
-// as the code reads what the server doesn't have, as it writes more than
-// the server keeps in memory, and when the changes are stored after the
-// code finishes. So answer them until the ExecuteResult arrives, and
-// don't half-close the stream before it. An answer that takes longer than
-// the server's --disk-sign-timeout-ms (30 seconds by default) counts as
-// a refusal. A URL is used at once, for one request and its retries: five
-// minutes of validity is plenty.
-message DiskUrlRequest {
-  // Unique ID for this request. The DiskUrlResponse must carry it.
-  string op_id = 1;
-  // The disk's path, as in ExecuteRequest.disks.
-  string disk = 2;
-  enum Method {
-    METHOD_UNSPECIFIED = 0;
-    // The objects will be fetched.
-    METHOD_GET = 1;
-    // The objects will be stored.
-    METHOD_PUT = 2;
-  }
-  // What the URLs must authorize, for every object in the request.
-  Method method = 3;
-  // The objects, at most 256.
-  repeated DiskObject objects = 4;
-  // W3C traceparent of the server's span for this request, as
-  // FsRequest.trace_context. Empty when tracing is not configured.
-  string trace_context = 5;
-}
-
-// An object of a disk.
-message DiskObject {
-  // The SHA-256 of the object's bytes, 32 bytes: its name.
-  bytes hash = 1;
-  // The object's size in bytes, for METHOD_PUT. 0 for METHOD_GET, where
-  // only the store knows it.
-  uint64 size = 2;
-}
-
-// The client's answer to a DiskUrlRequest.
-message DiskUrlResponse {
-  // The op_id of the DiskUrlRequest this answers. An answer for a
-  // request the server isn't waiting for is ignored.
-  string op_id = 1;
-  oneof result {
-    // The client won't sign them, and why (for the server's log and
-    // DiskResult.error). Whatever needed the objects fails: the code's
-    // file operation with an OSError (EIO), or the storing of the run's
-    // changes.
-    string error = 2;
-    // The URLs.
-    DiskUrls urls = 3;
-  }
-}
-
-message DiskUrls {
-  // One for each of the request's objects, in the request's order.
-  repeated DiskUrl urls = 1;
-}
-
-// A URL that authorizes one request for one object.
-message DiskUrl {
-  // An http or https URL. It is a credential: the server doesn't log it.
-  string url = 1;
-  // Headers the request must carry for the URL to be valid: those its
-  // signature covers, other than Host and Content-Length, which the server
-  // sends as the URL and the object's size have them.
-  repeated HttpHeader headers = 2;
-}
-
 // What a run left of one of its disks; see ExecuteResult.disks.
 message DiskResult {
   // The disk's path, as in ExecuteRequest.disks.
@@ -539,7 +460,7 @@ message DiskResult {
   // Whether `root` is a new version, stored in full.
   bool changed = 3;
   // Why the disk couldn't be opened, or its changes couldn't be stored:
-  // the store refused or failed, the client didn't sign, or the disk's
+  // the store (the disk's or a layer's) refused or failed, or the disk's
   // filesystem stopped. The run has then failed
   // (FAILURE_KIND_SANDBOX_ERROR, unless it had failed already), and the
   // disk is as the request's root has it. Empty otherwise.

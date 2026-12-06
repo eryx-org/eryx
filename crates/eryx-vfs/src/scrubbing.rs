@@ -160,10 +160,6 @@ impl<S> ScrubbingStorage<S> {
 
 #[async_trait]
 impl<S: VfsStorage> VfsStorage for ScrubbingStorage<S> {
-    fn runs_to_completion(&self) -> bool {
-        self.inner.runs_to_completion()
-    }
-
     async fn read(&self, path: &str) -> VfsResult<Vec<u8>> {
         self.inner.read(path).await
     }

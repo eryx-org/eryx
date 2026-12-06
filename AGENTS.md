@@ -51,7 +51,7 @@ crates/
 │                          # is its own (0.0.0), not the workspace's: the
 │                          # guest's lock records it
 └── eryx-guest-fs/         # eryx-diskfs as a guest (wasm32-unknown-unknown):
-                           # what eryx-vfs's GuestFsStorage runs, and what
+                           # what eryx-vfs's GuestFsMount runs, and what
                            # eryx-server embeds to serve ExecuteRequest.disks
                            # (`mise run build-fs-guest`, or ERYX_DISK_FS_WASM
                            # for its build script). Its own workspace, like

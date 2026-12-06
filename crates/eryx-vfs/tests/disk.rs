@@ -1,14 +1,14 @@
-//! `GuestFsStorage` on a disk: files in a disk of opaque chunks, with
-//! the filesystem a WebAssembly guest of its own.
+//! `GuestFsMount` on a disk: files in a disk of opaque chunks, with the
+//! filesystem a WebAssembly guest of its own, and a WASI program's
+//! descriptors on the mount routed to the guest's.
 //!
 //! The filesystem guest (crates/eryx-guest-fs) is built on first use, which
-//! needs the `wasm32-unknown-unknown` target; the tests that run a program
-//! against the disk also build the WASI 0.3 probe
-//! (tests/fixtures/p3-fs-probe), which needs `wasm32-wasip3`.
+//! needs the `wasm32-unknown-unknown` target, and so is the WASI 0.3 probe
+//! every test drives the mount with (tests/fixtures/p3-fs-probe), which
+//! needs `wasm32-wasip3`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -19,10 +19,10 @@ use eryx_disk::{
     Device, DeviceError, Disk, DiskOptions, Geometry, Hash, MemoryDevice, MemoryObjects,
 };
 use eryx_vfs::{
-    ArcStorage, DirPerms, FilePerms, GuestFs, GuestFsBacking, GuestFsOptions, GuestFsState,
-    GuestFsStorage, HybridVfsCtx, HybridVfsState, HybridVfsView, VfsError, VfsStorage,
-    add_hybrid_vfs_to_linker_p3,
+    ArcStorage, GuestFs, GuestFsMount, GuestFsOptions, HybridVfsCtx, HybridVfsState, HybridVfsView,
+    VfsError, add_hybrid_vfs_to_linker_p3,
 };
+use tokio::sync::{Mutex, Semaphore};
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
@@ -86,34 +86,46 @@ fn formatting() -> GuestFsOptions {
     }
 }
 
-/// A new disk in `objects`, mounted at `/data`.
-async fn new_disk(objects: &Arc<MemoryObjects>) -> Arc<GuestFsStorage<Disk>> {
-    let disk = Disk::create(objects.clone(), GEOMETRY, DiskOptions::default());
-    Arc::new(
-        GuestFsStorage::mount(guest(), disk, "/data", formatting())
-            .await
-            .unwrap(),
-    )
+/// A device, shared with the mount, which lets go of it once it ends.
+fn shared<D>(device: D) -> Arc<Mutex<D>> {
+    Arc::new(Mutex::new(device))
 }
 
-/// The version `root` of a disk in `objects`, mounted at `/data`.
-async fn open_disk(objects: &Arc<MemoryObjects>, root: Hash) -> Arc<GuestFsStorage<Disk>> {
-    let disk = Disk::open(objects.clone(), root, DiskOptions::default())
+/// A disk's version, mounted: a new one for `None`.
+async fn mount_disk(
+    objects: &Arc<MemoryObjects>,
+    root: Option<Hash>,
+) -> (GuestFsMount, Arc<Mutex<Disk>>) {
+    let disk = match root {
+        Some(root) => Disk::open(objects.clone(), root, DiskOptions::default())
+            .await
+            .unwrap(),
+        None => Disk::create(objects.clone(), GEOMETRY, DiskOptions::default()),
+    };
+    let disk = shared(disk);
+    let options = GuestFsOptions {
+        format: root.is_none(),
+        ..GuestFsOptions::default()
+    };
+    let mount = GuestFsMount::mount(guest(), disk.clone(), options)
         .await
         .unwrap();
-    let options = GuestFsOptions::default();
-    Arc::new(
-        GuestFsStorage::mount(guest(), disk, "/data", options)
-            .await
-            .unwrap(),
-    )
+    (mount, disk)
 }
 
-/// Unmount, and land what the run flushed as the disk's next version.
-async fn finish(storage: &GuestFsStorage<Disk>) -> Option<Hash> {
-    let unmounted = storage.unmount().await.unwrap();
-    unmounted.synced.unwrap();
-    unmounted.backing.finish().await.unwrap().root
+/// What a run of `disk` lands: the root of its next version, if it has one.
+async fn land(disk: Arc<Mutex<Disk>>) -> Option<Hash> {
+    let disk = Arc::try_unwrap(disk)
+        .expect("the mount let go of the disk")
+        .into_inner();
+    disk.finish().await.unwrap().root
+}
+
+/// Unmount, and land what the run left as the disk's next version.
+async fn finish(mount: GuestFsMount, disk: Arc<Mutex<Disk>>) -> Option<Hash> {
+    mount.unmount().await.unwrap().synced.unwrap();
+    drop(mount);
+    land(disk).await
 }
 
 #[track_caller]
@@ -121,7 +133,8 @@ fn sound(problems: Vec<String>) {
     assert_eq!(problems, Vec::<String>::new());
 }
 
-/// Bytes that don't compress, different for every seed.
+/// Bytes that don't compress, different for every seed: the probe's
+/// `noise`.
 fn noise(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     (0..len)
@@ -134,903 +147,20 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A backing that offers a guest nothing.
-struct Nothing;
-
-impl GuestFsBacking for Nothing {
-    fn add_to_linker(_: &mut Linker<GuestFsState<Self>>) -> wasmtime::Result<()> {
-        Ok(())
-    }
-}
-
-/// A backing that isn't a [`Device`]: it serves the guest's imports itself,
-/// from chunks it keeps in memory, and counts what it is asked.
-#[derive(Default)]
-struct Counted {
-    chunks: std::collections::HashMap<u32, Vec<u8>>,
-    gets: usize,
-    puts: usize,
-    flushes: usize,
-}
-
-mod on_disk {
-    wasmtime::component::bindgen!({
-        path: "wit-disk",
-        world: "on-disk",
-        imports: { default: async },
+/// What the probe's `sum` prints for `data`.
+fn sum(data: &[u8]) -> String {
+    let hash = data.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
+    format!("{} {hash:016x}", data.len())
 }
 
-use on_disk::eryx::disk::device as wit_device;
-
-impl wit_device::Host for Counted {
-    async fn get_geometry(&mut self) -> wit_device::Geometry {
-        wit_device::Geometry {
-            chunk_max: GEOMETRY.chunk_max,
-            chunk_count: GEOMETRY.chunk_count,
-        }
-    }
-
-    async fn get(&mut self, index: u32) -> Result<Option<Vec<u8>>, wit_device::Error> {
-        self.gets += 1;
-        Ok(self.chunks.get(&index).cloned())
-    }
-
-    async fn put(&mut self, index: u32, data: Vec<u8>) -> Result<(), wit_device::Error> {
-        self.puts += 1;
-        self.chunks.insert(index, data);
-        Ok(())
-    }
-
-    async fn discard(&mut self, first: u32, count: u32) -> Result<(), wit_device::Error> {
-        for index in first..first.saturating_add(count) {
-            self.chunks.remove(&index);
-        }
-        Ok(())
-    }
-
-    async fn flush(&mut self) -> Result<(), wit_device::Error> {
-        self.flushes += 1;
-        Ok(())
-    }
-}
-
-impl GuestFsBacking for Counted {
-    fn add_to_linker(linker: &mut Linker<GuestFsState<Self>>) -> wasmtime::Result<()> {
-        wit_device::add_to_linker::<_, wasmtime::component::HasSelf<Self>>(linker, |state| {
-            state.backing()
-        })
-    }
-}
-
-/// What a guest is kept in is its backing's business, not the storage's: a
-/// backing defines the guest's imports, and gets itself back at the end.
-#[tokio::test]
-async fn a_backing_of_ones_own_serves_the_guest() {
-    guest().runs_on::<Counted>().unwrap();
-    let storage = GuestFsStorage::mount(guest(), Counted::default(), "/data", formatting())
-        .await
-        .unwrap();
-    storage.write("/data/a.txt", b"kept").await.unwrap();
-    let unmounted = storage.unmount().await.unwrap();
-    unmounted.synced.unwrap();
-    let backing = unmounted.backing;
-    assert!(
-        backing.puts > 0 && backing.flushes > 0,
-        "nothing was stored"
-    );
-
-    // The same chunks, mounted again, hold the file.
-    let storage = GuestFsStorage::mount(guest(), backing, "/data", GuestFsOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(storage.read("/data/a.txt").await.unwrap(), b"kept");
-    assert!(storage.abandon().await.unwrap().gets > 0);
-}
-
-#[tokio::test]
-async fn the_guest_is_given_a_disk_and_a_clock_and_nothing_else() {
-    // What the guest asks for: chunks and the time. No WASI, no directory.
-    let engine = Engine::default();
-    let component = Component::new(&engine, guest_component()).unwrap();
-    let mut imports: Vec<String> = component
-        .component_type()
-        .imports(&engine)
-        .map(|(name, _)| name.to_string())
-        .collect();
-    imports.sort();
-    assert_eq!(
-        imports,
-        ["eryx:disk/device@0.1.0", "eryx:guest-fs/clock@0.1.0"]
-    );
-
-    // And what it is given is what its backing offers, with the time: a
-    // device offers itself, so the guest runs on one.
-    guest().runs_on::<MemoryDevice>().unwrap();
-    guest().runs_on::<Disk>().unwrap();
-    // On a backing that offers nothing, its import is one nobody answers:
-    // it is not started, here or when it is mounted. A guest that grew a
-    // WASI import would fare the same on a device.
-    let error = format!("{:#}", guest().runs_on::<Nothing>().unwrap_err());
-    assert!(error.contains("eryx:disk/device"), "{error}");
-    let refused = GuestFsStorage::mount(guest(), Nothing, "/data", formatting()).await;
-    assert!(
-        matches!(&refused, Err(VfsError::Storage(why)) if why.contains("did not start")),
-        "{refused:?}"
-    );
-
-    // Something that serves no filesystem is not a filesystem guest.
-    let other = r#"(component (import "wasi:cli/environment@0.2.0" (instance)))"#;
-    let error = GuestFs::new(other.as_bytes()).unwrap_err().to_string();
-    assert!(error.contains("eryx:guest-fs/filesystem"), "{error}");
-}
-
-#[tokio::test]
-async fn a_disk_serves_files_as_any_storage_does() {
-    let objects = Arc::new(MemoryObjects::new());
-    let storage = new_disk(&objects).await;
-
-    // The mount point is the disk's root.
-    assert!(storage.stat("/data").await.unwrap().is_dir);
-    assert!(storage.exists("/data").await.unwrap());
-    assert_eq!(storage.list("/data").await.unwrap().len(), 0);
-    storage.mkdir_sync("/data").unwrap();
-    assert!(storage.mkdir_sync("/data/x").is_err());
-
-    storage.write("/data/a.txt", b"hello").await.unwrap();
-    assert_eq!(storage.read("/data/a.txt").await.unwrap(), b"hello");
-    assert_eq!(storage.append("/data/a.txt", b" world").await.unwrap(), 11);
-    assert_eq!(
-        storage.read_at("/data/a.txt", 6, 100).await.unwrap(),
-        b"world"
-    );
-    assert_eq!(storage.read_at("/data/a.txt", 11, 5).await.unwrap(), b"");
-    storage.write_at("/data/a.txt", 13, b"!").await.unwrap();
-    assert_eq!(
-        storage.read("/data/a.txt").await.unwrap(),
-        b"hello world\0\0!"
-    );
-    storage.set_size("/data/a.txt", 5).await.unwrap();
-    // Writing replaces what was there.
-    storage.write("/data/a.txt", b"hi").await.unwrap();
-    assert_eq!(storage.read("/data/a.txt").await.unwrap(), b"hi");
-    let meta = storage.stat("/data/a.txt").await.unwrap();
-    assert_eq!((meta.is_dir, meta.size), (false, 2));
-
-    // Made by whoever asks first, and only by them if they insist.
-    assert!(storage.create_file("/data/new", true).await.unwrap());
-    assert!(!storage.create_file("/data/new", false).await.unwrap());
-    assert!(matches!(
-        storage.create_file("/data/new", true).await,
-        Err(VfsError::AlreadyExists(_))
-    ));
-    // Appending and writing at an offset make the file too.
-    assert_eq!(storage.append("/data/log", b"one\n").await.unwrap(), 4);
-    storage.write_at("/data/empty", 0, b"").await.unwrap();
-    assert_eq!(storage.stat("/data/empty").await.unwrap().size, 0);
-
-    storage.mkdir("/data/sub").await.unwrap();
-    assert!(!storage.create_file("/data/sub", false).await.unwrap());
-    storage.mkdir("/data/sub/deep").await.unwrap();
-    storage
-        .rename("/data/a.txt", "/data/sub/deep/b.txt")
-        .await
-        .unwrap();
-    assert!(!storage.exists("/data/a.txt").await.unwrap());
-    assert_eq!(storage.read("/data/sub/deep/b.txt").await.unwrap(), b"hi");
-    let names = |entries: Vec<eryx_vfs::DirEntry>| -> Vec<(String, bool, u64)> {
-        entries
-            .into_iter()
-            .map(|e| (e.name, e.metadata.is_dir, e.metadata.size))
-            .collect()
-    };
-    assert_eq!(
-        names(storage.list("/data").await.unwrap()),
-        [
-            ("empty".to_string(), false, 0),
-            ("log".to_string(), false, 4),
-            ("new".to_string(), false, 0),
-            ("sub".to_string(), true, 0),
-        ]
-    );
-
-    let at = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
-    storage
-        .set_times("/data/log", None, Some(at))
-        .await
-        .unwrap();
-    assert_eq!(storage.stat("/data/log").await.unwrap().modified, at);
-
-    // What a storage says when it can't.
-    let kind = |result: Result<(), VfsError>| std::mem::discriminant(&result.unwrap_err());
-    let is = |error: VfsError| std::mem::discriminant(&error);
-    assert_eq!(
-        kind(storage.read("/data/nope").await.map(drop)),
-        is(VfsError::NotFound(String::new()))
-    );
-    assert_eq!(
-        kind(storage.read("/data/sub").await.map(drop)),
-        is(VfsError::NotFile(String::new()))
-    );
-    assert_eq!(
-        kind(storage.list("/data/log").await.map(drop)),
-        is(VfsError::NotDirectory(String::new()))
-    );
-    assert_eq!(
-        kind(storage.mkdir("/data/sub").await),
-        is(VfsError::AlreadyExists(String::new()))
-    );
-    assert_eq!(
-        kind(storage.mkdir("/data/no/sub").await),
-        is(VfsError::NotFound(String::new()))
-    );
-    assert_eq!(
-        kind(storage.rmdir("/data/sub").await),
-        is(VfsError::DirectoryNotEmpty(String::new()))
-    );
-    assert_eq!(
-        kind(storage.rmdir("/data").await),
-        is(VfsError::PermissionDenied(String::new()))
-    );
-    assert_eq!(
-        kind(storage.delete("/data/sub").await),
-        is(VfsError::NotFile(String::new()))
-    );
-    assert_eq!(
-        kind(storage.delete("/data/nope").await),
-        is(VfsError::NotFound(String::new()))
-    );
-    assert_eq!(
-        kind(storage.set_size("/data/nope", 1).await),
-        is(VfsError::NotFound(String::new()))
-    );
-    assert_eq!(
-        kind(storage.rename("/data/sub", "/data/sub/deep/in").await),
-        is(VfsError::InvalidPath(String::new()))
-    );
-    // A path that isn't the disk's is nowhere, and what the storage says
-    // of a path never repeats it.
-    for outside in ["/other/a", "/database", "/"] {
-        let error = storage.read(outside).await.unwrap_err();
-        assert!(matches!(error, VfsError::NotFound(_)), "{outside}: {error}");
-    }
-    let error = storage
-        .read("/data/a-name-the-sandbox-chose")
-        .await
-        .unwrap_err();
-    assert!(!error.to_string().contains("a-name"), "{error}");
-    let long = format!("/data/{}", "x/".repeat(3000));
-    assert!(matches!(
-        storage.read(&long).await,
-        Err(VfsError::NameTooLong(_))
-    ));
-
-    storage.delete("/data/sub/deep/b.txt").await.unwrap();
-    storage.rmdir("/data/sub/deep").await.unwrap();
-    storage.rmdir("/data/sub").await.unwrap();
-    sound(storage.check(true).await.unwrap());
-    let usage = storage.usage().await.unwrap();
-    assert_eq!((usage.entries, usage.used_bytes), (4, 4));
-    assert_eq!(usage.total_bytes, 4096 * 64 * 1024);
-}
-
-#[tokio::test]
-async fn a_run_lands_a_version_the_next_run_opens() {
-    let objects = Arc::new(MemoryObjects::new());
-    let storage = new_disk(&objects).await;
-    let big = noise(1, 300_000);
-    storage.mkdir("/data/src").await.unwrap();
-    storage.write("/data/src/big", &big).await.unwrap();
-    storage.write("/data/note", b"first run").await.unwrap();
-    let first = finish(&storage).await.expect("a new disk has a version");
-    // Unmounted, the storage answers nothing.
-    assert!(storage.read("/data/note").await.is_err());
-    assert!(storage.unmount().await.is_err());
-
-    // A run that only reads lands nothing, and stores nothing.
-    let stored = objects.len();
-    let storage = open_disk(&objects, first).await;
-    assert_eq!(storage.read("/data/note").await.unwrap(), b"first run");
-    assert_eq!(storage.read("/data/src/big").await.unwrap(), big);
-    assert_eq!(storage.list("/data/src").await.unwrap().len(), 1);
-    // Nor do changes that find nothing to change.
-    assert!(!storage.create_file("/data/note", false).await.unwrap());
-    assert!(storage.mkdir("/data/src").await.is_err());
-    assert_eq!(finish(&storage).await, None);
-    assert_eq!(objects.len(), stored);
-
-    // A run that changes something lands the next version, and the one
-    // before is still there to open.
-    let storage = open_disk(&objects, first).await;
-    storage.append("/data/note", b", second run").await.unwrap();
-    storage.delete("/data/src/big").await.unwrap();
-    let second = finish(&storage).await.expect("the run changed the disk");
-    assert_ne!(second, first);
-
-    let storage = open_disk(&objects, second).await;
-    assert_eq!(
-        storage.read("/data/note").await.unwrap(),
-        b"first run, second run"
-    );
-    assert!(!storage.exists("/data/src/big").await.unwrap());
-    sound(storage.check(true).await.unwrap());
-    let storage = open_disk(&objects, first).await;
-    assert_eq!(storage.read("/data/src/big").await.unwrap(), big);
-    sound(storage.check(true).await.unwrap());
-}
-
-#[tokio::test]
-async fn what_was_not_synced_is_in_no_version() {
-    let objects = Arc::new(MemoryObjects::new());
-    let storage = new_disk(&objects).await;
-    storage.write("/data/kept", b"synced").await.unwrap();
-    storage.sync().await.unwrap();
-    storage.write("/data/lost", b"not synced").await.unwrap();
-
-    // The run is given up on: what it synced is what can be landed.
-    let disk = storage.abandon().await.unwrap();
-    assert!(storage.read("/data/kept").await.is_err());
-    let root = disk.finish().await.unwrap().root.unwrap();
-    let storage = open_disk(&objects, root).await;
-    assert_eq!(storage.read("/data/kept").await.unwrap(), b"synced");
-    assert!(!storage.exists("/data/lost").await.unwrap());
-    sound(storage.check(true).await.unwrap());
-
-    // A storage that is dropped lands nothing at all.
-    let stored = objects.len();
-    storage.write("/data/more", b"x").await.unwrap();
-    storage.sync().await.unwrap();
-    drop(storage);
-    tokio::task::yield_now().await;
-    let storage = open_disk(&objects, root).await;
-    assert!(!storage.exists("/data/more").await.unwrap());
-    // Its chunks were stored, and no version names them.
-    assert!(objects.len() > stored);
-}
-
-#[tokio::test]
-async fn a_read_only_disk_refuses_changes() {
-    let objects = Arc::new(MemoryObjects::new());
-    let storage = new_disk(&objects).await;
-    storage.write("/data/f", b"data").await.unwrap();
-    let root = finish(&storage).await.unwrap();
-
-    let disk = Disk::open(
-        objects.clone(),
-        root,
-        DiskOptions {
-            read_only: true,
-            ..DiskOptions::default()
-        },
-    )
-    .await
-    .unwrap();
-    let options = GuestFsOptions {
-        read_only: true,
-        ..GuestFsOptions::default()
-    };
-    let storage = GuestFsStorage::mount(guest(), disk, "/data", options)
-        .await
-        .unwrap();
-    assert_eq!(storage.read("/data/f").await.unwrap(), b"data");
-    for refused in [
-        storage.write("/data/f", b"x").await,
-        storage.write("/data/g", b"x").await,
-        storage.delete("/data/f").await,
-        storage.mkdir("/data/d").await,
-        storage.set_size("/data/f", 0).await,
-    ] {
-        assert!(
-            matches!(refused, Err(VfsError::PermissionDenied(_))),
-            "{refused:?}"
-        );
-    }
-    storage.sync().await.unwrap();
-    assert_eq!(finish(&storage).await, None);
-
-    // An empty disk is not formatted by a mount that may not write.
-    let empty = MemoryDevice::new(GEOMETRY);
-    let options = GuestFsOptions {
-        read_only: true,
-        format: true,
-        ..GuestFsOptions::default()
-    };
-    let refused = GuestFsStorage::mount(guest(), empty, "/data", options).await;
-    assert!(matches!(refused, Err(VfsError::Storage(_))));
-    let empty = MemoryDevice::new(GEOMETRY);
-    let refused = GuestFsStorage::mount(guest(), empty, "/data", GuestFsOptions::default()).await;
-    assert!(matches!(refused, Err(VfsError::Storage(_))));
-}
-
-/// A device whose storage can be made to fail, to never answer, or to wait
-/// before it stores anything.
-struct Unreliable {
-    inner: MemoryDevice,
-    fail_puts: Arc<AtomicBool>,
-    hang: Arc<AtomicBool>,
-    /// Closed, every `put` waits for it to open.
-    gate: Option<Arc<tokio::sync::Semaphore>>,
-}
-
-#[async_trait::async_trait]
-impl Device for Unreliable {
-    fn geometry(&self) -> Geometry {
-        self.inner.geometry()
-    }
-
-    async fn get(&mut self, index: u32) -> Result<Option<Bytes>, DeviceError> {
-        if self.hang.load(Ordering::Relaxed) {
-            std::future::pending::<()>().await;
-        }
-        self.inner.get(index).await
-    }
-
-    async fn put(&mut self, index: u32, data: Bytes) -> Result<(), DeviceError> {
-        if let Some(gate) = &self.gate {
-            gate.acquire().await.unwrap().forget();
-        }
-        if self.fail_puts.load(Ordering::Relaxed) {
-            return Err(DeviceError::Failed);
-        }
-        self.inner.put(index, data).await
-    }
-
-    async fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
-        self.inner.discard(first, count).await
-    }
-
-    async fn flush(&mut self) -> Result<(), DeviceError> {
-        self.inner.flush().await
-    }
-}
-
-#[tokio::test]
-async fn storage_that_fails_stops_the_filesystem_and_nothing_else() {
-    let fail_puts = Arc::new(AtomicBool::new(false));
-    let device = Unreliable {
-        inner: MemoryDevice::new(GEOMETRY),
-        fail_puts: fail_puts.clone(),
-        hang: Arc::default(),
-        gate: None,
-    };
-    let storage = GuestFsStorage::mount(guest(), device, "/data", formatting())
-        .await
-        .unwrap();
-    storage.write("/data/kept", b"synced").await.unwrap();
-    storage.sync().await.unwrap();
-
-    // The disk stops storing. The run's changes can't be landed, and the
-    // filesystem says so for everything after.
-    fail_puts.store(true, Ordering::Relaxed);
-    storage.write("/data/lost", b"x").await.unwrap();
-    assert!(matches!(storage.sync().await, Err(VfsError::Io(_))));
-    fail_puts.store(false, Ordering::Relaxed);
-    assert!(matches!(storage.sync().await, Err(VfsError::Io(_))));
-    assert!(matches!(
-        storage.read("/data/kept").await,
-        Err(VfsError::Io(_))
-    ));
-
-    // What was flushed before is what the device has.
-    let unmounted = storage.unmount().await.unwrap();
-    assert!(unmounted.synced.is_err());
-    let device = unmounted.backing.inner;
-    let storage = GuestFsStorage::mount(guest(), device, "/data", GuestFsOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(storage.read("/data/kept").await.unwrap(), b"synced");
-    assert!(!storage.exists("/data/lost").await.unwrap());
-    sound(storage.check(true).await.unwrap());
-}
-
-#[tokio::test]
-async fn a_call_that_does_not_return_is_given_up_on() {
-    let hang = Arc::new(AtomicBool::new(false));
-    let mut inner = MemoryDevice::new(GEOMETRY);
-    // A disk with a file on it, mounted by a guest that has none of it in
-    // memory.
-    {
-        let storage = GuestFsStorage::mount(guest(), inner, "/data", formatting())
-            .await
-            .unwrap();
-        storage.write("/data/f", &noise(2, 200_000)).await.unwrap();
-        inner = storage.unmount().await.unwrap().backing;
-    }
-    let device = Unreliable {
-        inner,
-        fail_puts: Arc::default(),
-        hang: hang.clone(),
-        gate: None,
-    };
-    let options = GuestFsOptions {
-        call_timeout: Duration::from_millis(200),
-        ..GuestFsOptions::default()
-    };
-    let storage = GuestFsStorage::mount(guest(), device, "/data", options)
-        .await
-        .unwrap();
-    hang.store(true, Ordering::Relaxed);
-    let started = std::time::Instant::now();
-    assert!(matches!(
-        storage.read("/data/f").await,
-        Err(VfsError::Io(_))
-    ));
-    assert!(started.elapsed() < Duration::from_secs(5));
-    // The guest was cut off part-way: it is not asked anything again.
-    hang.store(false, Ordering::Relaxed);
-    assert!(matches!(
-        storage.stat("/data/f").await,
-        Err(VfsError::Io(_))
-    ));
-    assert!(storage.unmount().await.unwrap().synced.is_err());
-}
-
-/// A disk is whatever an earlier run left in it. One that holds anything
-/// but a filesystem costs that disk's guest, which fails or is stopped,
-/// and nothing of the host.
-#[tokio::test]
-async fn a_disk_that_was_tampered_with_fails_in_the_guest() {
-    let device = MemoryDevice::new(GEOMETRY);
-    let storage = GuestFsStorage::mount(guest(), device, "/data", formatting())
-        .await
-        .unwrap();
-    storage.mkdir("/data/dir").await.unwrap();
-    for file in 0..200u64 {
-        let data = noise(file, 3000);
-        storage
-            .write(&format!("/data/dir/file-{file}"), &data)
-            .await
-            .unwrap();
-    }
-    let mut good = storage.unmount().await.unwrap().backing;
-    let live: Vec<u32> = {
-        let mut live = Vec::new();
-        for index in 0..GEOMETRY.chunk_count {
-            if good.get(index).await.unwrap().is_some() {
-                live.push(index);
-            }
-        }
-        live
-    };
-    assert!(live.len() > 10);
-
-    // Every chunk in turn: cut short, filled with noise, or swapped for
-    // another's.
-    let mut refused = 0;
-    for (round, index) in live.iter().enumerate() {
-        let mut device = MemoryDevice::new(GEOMETRY);
-        for other in &live {
-            let chunk = good.get(*other).await.unwrap().unwrap();
-            device.put(*other, chunk).await.unwrap();
-        }
-        let chunk = good.get(*index).await.unwrap().unwrap();
-        let damaged: Bytes = match round % 3 {
-            0 => chunk.slice(..chunk.len() / 2),
-            1 => noise(round as u64, chunk.len()).into(),
-            _ => good
-                .get(live[(round + 1) % live.len()])
-                .await
-                .unwrap()
-                .unwrap(),
-        };
-        device.put(*index, damaged).await.unwrap();
-
-        let options = GuestFsOptions {
-            call_timeout: Duration::from_secs(20),
-            ..GuestFsOptions::default()
-        };
-        // Whatever it does, it comes back: with an answer, or an error.
-        let Ok(storage) = GuestFsStorage::mount(guest(), device, "/data", options).await else {
-            refused += 1;
-            continue;
-        };
-        let mut failed = storage.list("/data/dir").await.is_err();
-        for file in (0..200u64).step_by(7) {
-            match storage.read(&format!("/data/dir/file-{file}")).await {
-                Ok(data) => failed |= data != noise(file, 3000),
-                Err(_) => failed = true,
-            }
-        }
-        failed |= storage.write("/data/dir/new", b"x").await.is_err();
-        failed |= storage
-            .check(true)
-            .await
-            .map_or(true, |problems| !problems.is_empty());
-        failed |= storage.unmount().await.map_or(true, |u| u.synced.is_err());
-        refused += usize::from(failed);
-    }
-    // Most damage is noticed; none of it is the host's problem.
-    assert!(
-        refused * 2 > live.len(),
-        "{refused} of {} noticed",
-        live.len()
-    );
-}
-
-/// An operation that has begun is finished, whoever stops waiting for it:
-/// the guest is never left half-way through a call, and a sandbox that is
-/// stopped in the middle of one still has a filesystem to sync.
-#[tokio::test]
-async fn an_operation_is_finished_even_if_nobody_waits_for_it() {
-    let gate = Arc::new(tokio::sync::Semaphore::new(1000));
-    let device = Unreliable {
-        inner: MemoryDevice::new(GEOMETRY),
-        fail_puts: Arc::default(),
-        hang: Arc::default(),
-        gate: Some(gate.clone()),
-    };
-    let storage = GuestFsStorage::mount(guest(), device, "/data", formatting())
-        .await
-        .unwrap();
-    storage.write("/data/f", b"written").await.unwrap();
-
-    // The disk stops answering, and a sync is begun and given up on.
-    gate.forget_permits(1000);
-    {
-        let mut sync = std::pin::pin!(storage.sync());
-        let begun = std::future::poll_fn(|cx| std::task::Poll::Ready(sync.as_mut().poll(cx)));
-        assert!(begun.await.is_pending());
-    }
-    // An operation never polled does nothing at all.
-    drop(storage.write("/data/never", b"x"));
-
-    // The sync goes on by itself once the disk answers, and what comes
-    // after it waits its turn.
-    gate.add_permits(1000);
-    assert_eq!(storage.read("/data/f").await.unwrap(), b"written");
-    storage.write("/data/g", b"not synced").await.unwrap();
-    let device = storage.abandon().await.unwrap();
-    let storage = GuestFsStorage::mount(guest(), device.inner, "/data", GuestFsOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(storage.read("/data/f").await.unwrap(), b"written");
-    assert!(!storage.exists("/data/never").await.unwrap());
-    assert!(!storage.exists("/data/g").await.unwrap());
-}
-
-/// An operation that can't finish when it is first polled goes on by
-/// itself. A caller that then leaves its future alone, as a stream does
-/// between a write and the next time its program looks at it, holds up
-/// nobody: not the operation, and not the ones waiting for the guest
-/// behind it.
-#[tokio::test]
-async fn an_operation_left_unpolled_holds_up_nothing() {
-    use std::task::{Context, Poll, Waker};
-
-    let gate = Arc::new(tokio::sync::Semaphore::new(1000));
-    let device = Unreliable {
-        inner: MemoryDevice::new(GEOMETRY),
-        fail_puts: Arc::default(),
-        hang: Arc::default(),
-        gate: Some(gate.clone()),
-    };
-    let storage = GuestFsStorage::mount(guest(), device, "/data", formatting())
-        .await
-        .unwrap();
-    let storage = Arc::new(storage);
-    storage.write("/data/other", b"x").await.unwrap();
-    // From here every chunk the guest stores waits at the gate.
-    let open = gate.available_permits() as u32;
-    gate.acquire_many(open).await.unwrap().forget();
-
-    // More than a chunk of file data, so the guest stores one part-way
-    // through the write. Polled once, without a waker, and then left: what
-    // a stream's `write` does.
-    let data = noise(1, 200_000);
-    let mut write = Box::pin({
-        let (storage, data) = (storage.clone(), data.clone());
-        async move { storage.write_at("/data/big", 0, &data).await }
-    });
-    let polled = write.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-    assert!(matches!(polled, Poll::Pending));
-
-    // It has the guest, so another caller's operation waits its turn.
-    let stat = tokio::spawn({
-        let storage = storage.clone();
-        async move { storage.stat("/data/other").await }
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!stat.is_finished());
-
-    // The storage answers again. Nobody polls the write, and still it
-    // finishes and lets the next one in.
-    gate.add_permits(1000);
-    let stat = tokio::time::timeout(Duration::from_secs(10), stat)
-        .await
-        .expect("an unpolled operation held up the next one")
-        .unwrap();
-    assert_eq!(stat.unwrap().size, 1);
-    // Asked again, it has its answer ready.
-    tokio::time::timeout(Duration::from_secs(10), write)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(storage.read("/data/big").await.unwrap(), data);
-}
-
-/// A file is as long as the sandbox says it is, and holes cost it nothing.
-/// What a read returns is held on the host, so a read is bounded whatever
-/// the file claims.
-#[tokio::test]
-async fn a_read_returns_no_more_than_it_may() {
-    let options = GuestFsOptions {
-        max_read: 1 << 20,
-        ..formatting()
-    };
-    let storage = GuestFsStorage::mount(guest(), MemoryDevice::new(GEOMETRY), "/data", options)
-        .await
-        .unwrap();
-    let too_large = |result: Result<Vec<u8>, VfsError>| {
-        assert!(
-            matches!(&result, Err(VfsError::Storage(why)) if why.contains("too large")),
-            "{:?}",
-            result.map(|data| data.len())
-        );
-    };
-    // A terabyte of nothing, with a few bytes at its start.
-    storage.write("/data/huge", b"start").await.unwrap();
-    storage.set_size("/data/huge", 1 << 40).await.unwrap();
-    too_large(storage.read("/data/huge").await);
-    too_large(storage.read_at("/data/huge", 0, u64::MAX).await);
-    too_large(storage.read_at("/data/huge", 5, (1 << 20) + 1).await);
-    // Parts of it read as they should, up to the limit, and at its end.
-    let part = storage.read_at("/data/huge", 0, 1 << 20).await.unwrap();
-    assert_eq!((&part[..5], part.len()), (&b"start"[..], 1 << 20));
-    let end = storage
-        .read_at("/data/huge", (1 << 40) - 10, u64::MAX)
-        .await;
-    assert_eq!(end.unwrap(), [0; 10]);
-
-    // A file of exactly as much reads whole; a byte more does not.
-    let data = noise(9, 1 << 20);
-    storage.write("/data/fits", &data).await.unwrap();
-    assert_eq!(storage.read("/data/fits").await.unwrap(), data);
-    storage.append("/data/fits", b"x").await.unwrap();
-    too_large(storage.read("/data/fits").await);
-    // And a file that isn't there is still that.
-    assert!(matches!(
-        storage.read_at("/data/none", 0, u64::MAX).await,
-        Err(VfsError::NotFound(_))
-    ));
-}
-
-/// A full disk says so and loses nothing for it: a write over part of a
-/// file leaves the file as it was, and so does a write of its whole
-/// contents, which needs room for the new ones beside the old.
-#[tokio::test]
-async fn a_write_a_full_disk_has_no_room_for_changes_nothing() {
-    // 32 chunks of 64 KiB: two megabytes, less the filesystem's own.
-    let small = Geometry {
-        chunk_max: 64 * 1024 + 1,
-        chunk_count: 32,
-    };
-    let storage = GuestFsStorage::mount(guest(), MemoryDevice::new(small), "/data", formatting())
-        .await
-        .unwrap();
-    let full = |result: Result<(), VfsError>| {
-        assert!(
-            matches!(result, Err(VfsError::QuotaExceeded(_))),
-            "{result:?}"
-        );
-    };
-    let old = noise(1, 200_000);
-    storage.write("/data/f", &old).await.unwrap();
-    storage.write("/data/small", b"small").await.unwrap();
-    // Whole contents that fit beside the old ones replace them.
-    let next = noise(2, 150_000);
-    storage.write("/data/f", &next).await.unwrap();
-    assert_eq!(storage.read("/data/f").await.unwrap(), next);
-
-    // Fill what is left, a chunk at a time.
-    let mut filled = 0u64;
-    while storage
-        .write_at("/data/fill", filled, &noise(3, 65536))
-        .await
-        .is_ok()
-    {
-        filled += 65536;
-    }
-    assert!(filled > 1 << 20, "{filled}");
-    assert_eq!(storage.usage().await.unwrap().free_bytes, 0);
-
-    // Nothing more fits: not over what a file holds, not in place of it,
-    // and not in place of a file that isn't there, which is not made.
-    full(storage.write_at("/data/f", 10, &noise(4, 100_000)).await);
-    full(storage.write("/data/f", &noise(5, 150_000)).await);
-    full(storage.write("/data/small", &noise(6, 100_000)).await);
-    full(storage.write("/data/new", &noise(7, 100_000)).await);
-    assert_eq!(storage.read("/data/f").await.unwrap(), next);
-    assert_eq!(storage.read("/data/small").await.unwrap(), b"small");
-    assert!(!storage.exists("/data/new").await.unwrap());
-    sound(storage.check(true).await.unwrap());
-
-    // Emptying a file needs no room, and gives some back.
-    storage.write("/data/fill", &[]).await.unwrap();
-    storage.write("/data/f", &old).await.unwrap();
-    assert_eq!(storage.read("/data/f").await.unwrap(), old);
-    let device = storage.unmount().await.unwrap();
-    device.synced.unwrap();
-}
-
-#[tokio::test]
-async fn a_guest_is_held_to_its_memory() {
-    let device = MemoryDevice::new(GEOMETRY);
-    let options = GuestFsOptions {
-        // Less than the guest needs to hold a megabyte of file data.
-        max_memory: 4 << 20,
-        ..formatting()
-    };
-    let mounted = GuestFsStorage::mount(guest(), device, "/data", options).await;
-    let failed = match mounted {
-        Err(_) => true,
-        Ok(storage) => storage.write("/data/f", &noise(3, 8 << 20)).await.is_err(),
-    };
-    assert!(failed, "the guest used more memory than it was allowed");
-
-    // One with room says how much it took: more than what it was written,
-    // and no more than it was allowed.
-    let options = GuestFsOptions {
-        max_memory: 64 << 20,
-        ..formatting()
-    };
-    let storage = GuestFsStorage::mount(guest(), MemoryDevice::new(GEOMETRY), "/data", options)
-        .await
-        .unwrap();
-    storage.write("/data/f", &noise(3, 8 << 20)).await.unwrap();
-    let unmounted = storage.unmount().await.unwrap();
-    unmounted.synced.unwrap();
-    assert!(
-        (8 << 20..=64 << 20).contains(&unmounted.memory_peak),
-        "{}",
-        unmounted.memory_peak
-    );
-}
-
-#[tokio::test]
-async fn one_storage_is_used_by_many_at_once() {
-    let objects = Arc::new(MemoryObjects::new());
-    let storage = new_disk(&objects).await;
-    let writers: Vec<_> = (0..8u64)
-        .map(|writer| {
-            let storage = storage.clone();
-            tokio::spawn(async move {
-                for line in 0..50 {
-                    storage
-                        .append("/data/log", format!("w{writer}-{line:02}\n").as_bytes())
-                        .await
-                        .unwrap();
-                    storage
-                        .write(
-                            &format!("/data/w{writer}"),
-                            &noise(writer * 100 + line, 5000),
-                        )
-                        .await
-                        .unwrap();
-                }
-            })
-        })
-        .collect();
-    for writer in writers {
-        writer.await.unwrap();
-    }
-    // Every line once, whole: appends don't land on top of each other.
-    let log = String::from_utf8(storage.read("/data/log").await.unwrap()).unwrap();
-    let mut lines: Vec<&str> = log.lines().collect();
-    lines.sort_unstable();
-    let mut expected: Vec<String> = (0..8)
-        .flat_map(|w| (0..50).map(move |l| format!("w{w}-{l:02}")))
-        .collect();
-    expected.sort_unstable();
-    assert_eq!(lines, expected);
-    for writer in 0..8u64 {
-        let last = storage.read(&format!("/data/w{writer}")).await.unwrap();
-        assert_eq!(last, noise(writer * 100 + 49, 5000));
-    }
-    sound(storage.check(true).await.unwrap());
+fn ok() -> (i32, String) {
+    (0, "ok".to_string())
 }
 
 // ---------------------------------------------------------------------------
-// A WASI program on the disk
+// The probe: a WASI program with the mount as its /data
 // ---------------------------------------------------------------------------
 
 struct State {
@@ -1081,9 +211,9 @@ fn probe() -> &'static Component {
     })
 }
 
-/// Run the probe (see tests/fixtures/p3-fs-probe) with the disk as its
+/// Run the probe (see tests/fixtures/p3-fs-probe) with the mount as its
 /// `/data`, returning its exit code and what it printed.
-async fn run(storage: &Arc<GuestFsStorage<Disk>>, args: &[&str]) -> (i32, String) {
+async fn run(mount: &GuestFsMount, args: &[&str]) -> (i32, String) {
     let engine = probe_engine();
     let mut linker = Linker::<State>::new(engine);
     wasmtime_wasi::p3::add_to_linker(&mut linker).unwrap();
@@ -1094,12 +224,7 @@ async fn run(storage: &Arc<GuestFsStorage<Disk>>, args: &[&str]) -> (i32, String
     // is mounted nowhere.
     let unused = ArcStorage::new(Arc::new(eryx_vfs::InMemoryStorage::new()));
     let mut vfs = HybridVfsCtx::new(unused);
-    vfs.add_storage_preopen(
-        "/data",
-        ArcStorage::new(storage.clone()),
-        DirPerms::all(),
-        FilePerms::all(),
-    );
+    vfs.add_guest_fs_preopen("/data", mount.clone());
     let stdout = MemoryOutputPipe::new(1 << 20);
     let wasi = WasiCtx::builder()
         .args(&[&["probe"], args].concat())
@@ -1134,142 +259,1081 @@ async fn run(storage: &Arc<GuestFsStorage<Disk>>, args: &[&str]) -> (i32, String
     (code, out.trim_end().to_string())
 }
 
-#[tokio::test]
-async fn a_program_reads_and_writes_files_on_a_disk() {
-    let objects = Arc::new(MemoryObjects::new());
-    let storage = new_disk(&objects).await;
+// ---------------------------------------------------------------------------
+// The guest
+// ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn the_guest_is_given_a_disk_a_clock_and_streams_and_nothing_else() {
+    // What the guest asks for: chunks, the time, and the streams its files
+    // are read and written through. No more of WASI, and no directory.
+    let engine = Engine::default();
+    let component = Component::new(&engine, guest_component()).unwrap();
+    let mut imports: Vec<String> = component
+        .component_type()
+        .imports(&engine)
+        .map(|(name, _)| name.to_string())
+        .collect();
+    imports.sort();
     assert_eq!(
-        run(&storage, &["write", "/data/a.txt", "hello"]).await,
-        (0, "ok".into())
+        imports,
+        [
+            "eryx:disk/device@0.1.0",
+            "wasi:clocks/wall-clock@0.2.12",
+            "wasi:io/error@0.2.12",
+            "wasi:io/streams@0.2.12",
+        ]
     );
-    assert_eq!(storage.read("/data/a.txt").await.unwrap(), b"hello");
-    storage
-        .write("/data/b.txt", b"from the host")
+
+    // Something that serves no filesystem is not a filesystem guest.
+    for other in [
+        "(component)",
+        r#"(component (import "wasi:cli/environment@0.2.0" (instance)))"#,
+    ] {
+        let error = format!("{:#}", GuestFs::new(other.as_bytes()).unwrap_err());
+        assert!(error.contains("exports no wasi:filesystem"), "{error}");
+    }
+}
+
+/// What a device does with its chunks is its own business: a mount asks it
+/// for them by number, and lets go of it at the end.
+#[tokio::test]
+async fn a_device_of_ones_own_serves_the_guest() {
+    #[derive(Default)]
+    struct Counted {
+        chunks: std::collections::HashMap<u32, Bytes>,
+        gets: usize,
+        puts: usize,
+        flushes: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl Device for Counted {
+        fn geometry(&self) -> Geometry {
+            GEOMETRY
+        }
+
+        async fn get(&mut self, index: u32) -> Result<Option<Bytes>, DeviceError> {
+            self.gets += 1;
+            Ok(self.chunks.get(&index).cloned())
+        }
+
+        async fn put(&mut self, index: u32, data: Bytes) -> Result<(), DeviceError> {
+            self.puts += 1;
+            self.chunks.insert(index, data);
+            Ok(())
+        }
+
+        async fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+            for index in first..first.saturating_add(count) {
+                self.chunks.remove(&index);
+            }
+            Ok(())
+        }
+
+        async fn flush(&mut self) -> Result<(), DeviceError> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    let device = shared(Counted::default());
+    let mount = GuestFsMount::mount(guest(), device.clone(), formatting())
+        .await
+        .unwrap();
+    assert_eq!(run(&mount, &["write", "/data/a.txt", "kept"]).await, ok());
+    mount.unmount().await.unwrap().synced.unwrap();
+    {
+        let device = device.lock().await;
+        assert!(device.puts > 0 && device.flushes > 0, "nothing was stored");
+    }
+
+    // The same chunks, mounted again, hold the file.
+    let gets = device.lock().await.gets;
+    let mount = GuestFsMount::mount(guest(), device.clone(), GuestFsOptions::default())
         .await
         .unwrap();
     assert_eq!(
-        run(&storage, &["read", "/data/b.txt"]).await,
-        (0, "from the host".into())
+        run(&mount, &["read", "/data/a.txt"]).await,
+        (0, "kept".into())
+    );
+    mount.abandon().await;
+    assert!(device.lock().await.gets > gets);
+    // Ended, the mount has let go of the device.
+    drop(mount);
+    assert_eq!(Arc::strong_count(&device), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_program_reads_and_writes_files_on_a_disk() {
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk) = mount_disk(&objects, None).await;
+
+    // The mount point is the disk's root, empty.
+    assert_eq!(run(&mount, &["ls", "/data"]).await, (0, "".into()));
+    assert_eq!(run(&mount, &["write", "/data/a.txt", "hello"]).await, ok());
+    assert_eq!(
+        run(&mount, &["read", "/data/a.txt"]).await,
+        (0, "hello".into())
     );
     assert_eq!(
-        run(&storage, &["append", "/data/a.txt", " world"]).await,
-        (0, "ok".into())
-    );
-    assert_eq!(storage.read("/data/a.txt").await.unwrap(), b"hello world");
-    assert_eq!(
-        run(&storage, &["mkdir", "/data/sub"]).await,
-        (0, "ok".into())
+        run(&mount, &["append", "/data/a.txt", " world"]).await,
+        ok()
     );
     assert_eq!(
-        run(&storage, &["rename", "/data/b.txt", "/data/sub/c.txt"]).await,
-        (0, "ok".into())
+        run(&mount, &["write", "/data/b.txt", "from the probe"]).await,
+        ok()
+    );
+    assert_eq!(run(&mount, &["mkdir", "/data/sub"]).await, ok());
+    assert_eq!(
+        run(&mount, &["rename", "/data/b.txt", "/data/sub/c.txt"]).await,
+        ok()
     );
     assert_eq!(
-        run(&storage, &["ls", "/data"]).await,
-        (0, "a.txt\nsub".into())
+        run(&mount, &["ls", "/data", "--", "read", "/data/sub/c.txt"]).await,
+        (0, "a.txt\nsub\nfrom the probe".into())
     );
+    assert_eq!(run(&mount, &["excl", "/data/lock"]).await, ok());
     assert_eq!(
-        run(&storage, &["excl", "/data/lock"]).await,
-        (0, "ok".into())
-    );
-    assert_eq!(
-        run(&storage, &["excl", "/data/lock"]).await,
+        run(&mount, &["excl", "/data/lock"]).await,
         (1, "error: AlreadyExists".into())
     );
     assert_eq!(
-        run(&storage, &["read", "/data/nope"]).await,
+        run(&mount, &["read", "/data/nope"]).await,
         (1, "error: NotFound".into())
     );
     assert_eq!(
-        run(&storage, &["rm", "/data/sub/c.txt"]).await,
-        (0, "ok".into())
+        run(&mount, &["rmdir", "/data/sub"]).await,
+        (1, "error: DirectoryNotEmpty".into())
     );
-    assert_eq!(run(&storage, &["ls", "/data/sub"]).await, (0, "".into()));
+    assert_eq!(run(&mount, &["rm", "/data/sub/c.txt"]).await, ok());
+    assert_eq!(run(&mount, &["ls", "/data/sub"]).await, (0, "".into()));
+    assert_eq!(
+        run(&mount, &["rm", "/data/sub"]).await,
+        (1, "error: IsADirectory".into())
+    );
+
+    // Bytes at an offset, and a file cut short.
+    assert_eq!(
+        run(&mount, &["noise", "/data/n", "7", "100000"]).await,
+        ok()
+    );
+    assert_eq!(
+        run(&mount, &["noiseat", "/data/n", "70000", "8", "50000"]).await,
+        ok()
+    );
+    let mut n = noise(7, 100_000);
+    n.truncate(70_000);
+    n.extend(noise(8, 50_000));
+    assert_eq!(run(&mount, &["sum", "/data/n"]).await, (0, sum(&n)));
+    assert_eq!(run(&mount, &["truncate", "/data/n", "1000"]).await, ok());
+    assert_eq!(run(&mount, &["sum", "/data/n"]).await, (0, sum(&n[..1000])));
 
     // A megabyte and a half, written 64 KiB at a time through a stream.
+    assert_eq!(run(&mount, &["fill", "/data/big", "1572864"]).await, ok());
     assert_eq!(
-        run(&storage, &["fill", "/data/big", "1572864"]).await,
-        (0, "ok".into())
+        run(&mount, &["sum", "/data/big"]).await,
+        (0, sum(&vec![b'x'; 1_572_864]))
     );
-    let big = storage.read("/data/big").await.unwrap();
-    assert_eq!(big.len(), 1_572_864);
-    assert!(big.iter().all(|b| *b == b'x'));
 
     // A file read after its name is gone, which is gone for good once it
     // is closed.
-    storage.write("/data/t", b"spooled").await.unwrap();
+    assert_eq!(run(&mount, &["write", "/data/t", "spooled"]).await, ok());
     assert_eq!(
-        run(&storage, &["unlinkread", "/data/t"]).await,
+        run(&mount, &["unlinkread", "/data/t"]).await,
         (0, "spooled".into())
     );
-    assert!(!storage.exists("/data/t").await.unwrap());
+    assert_eq!(
+        run(&mount, &["ls", "/data"]).await,
+        (0, "a.txt\nbig\nlock\nn\nsub".into())
+    );
 
     // And it is all there for the next run.
-    sound(storage.check(true).await.unwrap());
-    let root = finish(&storage).await.unwrap();
-    let storage = open_disk(&objects, root).await;
+    sound(mount.check(true).await.unwrap());
+    let usage = mount.usage().await.unwrap();
+    assert_eq!(usage.entries, 6);
+    assert_eq!(usage.total_bytes, 4096 * 64 * 1024);
+    let root = finish(mount, disk).await.unwrap();
+    let (mount, _disk) = mount_disk(&objects, Some(root)).await;
     assert_eq!(
-        run(&storage, &["read", "/data/a.txt"]).await,
+        run(&mount, &["read", "/data/a.txt"]).await,
         (0, "hello world".into())
     );
     assert_eq!(
-        run(&storage, &["ls", "/data"]).await,
-        (0, "a.txt\nbig\nlock\nsub".into())
+        run(&mount, &["ls", "/data"]).await,
+        (0, "a.txt\nbig\nlock\nn\nsub".into())
     );
 }
 
+/// Nothing leads out of a disk: not a path, not `..`, not a link. Paths
+/// that would are refused as on any of the sandbox's mounts.
 #[tokio::test]
 async fn a_program_cannot_leave_the_disk() {
     let objects = Arc::new(MemoryObjects::new());
-    let storage = new_disk(&objects).await;
-    storage.mkdir("/data/sub").await.unwrap();
-    storage.write("/data/inside", b"in").await.unwrap();
-    for path in [
-        "/outside",
-        "/etc/passwd",
-        "/data/../outside",
-        "/data/sub/../../outside",
-    ] {
-        let (code, out) = run(&storage, &["read", path]).await;
+    let (mount, _disk) = mount_disk(&objects, None).await;
+    assert_eq!(
+        run(
+            &mount,
+            &["mkdir", "/data/sub", "--", "write", "/data/inside", "in"]
+        )
+        .await,
+        (0, "ok\nok".into())
+    );
+    for path in ["/outside", "/etc/passwd"] {
+        let (code, out) = run(&mount, &["read", path]).await;
         assert_eq!(code, 1, "{path}: {out}");
     }
-    let (code, out) = run(&storage, &["write", "/data/sub/../../escaped", "x"]).await;
-    assert_eq!(code, 1, "{out}");
+    for path in ["/data/../outside", "/data/sub/../../outside", "/data/.."] {
+        assert_eq!(
+            run(&mount, &["read", path]).await,
+            (1, "error: PermissionDenied".into()),
+            "{path}"
+        );
+    }
     assert_eq!(
-        storage
-            .list("/data")
-            .await
-            .unwrap()
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect::<Vec<_>>(),
-        ["inside", "sub"]
+        run(&mount, &["write", "/data/sub/../../escaped", "x"]).await,
+        (1, "error: PermissionDenied".into())
+    );
+    // Climbing back up to the mount itself is fine.
+    assert_eq!(
+        run(&mount, &["read", "/data/sub/../inside"]).await,
+        (0, "in".into())
+    );
+    // A link is followed by the filesystem, which has nothing above its
+    // root, and can't be made to lead out of the mount.
+    assert_eq!(
+        run(&mount, &["symlink", "../../../etc", "/data/sub/up"]).await,
+        ok()
+    );
+    assert_eq!(
+        run(&mount, &["realpath", "/data/sub/up"]).await,
+        (1, "error: NotFound".into())
+    );
+    assert_eq!(
+        run(&mount, &["symlink", "/etc", "/data/etc"]).await,
+        (1, "error: PermissionDenied".into())
+    );
+    assert_eq!(
+        run(&mount, &["ls", "/data"]).await,
+        (0, "inside\nsub".into())
     );
 }
 
-/// Programs appending to one file at once, a line a write, through streams:
-/// every line lands once. A storage that finishes what it starts is never
-/// asked to start a write twice.
+/// A program makes and follows links on a disk through wasi-libc as pnpm
+/// does: a package's files hard links to a store's, its directory a
+/// relative symbolic link, `lstat` and `O_NOFOLLOW` to tell the links from
+/// what they lead to, and link counts and inode numbers to tell files
+/// apart. The next run finds them all as they were.
+#[tokio::test]
+async fn a_program_links_files_on_a_disk() {
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk) = mount_disk(&objects, None).await;
+    assert_eq!(
+        run(
+            &mount,
+            &[
+                "mkdir",
+                "/data/pkg",
+                "--",
+                "write",
+                "/data/pkg/index.js",
+                "exports.one = 1"
+            ]
+        )
+        .await,
+        (0, "ok\nok".into())
+    );
+
+    // A hard link: one file, the same number and two names under each name.
+    assert_eq!(
+        run(&mount, &["link", "/data/pkg/index.js", "/data/pkg/hard.js"]).await,
+        ok()
+    );
+    let (code, index) = run(&mount, &["stat", "/data/pkg/index.js"]).await;
+    assert!(code == 0 && index.starts_with("file 2 "), "{index}");
+    assert_eq!(
+        run(&mount, &["lstat", "/data/pkg/hard.js"]).await,
+        (0, index.clone())
+    );
+    // A write under one name is read under the other, and renaming one
+    // over the other changes nothing: they are one file.
+    assert_eq!(
+        run(
+            &mount,
+            &["append", "/data/pkg/hard.js", "; exports.two = 2"]
+        )
+        .await,
+        ok()
+    );
+    assert_eq!(
+        run(&mount, &["read", "/data/pkg/index.js"]).await,
+        (0, "exports.one = 1; exports.two = 2".into())
+    );
+    assert_eq!(
+        run(
+            &mount,
+            &["rename", "/data/pkg/hard.js", "/data/pkg/index.js"]
+        )
+        .await,
+        ok()
+    );
+    assert_eq!(
+        run(&mount, &["stat", "/data/pkg/hard.js"]).await,
+        (0, index.clone())
+    );
+
+    // A symbolic link to a directory, relative as pnpm makes them.
+    assert_eq!(run(&mount, &["mkdir", "/data/node_modules"]).await, ok());
+    assert_eq!(
+        run(&mount, &["symlink", "../pkg", "/data/node_modules/pkg"]).await,
+        ok()
+    );
+    assert_eq!(
+        run(&mount, &["readlink", "/data/node_modules/pkg"]).await,
+        (0, "../pkg".into())
+    );
+    let (_, link) = run(&mount, &["lstat", "/data/node_modules/pkg"]).await;
+    assert!(link.starts_with("symlink 1 "), "{link}");
+    let (_, dir) = run(&mount, &["stat", "/data/node_modules/pkg"]).await;
+    assert!(dir.starts_with("dir "), "{dir}");
+    // The link's number is its own, not its directory's. (`stat` through
+    // it has the link's number too with wasi-libc before
+    // WebAssembly/wasi-libc#914, which asks for it without following.)
+    let (_, target) = run(&mount, &["lstat", "/data/pkg"]).await;
+    assert!(target.starts_with("dir "), "{target}");
+    assert_ne!(link.rsplit(' ').next(), target.rsplit(' ').next());
+    assert_eq!(
+        run(&mount, &["stat", "/data/node_modules/pkg/hard.js"]).await,
+        (0, index.clone())
+    );
+    assert_eq!(
+        run(&mount, &["realpath", "/data/node_modules/pkg/hard.js"]).await,
+        (0, "/data/pkg/hard.js".into())
+    );
+    // `O_NOFOLLOW` refuses the link, and opens anything else.
+    assert_eq!(
+        run(&mount, &["nofollow", "/data/node_modules/pkg"]).await,
+        (1, "error: FilesystemLoop".into())
+    );
+    assert_eq!(run(&mount, &["nofollow", "/data/pkg/index.js"]).await, ok());
+
+    // An absolute link is a path in the sandbox, read back as it was made;
+    // one that leads nowhere still lists, with the kind it is, and making a
+    // file there exclusively finds the link.
+    assert_eq!(
+        run(&mount, &["symlink", "/data/pkg/index.js", "/data/absolute"]).await,
+        ok()
+    );
+    assert_eq!(
+        run(
+            &mount,
+            &["readlink", "/data/absolute", "--", "read", "/data/absolute"]
+        )
+        .await,
+        (
+            0,
+            "/data/pkg/index.js\nexports.one = 1; exports.two = 2".into()
+        )
+    );
+    assert_eq!(
+        run(&mount, &["symlink", "nowhere", "/data/dangling"]).await,
+        ok()
+    );
+    assert_eq!(
+        run(&mount, &["types", "/data"]).await,
+        (
+            0,
+            "absolute symlink\ndangling symlink\nnode_modules dir\npkg dir".into()
+        )
+    );
+    assert_eq!(
+        run(&mount, &["excl", "/data/dangling"]).await,
+        (1, "error: AlreadyExists".into())
+    );
+
+    // What can't be.
+    for (args, error) in [
+        (["link", "/data/pkg", "/data/pkg2"], "PermissionDenied"),
+        (
+            ["link", "/data/pkg/index.js", "/data/absolute"],
+            "AlreadyExists",
+        ),
+        (["symlink", "x", "/data/pkg/index.js"], "AlreadyExists"),
+        (["symlink", "/", "/data/root"], "PermissionDenied"),
+    ] {
+        assert_eq!(
+            run(&mount, &args).await,
+            (1, format!("error: {error}")),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        run(&mount, &["readlink", "/data/pkg/index.js"]).await,
+        (1, "error: InvalidInput".into())
+    );
+    assert_eq!(
+        run(
+            &mount,
+            &[
+                "symlink",
+                "loop-b",
+                "/data/loop-a",
+                "--",
+                "symlink",
+                "loop-a",
+                "/data/loop-b",
+                "--",
+                "read",
+                "/data/loop-a"
+            ]
+        )
+        .await,
+        (1, "ok\nok\nerror: FilesystemLoop".into())
+    );
+    sound(mount.check(true).await.unwrap());
+
+    // All of it is there for the next run.
+    let root = finish(mount, disk).await.unwrap();
+    let (mount, disk) = mount_disk(&objects, Some(root)).await;
+    assert_eq!(
+        run(
+            &mount,
+            &[
+                "readlink",
+                "/data/node_modules/pkg",
+                "--",
+                "stat",
+                "/data/pkg/hard.js",
+                "--",
+                "readlink",
+                "/data/absolute"
+            ]
+        )
+        .await,
+        (0, format!("../pkg\n{index}\n/data/pkg/index.js"))
+    );
+
+    // Removing a tree removes the links in it, not what they lead to, and
+    // removing a name leaves the file its others.
+    assert_eq!(run(&mount, &["rmtree", "/data/node_modules"]).await, ok());
+    assert_eq!(
+        run(&mount, &["read", "/data/pkg/index.js"]).await,
+        (0, "exports.one = 1; exports.two = 2".into())
+    );
+    assert_eq!(run(&mount, &["rm", "/data/pkg/hard.js"]).await, ok());
+    let (_, index) = run(&mount, &["stat", "/data/pkg/index.js"]).await;
+    assert!(index.starts_with("file 1 "), "{index}");
+    sound(mount.check(true).await.unwrap());
+    assert!(finish(mount, disk).await.is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Versions
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_run_lands_a_version_the_next_run_opens() {
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk) = mount_disk(&objects, None).await;
+    let big = noise(1, 300_000);
+    assert_eq!(
+        run(
+            &mount,
+            &[
+                "mkdir",
+                "/data/src",
+                "--",
+                "noise",
+                "/data/src/big",
+                "1",
+                "300000",
+                "--",
+                "write",
+                "/data/note",
+                "first run"
+            ]
+        )
+        .await,
+        (0, "ok\nok\nok".into())
+    );
+    let ended = mount.clone();
+    let first = finish(mount, disk).await.expect("a new disk has a version");
+    // Unmounted, the mount answers nothing.
+    assert_eq!(run(&ended, &["read", "/data/note"]).await.0, 1);
+    assert!(ended.unmount().await.is_err());
+
+    // A run that only reads lands nothing, and stores nothing; nor do
+    // changes that find nothing to change.
+    let stored = objects.len();
+    let (mount, disk) = mount_disk(&objects, Some(first)).await;
+    assert_eq!(
+        run(
+            &mount,
+            &[
+                "read",
+                "/data/note",
+                "--",
+                "sum",
+                "/data/src/big",
+                "--",
+                "ls",
+                "/data/src",
+                "--",
+                "create",
+                "/data/note",
+                "--",
+                "mkdir",
+                "/data/src"
+            ]
+        )
+        .await,
+        (
+            1,
+            format!("first run\n{}\nbig\nok\nerror: AlreadyExists", sum(&big))
+        )
+    );
+    assert_eq!(finish(mount, disk).await, None);
+    assert_eq!(objects.len(), stored);
+
+    // A run that changes something lands the next version, and the one
+    // before is still there to open.
+    let (mount, disk) = mount_disk(&objects, Some(first)).await;
+    assert_eq!(
+        run(
+            &mount,
+            &[
+                "append",
+                "/data/note",
+                ", second run",
+                "--",
+                "rm",
+                "/data/src/big"
+            ]
+        )
+        .await,
+        (0, "ok\nok".into())
+    );
+    let second = finish(mount, disk).await.expect("the run changed the disk");
+    assert_ne!(second, first);
+
+    let (mount, _disk) = mount_disk(&objects, Some(second)).await;
+    assert_eq!(
+        run(&mount, &["read", "/data/note", "--", "ls", "/data/src"]).await,
+        (0, "first run, second run".into())
+    );
+    sound(mount.check(true).await.unwrap());
+    let (mount, _disk) = mount_disk(&objects, Some(first)).await;
+    assert_eq!(run(&mount, &["sum", "/data/src/big"]).await, (0, sum(&big)));
+    sound(mount.check(true).await.unwrap());
+}
+
+/// A run's changes are stored when it unmounts: one that is given up on,
+/// or dropped, lands nothing, whatever its program synced.
+#[tokio::test]
+async fn a_mount_given_up_on_lands_nothing() {
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk) = mount_disk(&objects, None).await;
+    assert_eq!(run(&mount, &["write", "/data/kept", "kept"]).await, ok());
+    let root = finish(mount, disk).await.unwrap();
+
+    let (mount, disk) = mount_disk(&objects, Some(root)).await;
+    assert_eq!(run(&mount, &["write", "/data/lost", "x"]).await, ok());
+    mount.abandon().await;
+    assert_eq!(run(&mount, &["read", "/data/kept"]).await.0, 1);
+    drop(mount);
+    assert_eq!(land(disk).await, None);
+
+    let (mount, disk) = mount_disk(&objects, Some(root)).await;
+    assert_eq!(run(&mount, &["write", "/data/more", "x"]).await, ok());
+    drop(mount);
+    assert_eq!(land(disk).await, None);
+
+    let (mount, _disk) = mount_disk(&objects, Some(root)).await;
+    assert_eq!(run(&mount, &["ls", "/data"]).await, (0, "kept".into()));
+    sound(mount.check(true).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_read_only_disk_refuses_changes() {
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk) = mount_disk(&objects, None).await;
+    assert_eq!(run(&mount, &["write", "/data/f", "data"]).await, ok());
+    let root = finish(mount, disk).await.unwrap();
+
+    let disk = Disk::open(
+        objects.clone(),
+        root,
+        DiskOptions {
+            read_only: true,
+            ..DiskOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let disk = shared(disk);
+    let options = GuestFsOptions {
+        read_only: true,
+        ..GuestFsOptions::default()
+    };
+    let mount = GuestFsMount::mount(guest(), disk.clone(), options)
+        .await
+        .unwrap();
+    assert!(mount.read_only());
+    assert_eq!(run(&mount, &["read", "/data/f"]).await, (0, "data".into()));
+    for args in [
+        &["write", "/data/f", "x"][..],
+        &["write", "/data/g", "x"],
+        &["append", "/data/f", "x"],
+        &["truncate", "/data/f", "0"],
+        &["rm", "/data/f"],
+        &["mkdir", "/data/d"],
+        &["rename", "/data/f", "/data/g"],
+        &["symlink", "f", "/data/l"],
+        &["link", "/data/f", "/data/h"],
+    ] {
+        assert_eq!(
+            run(&mount, args).await,
+            (1, "error: ReadOnlyFilesystem".into()),
+            "{args:?}"
+        );
+    }
+    assert_eq!(finish(mount, disk).await, None);
+
+    // An empty disk is not formatted by a mount that may not write, and
+    // isn't a filesystem to a mount that doesn't format it.
+    let options = GuestFsOptions {
+        read_only: true,
+        format: true,
+        ..GuestFsOptions::default()
+    };
+    let empty = shared(MemoryDevice::new(GEOMETRY));
+    let refused = GuestFsMount::mount(guest(), empty.clone(), options).await;
+    assert!(matches!(refused, Err(VfsError::Storage(_))), "{refused:?}");
+    let refused = GuestFsMount::mount(guest(), empty, GuestFsOptions::default()).await;
+    assert!(matches!(refused, Err(VfsError::Storage(_))), "{refused:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Devices that fail
+// ---------------------------------------------------------------------------
+
+/// A device that can be made to fail to store, to never answer, or to wait
+/// before it answers.
+struct Unreliable {
+    inner: MemoryDevice,
+    fail_puts: Arc<AtomicBool>,
+    hang: Arc<AtomicBool>,
+    /// Every `get` waits for a permit.
+    gate: Option<Arc<Semaphore>>,
+}
+
+impl Unreliable {
+    fn new() -> Self {
+        Self {
+            inner: MemoryDevice::new(GEOMETRY),
+            fail_puts: Arc::default(),
+            hang: Arc::default(),
+            gate: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Device for Unreliable {
+    fn geometry(&self) -> Geometry {
+        self.inner.geometry()
+    }
+
+    async fn get(&mut self, index: u32) -> Result<Option<Bytes>, DeviceError> {
+        if self.hang.load(Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        self.inner.get(index).await
+    }
+
+    async fn put(&mut self, index: u32, data: Bytes) -> Result<(), DeviceError> {
+        if self.fail_puts.load(Ordering::Relaxed) {
+            return Err(DeviceError::Failed);
+        }
+        self.inner.put(index, data).await
+    }
+
+    async fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+        self.inner.discard(first, count).await
+    }
+
+    async fn flush(&mut self) -> Result<(), DeviceError> {
+        self.inner.flush().await
+    }
+}
+
+/// A device with `/data/f`, `bytes` of noise, on it, unmounted: a mount of
+/// it has none of the file in memory.
+async fn with_a_file(device: &Arc<Mutex<Unreliable>>, bytes: usize) -> Vec<u8> {
+    let mount = GuestFsMount::mount(guest(), device.clone(), formatting())
+        .await
+        .unwrap();
+    let length = bytes.to_string();
+    assert_eq!(run(&mount, &["noise", "/data/f", "2", &length]).await, ok());
+    mount.unmount().await.unwrap().synced.unwrap();
+    noise(2, bytes)
+}
+
+#[tokio::test]
+async fn a_device_that_fails_stops_the_filesystem_and_nothing_else() {
+    let device = shared(Unreliable::new());
+    let fail_puts = device.lock().await.fail_puts.clone();
+    let data = with_a_file(&device, 1000).await;
+
+    // The device stops storing. The run's changes can't be stored, and the
+    // mount says so.
+    let mount = GuestFsMount::mount(guest(), device.clone(), GuestFsOptions::default())
+        .await
+        .unwrap();
+    fail_puts.store(true, Ordering::Relaxed);
+    run(&mount, &["write", "/data/lost", "x"]).await;
+    let unmounted = mount.unmount().await.unwrap();
+    assert!(
+        matches!(unmounted.synced, Err(VfsError::Storage(_))),
+        "{:?}",
+        unmounted.synced
+    );
+
+    // What was stored before is what the device has, and it mounts again.
+    fail_puts.store(false, Ordering::Relaxed);
+    let mount = GuestFsMount::mount(guest(), device.clone(), GuestFsOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        run(&mount, &["ls", "/data", "--", "sum", "/data/f"]).await,
+        (0, format!("f\n{}", sum(&data)))
+    );
+    sound(mount.check(true).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_call_that_does_not_return_is_given_up_on() {
+    let device = shared(Unreliable::new());
+    let hang = device.lock().await.hang.clone();
+    with_a_file(&device, 200_000).await;
+    let options = GuestFsOptions {
+        call_timeout: Duration::from_millis(200),
+        ..GuestFsOptions::default()
+    };
+    let mount = GuestFsMount::mount(guest(), device.clone(), options)
+        .await
+        .unwrap();
+    hang.store(true, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    assert_eq!(run(&mount, &["sum", "/data/f"]).await.0, 1);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // The guest was cut off part-way: it is not asked anything again.
+    hang.store(false, Ordering::Relaxed);
+    assert_eq!(run(&mount, &["ls", "/data"]).await.0, 1);
+    assert!(mount.unmount().await.unwrap().synced.is_err());
+}
+
+/// An operation the guest has begun is finished, whoever stops waiting
+/// for it: the guest is never left half-way through a call, and a sandbox
+/// that is stopped in the middle of one leaves a filesystem to store.
+#[tokio::test]
+async fn a_program_stopped_mid_call_leaves_a_filesystem_to_store() {
+    let device = shared(Unreliable::new());
+    let data = with_a_file(&device, 200_000).await;
+    let gate = Arc::new(Semaphore::new(1 << 20));
+    device.lock().await.gate = Some(gate.clone());
+    let mount = GuestFsMount::mount(guest(), device.clone(), GuestFsOptions::default())
+        .await
+        .unwrap();
+    // From here, the device answers nothing: the mount has read what it
+    // needs, and none of the file.
+    let open = gate.available_permits() as u32;
+    gate.acquire_many(open).await.unwrap().forget();
+
+    // The device doesn't answer, and the program is stopped while the
+    // guest waits for it.
+    let stopped =
+        tokio::time::timeout(Duration::from_millis(300), run(&mount, &["sum", "/data/f"])).await;
+    assert!(stopped.is_err(), "{stopped:?}");
+
+    // Once it answers, the guest finishes the call by itself, and what
+    // comes after waits its turn.
+    gate.add_permits(100_000);
+    assert_eq!(run(&mount, &["sum", "/data/f"]).await, (0, sum(&data)));
+    assert_eq!(run(&mount, &["write", "/data/g", "after"]).await, ok());
+    mount.unmount().await.unwrap().synced.unwrap();
+    device.lock().await.gate = None;
+    let mount = GuestFsMount::mount(guest(), device.clone(), GuestFsOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(run(&mount, &["read", "/data/g"]).await, (0, "after".into()));
+    sound(mount.check(true).await.unwrap());
+}
+
+/// A disk is whatever an earlier run left in it. One that holds anything
+/// but a filesystem costs that disk's guest, which fails or is stopped,
+/// and nothing of the host.
+#[tokio::test]
+async fn a_disk_that_was_tampered_with_fails_in_the_guest() {
+    const FILES: u64 = 200;
+    let device = shared(MemoryDevice::new(GEOMETRY));
+    let mount = GuestFsMount::mount(guest(), device.clone(), formatting())
+        .await
+        .unwrap();
+    let mut args = vec!["mkdir".to_string(), "/data/dir".to_string()];
+    for file in 0..FILES {
+        args.extend([
+            "--".to_string(),
+            "noise".to_string(),
+            format!("/data/dir/file-{file}"),
+            file.to_string(),
+            "3000".to_string(),
+        ]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_eq!(run(&mount, &args).await.0, 0);
+    mount.unmount().await.unwrap().synced.unwrap();
+    drop(mount);
+    let mut good = Arc::try_unwrap(device).unwrap().into_inner();
+    let mut live: Vec<(u32, Bytes)> = Vec::new();
+    for index in 0..GEOMETRY.chunk_count {
+        if let Some(chunk) = good.get(index).await.unwrap() {
+            live.push((index, chunk));
+        }
+    }
+    assert!(live.len() > 10);
+
+    // What a sound disk gives: every file listed, a few of them read, and
+    // a new one written.
+    let mut names: Vec<String> = (0..FILES).map(|file| format!("file-{file}")).collect();
+    names.sort();
+    let mut expected = names.join("\n");
+    let mut args = vec![
+        "ls".to_string(),
+        "/data/dir".to_string(),
+        "--".to_string(),
+        "write".to_string(),
+        "/data/dir/new".to_string(),
+        "x".to_string(),
+    ];
+    expected.push_str("\nok");
+    for file in (0..FILES).step_by(7) {
+        args.extend([
+            "--".to_string(),
+            "sum".to_string(),
+            format!("/data/dir/file-{file}"),
+        ]);
+        expected.push('\n');
+        expected.push_str(&sum(&noise(file, 3000)));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    // Every chunk in turn: cut short, filled with noise, or swapped for
+    // another's.
+    let mut noticed = 0;
+    for (round, (index, chunk)) in live.iter().enumerate() {
+        let mut device = MemoryDevice::new(GEOMETRY);
+        for (other, chunk) in &live {
+            device.put(*other, chunk.clone()).await.unwrap();
+        }
+        let damaged: Bytes = match round % 3 {
+            0 => chunk.slice(..chunk.len() / 2),
+            1 => noise(round as u64, chunk.len()).into(),
+            _ => live[(round + 1) % live.len()].1.clone(),
+        };
+        device.put(*index, damaged).await.unwrap();
+
+        let options = GuestFsOptions {
+            call_timeout: Duration::from_secs(20),
+            ..GuestFsOptions::default()
+        };
+        // Whatever it does, it comes back: with an answer, or an error.
+        let Ok(mount) = GuestFsMount::mount(guest(), shared(device), options).await else {
+            noticed += 1;
+            continue;
+        };
+        let mut failed = run(&mount, &args).await != (0, expected.clone());
+        failed |= mount
+            .check(true)
+            .await
+            .map_or(true, |problems| !problems.is_empty());
+        failed |= mount.unmount().await.map_or(true, |u| u.synced.is_err());
+        noticed += usize::from(failed);
+    }
+    // Most damage is noticed; none of it is the host's problem.
+    assert!(
+        noticed * 2 > live.len(),
+        "{noticed} of {} noticed",
+        live.len()
+    );
+    // The sound one still is.
+    let mount = GuestFsMount::mount(guest(), shared(good), GuestFsOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(run(&mount, &args).await, (0, expected));
+}
+
+/// A full disk says so (`ENOSPC`) and loses nothing for it: what a file
+/// held before a write that didn't fit is still there.
+#[tokio::test]
+async fn a_full_disk_has_no_room_for_changes_and_loses_nothing() {
+    // 32 chunks of 64 KiB: two megabytes, less the filesystem's own.
+    let small = Geometry {
+        chunk_max: 64 * 1024 + 1,
+        chunk_count: 32,
+    };
+    let mount = GuestFsMount::mount(guest(), shared(MemoryDevice::new(small)), formatting())
+        .await
+        .unwrap();
+    let full = (1, "error: StorageFull".to_string());
+    assert_eq!(
+        run(
+            &mount,
+            &[
+                "noise",
+                "/data/f",
+                "1",
+                "200000",
+                "--",
+                "write",
+                "/data/small",
+                "small"
+            ]
+        )
+        .await,
+        (0, "ok\nok".into())
+    );
+
+    // Fill what is left.
+    assert_eq!(run(&mount, &["fill", "/data/fill", "4194304"]).await, full);
+    let free = mount.usage().await.unwrap().free_bytes;
+    assert!(free < 64 * 1024, "{free}");
+
+    // Nothing more fits: not over what a file holds, and not in a file
+    // that isn't there.
+    assert_eq!(
+        run(&mount, &["noiseat", "/data/f", "10", "4", "100000"]).await,
+        full
+    );
+    assert_eq!(
+        run(&mount, &["noise", "/data/new", "7", "100000"]).await,
+        full
+    );
+    assert_eq!(
+        run(&mount, &["sum", "/data/f", "--", "read", "/data/small"]).await,
+        (0, format!("{}\nsmall", sum(&noise(1, 200_000))))
+    );
+    sound(mount.check(true).await.unwrap());
+
+    // Removing a file gives its room back.
+    assert_eq!(
+        run(
+            &mount,
+            &[
+                "rm",
+                "/data/fill",
+                "--",
+                "noise",
+                "/data/new",
+                "7",
+                "100000"
+            ]
+        )
+        .await,
+        (0, "ok\nok".into())
+    );
+    assert_eq!(
+        run(&mount, &["sum", "/data/new"]).await,
+        (0, sum(&noise(7, 100_000)))
+    );
+    sound(mount.check(true).await.unwrap());
+    mount.unmount().await.unwrap().synced.unwrap();
+}
+
+#[tokio::test]
+async fn a_guest_is_held_to_its_memory() {
+    let options = GuestFsOptions {
+        // Less than the guest needs to hold eight megabytes of file data.
+        max_memory: 4 << 20,
+        ..formatting()
+    };
+    let failed =
+        match GuestFsMount::mount(guest(), shared(MemoryDevice::new(GEOMETRY)), options).await {
+            Err(_) => true,
+            Ok(mount) => {
+                run(&mount, &["noise", "/data/f", "3", "8388608"]).await.0 != 0
+                    || mount.unmount().await.unwrap().synced.is_err()
+            }
+        };
+    assert!(failed, "the guest used more memory than it was allowed");
+
+    // One with room says how much it took: more than what it was written,
+    // and no more than it was allowed.
+    let options = GuestFsOptions {
+        max_memory: 64 << 20,
+        ..formatting()
+    };
+    let mount = GuestFsMount::mount(guest(), shared(MemoryDevice::new(GEOMETRY)), options)
+        .await
+        .unwrap();
+    assert_eq!(
+        run(&mount, &["noise", "/data/f", "3", "8388608"]).await,
+        ok()
+    );
+    let unmounted = mount.unmount().await.unwrap();
+    unmounted.synced.unwrap();
+    assert!(
+        (8 << 20..=64 << 20).contains(&unmounted.memory_peak),
+        "{}",
+        unmounted.memory_peak
+    );
+}
+
+/// Programs appending to one file at once, a line a write, through streams,
+/// and each writing a file of its own: every line lands once, and every
+/// file whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn programs_appending_together_keep_every_line_once() {
     const PROGRAMS: usize = 4;
     const LINES: usize = 40;
     let objects = Arc::new(MemoryObjects::new());
-    let storage = new_disk(&objects).await;
+    let (mount, disk) = mount_disk(&objects, None).await;
     let runs: Vec<_> = (0..PROGRAMS)
         .map(|program| {
-            let storage = storage.clone();
+            let mount = mount.clone();
             tokio::spawn(async move {
                 let (tag, n) = (format!("p{program}"), LINES.to_string());
-                run(&storage, &["appendn", "/data/log", &tag, &n]).await
+                let own = format!("/data/p{program}");
+                let seed = program.to_string();
+                run(
+                    &mount,
+                    &[
+                        "appendn",
+                        "/data/log",
+                        &tag,
+                        &n,
+                        "--",
+                        "noise",
+                        &own,
+                        &seed,
+                        "5000",
+                    ],
+                )
+                .await
             })
         })
         .collect();
     for run in runs {
-        assert_eq!(run.await.unwrap(), (0, "ok".into()));
+        assert_eq!(run.await.unwrap(), (0, "ok\nok".into()));
     }
-    let log = String::from_utf8(storage.read("/data/log").await.unwrap()).unwrap();
+    let (_, log) = run(&mount, &["read", "/data/log"]).await;
     let mut lines: Vec<&str> = log.lines().collect();
     lines.sort_unstable();
     let mut expected: Vec<String> = (0..PROGRAMS)
@@ -1277,5 +1341,12 @@ async fn programs_appending_together_keep_every_line_once() {
         .collect();
     expected.sort_unstable();
     assert_eq!(lines, expected);
-    sound(storage.check(true).await.unwrap());
+    for program in 0..PROGRAMS {
+        assert_eq!(
+            run(&mount, &["sum", &format!("/data/p{program}")]).await,
+            (0, sum(&noise(program as u64, 5000)))
+        );
+    }
+    sound(mount.check(true).await.unwrap());
+    assert!(finish(mount, disk).await.is_some());
 }

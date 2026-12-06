@@ -318,11 +318,6 @@ struct Args {
     #[arg(long, default_value_t = DiskLimits::default().timeout.as_millis() as u64, env = "ERYX_DISK_TIMEOUT_MS")]
     disk_timeout_ms: u64,
 
-    /// Longest a client may take to answer a `DiskUrlRequest`, in
-    /// milliseconds, before whatever needed the URLs fails.
-    #[arg(long, default_value_t = DiskLimits::default().sign_timeout.as_millis() as u64, env = "ERYX_DISK_SIGN_TIMEOUT_MS")]
-    disk_sign_timeout_ms: u64,
-
     /// Directory to keep disks' chunks in between runs, for disks whose
     /// requests give a `cache_key`: a later run with the same key reads
     /// them there instead of from the store. It holds tenants' file data
@@ -1085,7 +1080,6 @@ async fn disk_service(args: &Args) -> Result<Option<DiskService>, Box<dyn std::e
         max_memory_bytes: args.max_disk_memory_bytes,
         stage_bytes: args.disk_stage_bytes,
         timeout: Duration::from_millis(args.disk_timeout_ms),
-        sign_timeout: Duration::from_millis(args.disk_sign_timeout_ms),
     };
     let mut disks = DiskService::new(fs)?;
     if let Some(dir) = &args.disk_cache_dir {
@@ -1146,7 +1140,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("--disk-default-bytes", args.disk_default_bytes),
         ("--max-disk-memory-bytes", args.max_disk_memory_bytes as u64),
         ("--disk-timeout-ms", args.disk_timeout_ms),
-        ("--disk-sign-timeout-ms", args.disk_sign_timeout_ms),
         ("--disk-cache-bytes", args.disk_cache_bytes),
     ] {
         if value == 0 {
@@ -1476,8 +1469,6 @@ mod tests {
             "1048576",
             "--disk-timeout-ms",
             "1000",
-            "--disk-sign-timeout-ms",
-            "500",
             "--disk-cache-bytes",
             "4096",
         ]);
@@ -1489,14 +1480,7 @@ mod tests {
             (args.max_disk_memory_bytes, args.disk_stage_bytes),
             (256 << 20, 1 << 20)
         );
-        assert_eq!(
-            (
-                args.disk_timeout_ms,
-                args.disk_sign_timeout_ms,
-                args.disk_cache_bytes
-            ),
-            (1000, 500, 4096)
-        );
+        assert_eq!((args.disk_timeout_ms, args.disk_cache_bytes), (1000, 4096));
 
         // A server whose build found the disk filesystem serves disks
         // with it; the rest is for one that didn't.
