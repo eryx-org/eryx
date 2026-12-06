@@ -1751,7 +1751,8 @@ impl Spawner {
         let waiting = match (&live, admitted) {
             (Some(_), true) => None,
             // One the pool can't fit even alone never will.
-            _ if !may_wait || command.vmctx > self.budget.memory_limit => None,
+            // A reservation learned in a larger pool may not fit this one.
+            _ if !may_wait || reservation > self.budget.memory_limit => None,
             _ => {
                 let joined = Waiting::join(pool, live.is_none(), reservation, command.vmctx);
                 if joined.is_none() {
@@ -2440,8 +2441,12 @@ pub(crate) struct ChildState {
 #[derive(Debug, Default)]
 pub(crate) struct MemoryPool {
     /// What the running children hold, out of the execution's
-    /// `max_child_memory_bytes`.
+    /// `max_child_memory_bytes`: their reservations, or their use where
+    /// that's more.
     used: AtomicUsize,
+    /// What they use of that, for the execution's peak: a reservation they
+    /// haven't grown into isn't memory anything holds.
+    in_use: AtomicUsize,
     /// The execution's own guest memory (linear memory doesn't shrink).
     guest: AtomicU64,
     /// The most `guest + used` has been.
@@ -2496,7 +2501,7 @@ impl MemoryPool {
     }
 
     fn record(&self) {
-        let used = self.used.load(Ordering::Relaxed) as u64;
+        let used = self.in_use.load(Ordering::Relaxed) as u64;
         let total = self.guest.load(Ordering::Relaxed).saturating_add(used);
         self.peak.fetch_max(total, Ordering::Relaxed);
     }
@@ -2582,6 +2587,8 @@ impl ChildMemory {
         self.held += extra;
         self.used = used;
         self.peak = self.peak.max(used);
+        self.pool.in_use.fetch_add(bytes, Ordering::Relaxed);
+        self.pool.record();
         true
     }
 
@@ -2704,9 +2711,12 @@ impl wasmtime::ResourceLimiterAsync for ChildMemory {
 impl Drop for ChildMemory {
     fn drop(&mut self) {
         self.pool.used.fetch_sub(self.held, Ordering::Relaxed);
+        self.pool.in_use.fetch_sub(self.used, Ordering::Relaxed);
         self.pool.wake();
+        // Only a run that was instantiated: one refused its initial memory
+        // would teach its command a start it can't start with.
         if let Some(command) = &self.command
-            && self.peak > 0
+            && self.start > 0
         {
             footprint::record(command, self.start, self.peak);
         }
@@ -4182,6 +4192,47 @@ pub(crate) mod tests {
         let wait = pool.wait_until(until, || waiter.try_hold(60).then_some(()));
         let ((), got) = tokio::join!(release, wait);
         assert_eq!(got, Some(()));
+    }
+
+    /// The execution's peak counts what children use, not what they've
+    /// reserved and not grown into; their reservation still fills the pool.
+    #[test]
+    fn reservations_are_not_counted_in_the_peak() {
+        let pool = Arc::new(MemoryPool::default());
+        let mut child = ChildMemory::empty(Arc::clone(&pool), 100);
+        assert!(child.try_admit(80, 1));
+        assert_eq!(pool.peak(), 1);
+        assert!(
+            !ChildMemory::empty(Arc::clone(&pool), 100).try_admit(30, 1),
+            "the reservation is held"
+        );
+        assert!(child.try_hold(9));
+        assert_eq!(pool.peak(), 10);
+        drop(child);
+        assert_eq!(pool.used.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.in_use.load(Ordering::Relaxed), 0);
+    }
+
+    /// Only a run that was instantiated teaches its command a footprint: one
+    /// refused its initial memory would wear down the learned start.
+    #[test]
+    fn only_instantiated_runs_are_learned() {
+        let pool = Arc::new(MemoryPool::default());
+        let name = "process-test-learned";
+        let mut refused = ChildMemory::empty(Arc::clone(&pool), 1 << 30).learning(name);
+        assert!(refused.try_hold(1 << 20));
+        drop(refused);
+        assert_eq!(
+            footprint::reservation(name, 1, 1 << 30),
+            1,
+            "nothing learned"
+        );
+        let mut ran = ChildMemory::empty(Arc::clone(&pool), 1 << 30).learning(name);
+        assert!(ran.try_hold(2 << 20));
+        ran.instantiating(None);
+        assert!(ran.try_hold(8 << 20));
+        drop(ran);
+        assert_eq!(footprint::reservation(name, 1, 1 << 30), 10 << 20);
     }
 
     /// At most [`MAX_SPAWN_WAITERS`] spawns wait at once; a place is given

@@ -1033,6 +1033,33 @@ async fn spawns_reserve_their_commands_learned_footprint() {
     );
 }
 
+/// A command whose learned start (from a larger pool: footprints are
+/// process-wide) is more than this execution's whole pool is refused at
+/// once, rather than waiting for room that can never be there.
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn a_learned_start_bigger_than_the_pool_is_refused_at_once() {
+    // A coreutils command starts with about 4 MiB.
+    pooled(256, Duration::from_secs(20))
+        .execute("sleep 0")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let out = pooled(3, Duration::from_secs(20))
+        .execute("sleep 0; true")
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("(child memory pool full: "),
+        "{out:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 /// More background jobs than the 64 commands that may run at once wait for
 /// a place, rather than being refused.
 #[cfg(feature = "coreutils")]
