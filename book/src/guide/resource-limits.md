@@ -339,7 +339,9 @@ command name, at most half the pool, but never less than what those runs
 needed to start. So commands that grow well past their initial memory, such as
 Go CLIs, aren't started more at once than can finish. A command that hasn't run
 yet reserves only what it needs to start. Only commands the shell starts
-reserve this, and what's learned lasts for the life of the process. A
+reserve this, and not commands allowed to spawn their own (`--shell-command-spawn`,
+such as git): their children share the pool, so they get the plain wait without
+footprint admission. What's learned lasts for the life of the process. A
 command's reservation is `eryx_command_memory_reservation_bytes{command}`, and
 each run's peak `eryx_command_peak_memory_bytes{command}`.
 

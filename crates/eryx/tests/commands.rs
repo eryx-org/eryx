@@ -1060,6 +1060,26 @@ async fn a_learned_start_bigger_than_the_pool_is_refused_at_once() {
     );
 }
 
+/// A command that may spawn reserves only its start, not its learned
+/// footprint: its children draw on the same pool, so room it reserved but
+/// doesn't use would refuse them.
+#[tokio::test]
+async fn a_spawning_commands_reservation_leaves_room_for_its_children() {
+    // Its own name: footprints are learned per command name, process-wide.
+    let sandbox = shell()
+        .with_command("parent", spawning_cmd())
+        .build()
+        .unwrap();
+    // Learn a 160 MiB footprint for it.
+    let out = run_script(&sandbox, "echo hi | parent alloc 160").await;
+    assert_eq!(out, "hi\n");
+    let out = run_script(&sandbox, "echo hi | parent alloc 160").await;
+    assert_eq!(out, "hi\n");
+    // Reserving it (128 MiB, half the pool) would leave its child too little.
+    let out = run_script(&sandbox, "echo hi | parent spawn parent alloc 160").await;
+    assert_eq!(out, "hi\n");
+}
+
 /// More background jobs than the 64 commands that may run at once wait for
 /// a place, rather than being refused.
 #[cfg(feature = "coreutils")]

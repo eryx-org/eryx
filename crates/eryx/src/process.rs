@@ -1734,7 +1734,9 @@ impl Spawner {
         let (reservation, mut memory) = if command.is_guest() {
             (command.vmctx, ChildMemory::empty(Arc::clone(pool), limit))
         } else {
-            let reservation = if may_wait {
+            // A command that spawns reserves only its start: its children
+            // draw on the same pool, and can't use room it reserved.
+            let reservation = if may_wait && !command.spawns {
                 footprint::reservation(name, command.vmctx, limit)
             } else {
                 command.vmctx
