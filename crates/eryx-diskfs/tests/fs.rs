@@ -601,6 +601,55 @@ fn a_file_lives_until_its_last_name_goes() {
     sound(&mut fs);
 }
 
+/// An open file outlives its last name, as on any POSIX filesystem: what
+/// has it open reads and writes it until it lets go, and then it is gone.
+/// One still open when the disk unmounts is gone then.
+#[test]
+fn an_open_file_lives_until_it_is_released() {
+    let mut fs = fresh();
+    put(&mut fs, "spool", &noise(4, 3 * SLOT));
+    let spool = fs.stat(ROOT, b"spool", true).unwrap().ino;
+    fs.hold(spool);
+    fs.hold(spool);
+    fs.remove_file(ROOT, b"spool").unwrap();
+    assert_eq!(fs.stat(ROOT, b"spool", true), Err(Errno::NotFound));
+    assert_eq!(fs.stat(spool, b"", true).unwrap().links, 0);
+    assert_eq!(
+        fs.read(spool, b"", 0, 3 * SLOT).unwrap(),
+        noise(4, 3 * SLOT)
+    );
+    fs.write(spool, b"", 0, b"changed", false).unwrap();
+    assert_eq!(&fs.read(spool, b"", 0, 7).unwrap()[..], b"changed");
+
+    // Once each that held it lets go, it is gone, and so are its packs.
+    fs.release(spool).unwrap();
+    assert!(fs.stat(spool, b"", true).is_ok());
+    fs.release(spool).unwrap();
+    assert_eq!(fs.stat(spool, b"", true), Err(Errno::NotFound));
+    assert_eq!(fs.usage().unwrap().pack_chunks, 0);
+    sound(&mut fs);
+
+    // A file renamed over is open still; one with names left stays.
+    put(&mut fs, "old", b"old");
+    put(&mut fs, "new", b"new");
+    put(&mut fs, "kept", b"kept");
+    let old = fs.stat(ROOT, b"old", true).unwrap().ino;
+    let kept = fs.stat(ROOT, b"kept", true).unwrap().ino;
+    fs.hold(old);
+    fs.hold(kept);
+    fs.rename(ROOT, b"new", ROOT, b"old").unwrap();
+    assert_eq!(get(&mut fs, "old"), b"new");
+    assert_eq!(fs.read(old, b"", 0, 3).unwrap(), b"old");
+    fs.release(kept).unwrap();
+    assert_eq!(get(&mut fs, "kept"), b"kept");
+
+    // Unmounted with it open, it is in no version.
+    let mut fs = remount(fs);
+    assert_eq!(fs.stat(old, b"", true), Err(Errno::NotFound));
+    assert_eq!(names(&mut fs, ""), ["kept", "old"]);
+    sound(&mut fs);
+}
+
 #[test]
 fn rename_moves_and_replaces() {
     let mut fs = fresh();

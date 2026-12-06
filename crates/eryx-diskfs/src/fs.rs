@@ -518,6 +518,10 @@ pub struct Fs<D: Chunks + Send + 'static> {
     /// A change failed part-way, so what is mounted may not be consistent:
     /// nothing more is done with it, and nothing of it is synced.
     failed: bool,
+    /// Files open somewhere, by how many times: one whose last name goes
+    /// is kept until it is [released](Self::release), as on any POSIX
+    /// filesystem.
+    open: BTreeMap<Ino, u32>,
 }
 
 impl<D: Chunks + Send + 'static> std::fmt::Debug for Fs<D> {
@@ -566,6 +570,7 @@ impl<D: Chunks + Send + 'static> Fs<D> {
             clock: Box::new(clock),
             read_only: options.read_only,
             failed: false,
+            open: BTreeMap::new(),
         };
         if !formatted {
             if options.read_only || !options.format {
@@ -698,8 +703,8 @@ impl<D: Chunks + Send + 'static> Fs<D> {
         let Db::Writing { txn, .. } = &self.db else {
             return Err(Errno::Io);
         };
-        let result =
-            Change::open(txn, &mut self.packs, &self.shared, now).and_then(|mut c| f(&mut c));
+        let result = Change::open(txn, &mut self.packs, &self.shared, &self.open, now)
+            .and_then(|mut c| f(&mut c));
         if matches!(result, Err(Errno::Io)) {
             // Part of the change may have been made.
             self.failed = true;
@@ -1093,6 +1098,46 @@ impl<D: Chunks + Send + 'static> Fs<D> {
         })
     }
 
+    /// The file `ino` is open: if its last name goes, it is kept, with no
+    /// name, until it is [released](Self::release) as often as this.
+    pub fn hold(&mut self, ino: Ino) {
+        *self.open.entry(ino).or_insert(0) += 1;
+    }
+
+    /// The file `ino` is open once less. A file with no name goes with the
+    /// last of them, and so do the ones still open at
+    /// [`unmount`](Self::unmount).
+    ///
+    /// # Errors
+    ///
+    /// [`Errno::Io`] if its space could not be given back.
+    pub fn release(&mut self, ino: Ino) -> Result<()> {
+        let Some(count) = self.open.get_mut(&ino) else {
+            return Ok(());
+        };
+        *count -= 1;
+        if *count > 0 {
+            return Ok(());
+        }
+        self.open.remove(&ino);
+        self.free_if_nameless(ino)
+    }
+
+    fn free_if_nameless(&mut self, ino: Ino) -> Result<()> {
+        if self.read_only || self.failed {
+            return Ok(());
+        }
+        let nameless = reading!(self, |t| match t.inode(ino) {
+            Ok(inode) => Ok(inode.links == 0),
+            Err(Errno::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        })?;
+        if nameless {
+            self.change(false, |c| c.free(ino))?;
+        }
+        Ok(())
+    }
+
     /// Remove the empty directory at `path`.
     ///
     /// # Errors
@@ -1341,6 +1386,11 @@ impl<D: Chunks + Send + 'static> Fs<D> {
     ///
     /// What [`sync`](Self::sync) returns.
     pub fn unmount(mut self) -> Result<D> {
+        // Nothing can read a file that was open when its last name went
+        // any more.
+        for ino in std::mem::take(&mut self.open).into_keys() {
+            self.free_if_nameless(ino)?;
+        }
         self.sync()?;
         self.db = Db::Closed;
         let slots = self.shared.into_slots().ok_or(Errno::Io)?;
@@ -1386,6 +1436,8 @@ struct Change<'a, D: Chunks> {
     meta: Table<'a, &'static str, u64>,
     packs: &'a mut Packs,
     shared: &'a Shared<D>,
+    /// See [`Fs::hold`].
+    open: &'a BTreeMap<Ino, u32>,
     now: u64,
 }
 
@@ -1394,6 +1446,7 @@ impl<'a, D: Chunks> Change<'a, D> {
         txn: &'a WriteTransaction,
         packs: &'a mut Packs,
         shared: &'a Shared<D>,
+        open: &'a BTreeMap<Ino, u32>,
         now: u64,
     ) -> Result<Self> {
         Ok(Self {
@@ -1403,6 +1456,7 @@ impl<'a, D: Chunks> Change<'a, D> {
             meta: txn.open_table(META).map_err(io)?,
             packs,
             shared,
+            open,
             now,
         })
     }
@@ -1481,15 +1535,21 @@ impl<'a, D: Chunks> Change<'a, D> {
         }
     }
 
-    /// One name of `ino` is gone: the inode goes with its last.
+    /// One name of `ino` is gone: the inode goes with its last, unless the
+    /// file is open ([`Fs::hold`]).
     fn unlink(&mut self, ino: Ino) -> Result<()> {
         let mut inode = self.t.inode(ino)?;
         inode.links = inode.links.saturating_sub(1);
-        if inode.links > 0 {
+        if inode.links > 0 || self.open.contains_key(&ino) {
             inode.changed = self.now;
             return self.put(ino, &inode);
         }
-        if inode.kind == Kind::File {
+        self.free(ino)
+    }
+
+    /// Give back `ino` and what it holds.
+    fn free(&mut self, ino: Ino) -> Result<()> {
+        if self.t.inode(ino)?.kind == Kind::File {
             self.punch(ino, 0, u64::MAX)?;
         }
         self.t.inodes.remove(ino).map_err(io)?;
