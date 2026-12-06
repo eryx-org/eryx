@@ -16,6 +16,9 @@
 //!   chunk or nothing. [`Disk::finish`] returns the root of the version a
 //!   run produced. Which root is current is the caller's to record, and to
 //!   compare and swap.
+//! - A [`Layer`] is a version in a store of its own that a disk is made
+//!   from: what that version names is read from there, and only what a run
+//!   changes is stored in the disk's own store.
 //! - [`Cache`] is a local, bounded copy of objects that can be deleted at any
 //!   time.
 //! - [`HttpObjects`] reaches a store over URLs that carry their own
@@ -57,7 +60,7 @@ mod s3;
 
 pub use cache::Cache;
 pub use device::{Device, DeviceError, Geometry, MemoryDevice};
-pub use disk::{Disk, DiskError, DiskOptions, Outcome, Stats, Trace};
+pub use disk::{Disk, DiskError, DiskOptions, Layer, Outcome, Stats, Trace};
 #[cfg(feature = "http")]
 pub use http::{HttpObjects, SignedRequest, UrlSigner};
 pub use manifest::Manifest;
