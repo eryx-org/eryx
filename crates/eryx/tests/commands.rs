@@ -1003,6 +1003,36 @@ async fn waiting_pipeline_stages_do_not_deadlock() {
     assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{out:?}");
 }
 
+/// A command's spawns reserve what its earlier runs grew to. Six jobs that
+/// each start small and grow to 100 MiB overrun the 256 MiB pool while
+/// nothing is learned (the growth past their start is refused); once their
+/// command's footprint is learned, they start two at a time and all finish.
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn spawns_reserve_their_commands_learned_footprint() {
+    // Its own name: footprints are learned per command name, process-wide.
+    let sandbox = shell()
+        .with_command("grower", test_cmd())
+        .with_resource_limits(
+            ResourceLimits::default()
+                .with_execution_timeout(Duration::from_secs(60))
+                .with_max_child_spawn_wait(Duration::from_secs(30)),
+        )
+        .build()
+        .unwrap();
+    let script = "for i in {1..6}; do sleep 0.3 | grower alloc 100 >/dev/null & done; wait; true";
+    let cold = sandbox.execute(script).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&cold.stderr).contains("error: OutOfMemory"),
+        "nothing learned yet, so growth overruns the pool: {cold:?}"
+    );
+    let learned = sandbox.execute(script).await.unwrap();
+    assert!(
+        !String::from_utf8_lossy(&learned.stderr).contains("OutOfMemory"),
+        "{learned:?}"
+    );
+}
+
 /// More background jobs than the 64 commands that may run at once wait for
 /// a place, rather than being refused.
 #[cfg(feature = "coreutils")]
@@ -1889,11 +1919,16 @@ async fn a_childs_sh_shares_the_executions_limits() {
         start.elapsed()
     );
 
-    // The pool is 256 MiB, which the shell's instance shares.
-    let sandbox = shell().with_command("tc", spawning_cmd()).build().unwrap();
-    let out = run_script(&sandbox, "tc spawn sh -c 'echo hi | tc alloc 160'").await;
+    // The pool is 256 MiB, which the shell's instance shares. Its own name:
+    // a spawn reserves its command's learned footprint (process-wide, by
+    // name), which other tests' heavy `tc` runs would raise.
+    let sandbox = shell()
+        .with_command("nest", spawning_cmd())
+        .build()
+        .unwrap();
+    let out = run_script(&sandbox, "nest spawn sh -c 'echo hi | nest alloc 160'").await;
     assert_eq!(out, "hi\n");
-    let out = run_script(&sandbox, "tc spawn sh -c 'echo hi | tc alloc 300'").await;
+    let out = run_script(&sandbox, "nest spawn sh -c 'echo hi | nest alloc 300'").await;
     assert!(out.contains("OutOfMemory"), "{out}");
 }
 

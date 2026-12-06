@@ -61,6 +61,7 @@ use crate::wasm::ExecutorState;
 
 mod cached;
 mod count;
+mod footprint;
 pub use count::register_command_metrics;
 mod imports;
 mod pipe;
@@ -1724,18 +1725,35 @@ impl Spawner {
         // which may be what the spawn would wait for, so it's refused at once.
         let may_wait = may_wait && self.depth == 1 && !self.budget.spawn_wait.is_zero();
         let pool = &self.budget.memory;
+        let limit = self.budget.memory_limit;
+        // What it reserves: what it needs to start, or what runs of its
+        // command have grown to (see `footprint`). A guest (a nested shell)
+        // runs in its own store, so only its metadata is charged here.
+        // Only a spawn that may wait reserves its learned footprint: one that
+        // can't would be refused for room it may not need.
+        let (reservation, mut memory) = if command.is_guest() {
+            (command.vmctx, ChildMemory::empty(Arc::clone(pool), limit))
+        } else {
+            let reservation = if may_wait {
+                footprint::reservation(name, command.vmctx, limit)
+            } else {
+                command.vmctx
+            };
+            (
+                reservation,
+                ChildMemory::empty(Arc::clone(pool), limit).learning(name),
+            )
+        };
         let live = LiveSlot::take(&self.budget.live, pool);
-        let memory = live.as_ref().and_then(|_| {
-            ChildMemory::reserve(Arc::clone(pool), self.budget.memory_limit, command.vmctx)
-        });
+        let admitted = live.is_some() && memory.try_admit(reservation, command.vmctx);
         // Over a limit, the spawn waits for room when it runs (see
         // `ChildRun::wait_for_room`), if it may and there's a place to.
-        let waiting = match (&live, &memory) {
-            (Some(_), Some(_)) => None,
+        let waiting = match (&live, admitted) {
+            (Some(_), true) => None,
             // One the pool can't fit even alone never will.
             _ if !may_wait || command.vmctx > self.budget.memory_limit => None,
             _ => {
-                let joined = Waiting::join(pool, live.is_none(), command.vmctx);
+                let joined = Waiting::join(pool, live.is_none(), reservation, command.vmctx);
                 if joined.is_none() {
                     let reason = if live.is_none() {
                         count::WaitFor::Live
@@ -1752,14 +1770,11 @@ impl Spawner {
                 self.budget.refuse_live(&self.notices);
                 return Err(ProcessError::LimitExceeded);
             }
-            if memory.is_none() {
-                self.budget
-                    .refuse_memory(&self.notices, name, command.vmctx);
+            if !admitted {
+                self.budget.refuse_memory(&self.notices, name, reservation);
                 return Err(ProcessError::LimitExceeded);
             }
         }
-        let memory = memory
-            .unwrap_or_else(|| ChildMemory::empty(Arc::clone(pool), self.budget.memory_limit));
         let mut args = Held {
             budget: self.budget.clone(),
             bytes: 0,
@@ -2503,7 +2518,17 @@ impl MemoryPool {
 #[derive(Debug)]
 pub(crate) struct ChildMemory {
     pool: Arc<MemoryPool>,
+    /// What it holds of the pool: its reservation, or what it uses once
+    /// that's more.
     held: usize,
+    /// What it uses: its instance metadata, memories and tables.
+    used: usize,
+    /// What it used once instantiated, and the most it has used: learned
+    /// on its exit as its command's footprint (see [`footprint`]) when
+    /// `command` names it.
+    start: usize,
+    peak: usize,
+    command: Option<String>,
     limit: usize,
     /// Whether the pool has refused it anything.
     refused: bool,
@@ -2516,7 +2541,9 @@ pub(crate) struct ChildMemory {
 
 impl ChildMemory {
     /// A share of `pool` holding `bytes` already (for the child's instance
-    /// metadata), or `None` if that doesn't fit `limit`.
+    /// metadata), or `None` if that doesn't fit `limit`: for a run with no
+    /// learned reservation (an isolated one, or a test's).
+    #[cfg(any(test, feature = "env-pack"))]
     fn reserve(pool: Arc<MemoryPool>, limit: usize, bytes: usize) -> Option<Self> {
         let mut memory = Self::empty(pool, limit);
         memory.try_hold(bytes).then_some(memory)
@@ -2527,25 +2554,54 @@ impl ChildMemory {
         Self {
             pool,
             held: 0,
+            used: 0,
+            start: 0,
+            peak: 0,
+            command: None,
             limit,
             refused: false,
             instantiating: None,
         }
     }
 
-    /// Take `bytes` more of the pool if they fit, without counting a
-    /// refusal against the child.
+    /// Learn its peak as a footprint of `command` when it's dropped.
+    fn learning(mut self, command: &str) -> Self {
+        self.command = Some(command.to_owned());
+        self
+    }
+
+    /// Use `bytes` more, taking from the pool what doesn't fit its
+    /// reservation, if that fits; without counting a refusal against the
+    /// child.
     fn try_hold(&mut self, bytes: usize) -> bool {
-        let taken = self.pool.try_take(self.limit, bytes);
-        if taken {
-            self.held += bytes;
+        let used = self.used.saturating_add(bytes);
+        let extra = used.saturating_sub(self.held);
+        if extra > 0 && !self.pool.try_take(self.limit, extra) {
+            return false;
         }
-        taken
+        self.held += extra;
+        self.used = used;
+        self.peak = self.peak.max(used);
+        true
+    }
+
+    /// Hold `reservation` of the pool and use `metadata` of it (its instance
+    /// metadata), if the reservation fits.
+    fn try_admit(&mut self, reservation: usize, metadata: usize) -> bool {
+        let extra = reservation.saturating_sub(self.held);
+        if extra > 0 && !self.pool.try_take(self.limit, extra) {
+            return false;
+        }
+        self.held += extra;
+        self.try_hold(metadata)
     }
 
     /// Let the child's initial memories and tables wait for room until
     /// `until`, while it's instantiated; `None` once it has been.
     fn instantiating(&mut self, until: Option<tokio::time::Instant>) {
+        if until.is_none() && self.start == 0 {
+            self.start = self.used;
+        }
         self.instantiating = until;
     }
 
@@ -2568,7 +2624,7 @@ impl ChildMemory {
             return true;
         }
         // More than the whole pool: no release makes room for it.
-        if self.held.saturating_add(bytes) > self.limit {
+        if self.used.saturating_add(bytes) > self.limit {
             self.refused = true;
             return false;
         }
@@ -2649,6 +2705,11 @@ impl Drop for ChildMemory {
     fn drop(&mut self) {
         self.pool.used.fetch_sub(self.held, Ordering::Relaxed);
         self.pool.wake();
+        if let Some(command) = &self.command
+            && self.peak > 0
+        {
+            footprint::record(command, self.start, self.peak);
+        }
     }
 }
 
@@ -2674,13 +2735,20 @@ struct Waiting {
     pool: Arc<MemoryPool>,
     /// It has no live slot yet.
     live: bool,
-    /// Instance metadata it hasn't been charged yet (0 once it has).
+    /// What it reserves of the pool once admitted (see [`footprint`]).
+    reservation: usize,
+    /// Its instance metadata, used out of that reservation.
     metadata: usize,
 }
 
 impl Waiting {
     /// A place among the pool's waiting spawns, or `None` if they're full.
-    fn join(pool: &Arc<MemoryPool>, live: bool, metadata: usize) -> Option<Self> {
+    fn join(
+        pool: &Arc<MemoryPool>,
+        live: bool,
+        reservation: usize,
+        metadata: usize,
+    ) -> Option<Self> {
         pool.waiting
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < MAX_SPAWN_WAITERS).then_some(n + 1)
@@ -2689,6 +2757,7 @@ impl Waiting {
         Some(Self {
             pool: Arc::clone(pool),
             live,
+            reservation,
             metadata,
         })
     }
@@ -2883,17 +2952,20 @@ impl ChildRun {
                 }
             }
         }
-        if !self.memory.try_hold(waiting.metadata) {
+        let (reservation, metadata) = (waiting.reservation, waiting.metadata);
+        if !self.memory.try_admit(reservation, metadata) {
             let started = std::time::Instant::now();
             let memory = &mut self.memory;
             let got = pool
-                .wait_until(until, || memory.try_hold(waiting.metadata).then_some(()))
+                .wait_until(until, || {
+                    memory.try_admit(reservation, metadata).then_some(())
+                })
                 .await
                 .is_some();
             let result = count::WaitResult::of(got);
             count::spawn_wait(count::WaitFor::Memory, result, Some(started.elapsed()));
             if !got {
-                budget.refuse_memory(&self.notices, &self.argv[0], waiting.metadata);
+                budget.refuse_memory(&self.notices, &self.argv[0], reservation);
                 return false;
             }
         }
@@ -4118,11 +4190,11 @@ pub(crate) mod tests {
     fn spawns_waiting_for_room_are_bounded() {
         let pool = Arc::new(MemoryPool::default());
         let waiting: Vec<_> = (0..MAX_SPAWN_WAITERS)
-            .map(|_| Waiting::join(&pool, true, 0).unwrap())
+            .map(|_| Waiting::join(&pool, true, 0, 0).unwrap())
             .collect();
-        assert!(Waiting::join(&pool, true, 0).is_none());
+        assert!(Waiting::join(&pool, true, 0, 0).is_none());
         drop(waiting);
-        assert!(Waiting::join(&pool, true, 0).is_some());
+        assert!(Waiting::join(&pool, true, 0, 0).is_some());
     }
 
     /// While a child is instantiated, its initial memory waits for room; once

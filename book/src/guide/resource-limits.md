@@ -333,6 +333,16 @@ later stages can wait on its earlier ones, so a pipeline too big for the pool
 now fails after the wait rather than at once. Set `max_child_spawn_wait` to
 zero to refuse at once.
 
+A waiting command starts once its reservation fits. That's what its earlier
+runs grew to: the 95th percentile of the peaks of the last 50 runs of the same
+command name, at most half the pool, but never less than what those runs
+needed to start. So commands that grow well past their initial memory, such as
+Go CLIs, aren't started more at once than can finish. A command that hasn't run
+yet reserves only what it needs to start. Only commands the shell starts
+reserve this, and what's learned lasts for the life of the process. A
+command's reservation is `eryx_command_memory_reservation_bytes{command}`, and
+each run's peak `eryx_command_peak_memory_bytes{command}`.
+
 Raising `max_child_memory_bytes` raises how much host memory one execution can
 use, so size it for the host's memory and the number of concurrent executions. Neither limit is cleared by
 `ResourceLimits::unlimited()`. pyeryx can't set them yet; the gRPC server takes
