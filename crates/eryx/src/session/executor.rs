@@ -1032,8 +1032,18 @@ pub(crate) fn mount_volume(
             ctx.add_storage_preopen(&volume.guest_path, storage.clone(), dir_perms, file_perms);
             return Ok(());
         }
-        // The mount says whether it is read-only, and enforces it.
+        // The mount says whether it is read-only, and enforces it: a
+        // read-only volume over a writable one would be writable, so it is
+        // refused rather than mounted.
         VolumeSource::GuestFs(mount) => {
+            if volume.read_only && !mount.read_only() {
+                return Err(ErrorKind::WasmEngine(format!(
+                    "Failed to mount volume {}: it is read-only, but its filesystem \
+                     was mounted writable; mount the filesystem read-only",
+                    volume.guest_path
+                ))
+                .into());
+            }
             ctx.add_guest_fs_preopen(&volume.guest_path, mount.clone());
             return Ok(());
         }

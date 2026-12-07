@@ -223,6 +223,25 @@ for change in (lambda: open('/workspace/f', 'w'), lambda: open('/workspace/g', '
     assert_eq!(disk.finish().await, None);
 }
 
+/// A volume marked read-only over a filesystem mounted writable is refused,
+/// rather than mounted writable.
+#[tokio::test]
+async fn a_read_only_volume_needs_a_read_only_filesystem() {
+    let objects = Arc::new(MemoryObjects::new());
+    let disk = Mounted::new(&objects, None, false).await;
+    let mut volume = disk.volume();
+    volume.read_only = true;
+    let refused = match Sandbox::embedded().with_volume(volume).build() {
+        Ok(sandbox) => sandbox.execute("open('/workspace/f', 'w')").await.err(),
+        Err(e) => Some(e),
+    };
+    let refused = refused.expect("a read-only volume over a writable filesystem was mounted");
+    assert!(
+        refused.to_string().contains("mounted writable"),
+        "{refused}"
+    );
+}
+
 /// The shell and its commands (uutils coreutils, each a child process of its
 /// own) work on a disk as on any directory.
 #[cfg(feature = "shell")]
