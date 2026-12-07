@@ -576,10 +576,13 @@ impl GuestFsMount {
         GuestFsDescriptor {
             mount: self.clone(),
             at: Arc::from(at),
-            handle: self.inner.root,
+            guest: Arc::new(GuestHandle {
+                mount: self.clone(),
+                handle: self.inner.root,
+                root: true,
+            }),
             kind: st::DescriptorType::Directory,
             flags,
-            root: true,
         }
     }
 
@@ -636,11 +639,9 @@ pub struct GuestFsDescriptor {
     mount: GuestFsMount,
     /// Where the sandbox has the mount: see [`GuestFsDescriptor::symlink_at`].
     at: Arc<str>,
-    handle: ResourceAny,
+    guest: Arc<GuestHandle>,
     kind: st::DescriptorType,
     flags: st::DescriptorFlags,
-    /// The mount's root, which outlives the sandbox's handles on it.
-    root: bool,
 }
 
 impl std::fmt::Debug for GuestFsDescriptor {
@@ -648,8 +649,36 @@ impl std::fmt::Debug for GuestFsDescriptor {
         f.debug_struct("GuestFsDescriptor")
             .field("kind", &self.kind)
             .field("flags", &self.flags)
-            .field("root", &self.root)
+            .field("root", &self.guest.root)
             .finish_non_exhaustive()
+    }
+}
+
+/// The guest's own descriptor behind a sandbox's, shared with the streams
+/// opened on it. The guest drops it once the last of them goes, so a stream
+/// may outlive its descriptor, as WASI has it. A descriptor its sandbox
+/// never closed (a program that exits with files open, an open whose
+/// caller went away) is dropped all the same, so the guest lets go of what
+/// it held for it.
+struct GuestHandle {
+    mount: GuestFsMount,
+    handle: ResourceAny,
+    /// The mount's root, which outlives the sandbox's handles on it.
+    root: bool,
+}
+
+impl Drop for GuestHandle {
+    fn drop(&mut self) {
+        if self.root {
+            return;
+        }
+        // After whatever the guest was asked before: its calls are made one
+        // at a time, in the order they began.
+        let handle = self.handle;
+        let mut closing = self
+            .mount
+            .run(move |_, s| Box::pin(async move { handle.resource_drop_async(s).await.map(Ok) }));
+        let _ = poll_once(&mut closing);
     }
 }
 
@@ -723,7 +752,7 @@ impl GuestFsDescriptor {
         if path.starts_with('/') {
             return Err(escapes());
         }
-        if self.root {
+        if self.guest.root {
             let mut depth = 0usize;
             for name in path.split('/') {
                 match name {
@@ -745,7 +774,7 @@ impl GuestFsDescriptor {
     }
 
     pub(crate) fn stat(&self) -> Op<st::DescriptorStat> {
-        let handle = self.handle;
+        let handle = self.guest.handle;
         op(
             self.mount.run(move |w, s| {
                 Box::pin(async move { descriptor!(w).call_stat(s, handle).await })
@@ -760,7 +789,7 @@ impl GuestFsDescriptor {
         path: String,
     ) -> HybridFsResult<Op<st::DescriptorStat>> {
         self.inside(&path)?;
-        let (handle, flags) = (self.handle, path_flags(flags));
+        let (handle, flags) = (self.guest.handle, path_flags(flags));
         Ok(op(
             self.mount.run(move |w, s| {
                 Box::pin(async move { descriptor!(w).call_stat_at(s, handle, flags, &path).await })
@@ -771,7 +800,7 @@ impl GuestFsDescriptor {
 
     pub(crate) fn set_size(&self, size: u64) -> HybridFsResult<Op<()>> {
         self.writable_file()?;
-        let handle = self.handle;
+        let handle = self.guest.handle;
         Ok(op(
             self.mount.run(move |w, s| {
                 Box::pin(async move { descriptor!(w).call_set_size(s, handle, size).await })
@@ -786,7 +815,7 @@ impl GuestFsDescriptor {
         mtim: st::NewTimestamp,
     ) -> HybridFsResult<Op<()>> {
         self.mutable()?;
-        let (handle, atim, mtim) = (self.handle, timestamp(atim), timestamp(mtim));
+        let (handle, atim, mtim) = (self.guest.handle, timestamp(atim), timestamp(mtim));
         Ok(op(
             self.mount.run(move |w, s| {
                 Box::pin(async move { descriptor!(w).call_set_times(s, handle, atim, mtim).await })
@@ -804,7 +833,7 @@ impl GuestFsDescriptor {
     ) -> HybridFsResult<Op<()>> {
         self.mutable()?;
         self.inside(&path)?;
-        let (handle, flags) = (self.handle, path_flags(flags));
+        let (handle, flags) = (self.guest.handle, path_flags(flags));
         let (atim, mtim) = (timestamp(atim), timestamp(mtim));
         Ok(op(
             self.mount.run(move |w, s| {
@@ -821,7 +850,7 @@ impl GuestFsDescriptor {
     pub(crate) fn read(&self, len: u64, offset: u64) -> Op<(Vec<u8>, bool)> {
         // What is read is held here, and the sandbox chooses how much to
         // ask for.
-        let (handle, len) = (self.handle, len.min(MAX_READ_CHUNK as u64));
+        let (handle, len) = (self.guest.handle, len.min(MAX_READ_CHUNK as u64));
         op(
             self.mount.run(move |w, s| {
                 Box::pin(async move { descriptor!(w).call_read(s, handle, len, offset).await })
@@ -837,7 +866,7 @@ impl GuestFsDescriptor {
 
     pub(crate) fn write(&self, buf: Vec<u8>, offset: u64) -> HybridFsResult<Op<u64>> {
         self.writable_file()?;
-        let handle = self.handle;
+        let handle = self.guest.handle;
         Ok(op(
             self.mount.run(move |w, s| {
                 Box::pin(async move { descriptor!(w).call_write(s, handle, &buf, offset).await })
@@ -849,7 +878,7 @@ impl GuestFsDescriptor {
     pub(crate) fn create_directory_at(&self, path: String) -> HybridFsResult<Op<()>> {
         self.mutable()?;
         self.inside(&path)?;
-        let handle = self.handle;
+        let handle = self.guest.handle;
         Ok(op(
             self.mount.run(move |w, s| {
                 Box::pin(async move {
@@ -875,7 +904,7 @@ impl GuestFsDescriptor {
         if writes {
             self.mutable()?;
         }
-        let handle = self.handle;
+        let handle = self.guest.handle;
         let (pflags, oflags_, dflags) = (
             path_flags(path_flags_),
             open_flags(oflags),
@@ -912,12 +941,15 @@ impl GuestFsDescriptor {
                     _ => flags,
                 };
                 HybridDescriptor::GuestFs(GuestFsDescriptor {
+                    guest: Arc::new(GuestHandle {
+                        mount: mount.clone(),
+                        handle: opened,
+                        root: false,
+                    }),
                     mount,
                     at,
-                    handle: opened,
                     kind,
                     flags,
-                    root: false,
                 })
             },
         ))
@@ -926,7 +958,7 @@ impl GuestFsDescriptor {
     /// A link's target, as [`symlink_at`](Self::symlink_at) was given it.
     pub(crate) fn readlink_at(&self, path: String) -> HybridFsResult<Op<String>> {
         self.inside(&path)?;
-        let handle = self.handle;
+        let handle = self.guest.handle;
         let at = self.at.clone();
         Ok(op(
             self.mount.run(move |w, s| {
@@ -939,7 +971,7 @@ impl GuestFsDescriptor {
     pub(crate) fn remove_directory_at(&self, path: String) -> HybridFsResult<Op<()>> {
         self.mutable()?;
         self.inside(&path)?;
-        let handle = self.handle;
+        let handle = self.guest.handle;
         Ok(op(
             self.mount.run(move |w, s| {
                 Box::pin(async move {
@@ -955,7 +987,7 @@ impl GuestFsDescriptor {
     pub(crate) fn unlink_file_at(&self, path: String) -> HybridFsResult<Op<()>> {
         self.mutable()?;
         self.inside(&path)?;
-        let handle = self.handle;
+        let handle = self.guest.handle;
         Ok(op(
             self.mount.run(move |w, s| {
                 Box::pin(async move { descriptor!(w).call_unlink_file_at(s, handle, &path).await })
@@ -977,7 +1009,7 @@ impl GuestFsDescriptor {
         self.mutable()?;
         self.inside(&path)?;
         let target = target_inside(&self.at, target)?;
-        let handle = self.handle;
+        let handle = self.guest.handle;
         Ok(op(
             self.mount.run(move |w, s| {
                 Box::pin(async move {
@@ -1001,7 +1033,7 @@ impl GuestFsDescriptor {
         self.same_mount(new)?;
         self.inside(&old_path)?;
         new.inside(&new_path)?;
-        let (handle, to, flags) = (self.handle, new.handle, path_flags(old_flags));
+        let (handle, to, flags) = (self.guest.handle, new.guest.handle, path_flags(old_flags));
         Ok(op(
             self.mount.run(move |w, s| {
                 Box::pin(async move {
@@ -1024,7 +1056,7 @@ impl GuestFsDescriptor {
         self.same_mount(new)?;
         self.inside(&old_path)?;
         new.inside(&new_path)?;
-        let (handle, to) = (self.handle, new.handle);
+        let (handle, to) = (self.guest.handle, new.guest.handle);
         Ok(op(
             self.mount.run(move |w, s| {
                 Box::pin(async move {
@@ -1038,7 +1070,7 @@ impl GuestFsDescriptor {
     }
 
     pub(crate) fn metadata_hash(&self) -> Op<st::MetadataHashValue> {
-        let handle = self.handle;
+        let handle = self.guest.handle;
         op(
             self.mount.run(move |w, s| {
                 Box::pin(async move { descriptor!(w).call_metadata_hash(s, handle).await })
@@ -1053,7 +1085,7 @@ impl GuestFsDescriptor {
         path: String,
     ) -> HybridFsResult<Op<st::MetadataHashValue>> {
         self.inside(&path)?;
-        let (handle, flags) = (self.handle, path_flags(flags));
+        let (handle, flags) = (self.guest.handle, path_flags(flags));
         Ok(op(
             self.mount.run(move |w, s| {
                 Box::pin(async move {
@@ -1072,7 +1104,7 @@ impl GuestFsDescriptor {
         if self.same_mount(other).is_err() {
             return Box::pin(std::future::ready(Ok(false)));
         }
-        let (handle, other) = (self.handle, other.handle);
+        let (handle, other) = (self.guest.handle, other.guest.handle);
         op(
             self.mount.run(move |w, s| {
                 Box::pin(async move {
@@ -1089,7 +1121,7 @@ impl GuestFsDescriptor {
     /// Start the guest's listing of the directory, which is read a page at
     /// a time as the sandbox reads it.
     pub(crate) fn read_directory(&self) -> Op<GuestFsListing> {
-        let handle = self.handle;
+        let handle = self.guest.handle;
         let mount = self.mount.clone();
         op(
             self.mount.run(move |w, s| {
@@ -1099,18 +1131,12 @@ impl GuestFsDescriptor {
         )
     }
 
-    /// Close the descriptor. The root stays the mount's.
+    /// Close the descriptor. The guest's own goes once nothing uses it
+    /// (see [`GuestHandle`]): now, unless a stream opened on it is still
+    /// open. The root stays the mount's.
     pub(crate) fn close(self) -> Option<Op<()>> {
-        if self.root {
-            return None;
-        }
-        let handle = self.handle;
-        Some(op(
-            self.mount.run(move |_, s| {
-                Box::pin(async move { handle.resource_drop_async(s).await.map(Ok) })
-            }),
-            drop,
-        ))
+        drop(self);
+        None
     }
 
     pub(crate) fn input_stream(&self, offset: u64) -> HybridFsResult<GuestFsInputStream> {
@@ -1119,7 +1145,7 @@ impl GuestFsDescriptor {
         }
         Ok(GuestFsInputStream {
             mount: self.mount.clone(),
-            handle: self.handle,
+            guest: Arc::clone(&self.guest),
             offset,
             buf: Bytes::new(),
             end: false,
@@ -1133,7 +1159,7 @@ impl GuestFsDescriptor {
         self.writable_file()?;
         Ok(GuestFsOutputStream {
             mount: self.mount.clone(),
-            handle: self.handle,
+            guest: Arc::clone(&self.guest),
             offset,
             buf: BytesMut::new(),
             failed: None,
@@ -1222,7 +1248,8 @@ fn poll_once<T: Send + 'static>(carried: &mut Carried<T>) -> Option<VfsResult<T>
 /// it.
 pub(crate) struct GuestFsInputStream {
     mount: GuestFsMount,
-    handle: ResourceAny,
+    /// The guest's descriptor, which the stream keeps open.
+    guest: Arc<GuestHandle>,
     offset: u64,
     buf: Bytes,
     end: bool,
@@ -1237,7 +1264,7 @@ impl Pollable for GuestFsInputStream {
             return;
         }
         if self.pending.is_none() {
-            let (handle, offset) = (self.handle, self.offset);
+            let (handle, offset) = (self.guest.handle, self.offset);
             self.pending = Some(self.mount.run(move |w, s| {
                 Box::pin(async move {
                     descriptor!(w)
@@ -1287,7 +1314,8 @@ impl InputStream for GuestFsInputStream {
 /// `check-write` permits: a write past that traps, as WASI says it does.
 pub(crate) struct GuestFsOutputStream {
     mount: GuestFsMount,
-    handle: ResourceAny,
+    /// The guest's descriptor, which the stream keeps open.
+    guest: Arc<GuestHandle>,
     /// Where the next byte goes; `None` appends.
     offset: Option<u64>,
     buf: BytesMut,
@@ -1301,7 +1329,7 @@ impl GuestFsOutputStream {
         if self.pending.is_some() || self.buf.is_empty() || self.failed.is_some() {
             return;
         }
-        let (handle, offset) = (self.handle, self.offset);
+        let (handle, offset) = (self.guest.handle, self.offset);
         let data = self.buf.split().to_vec();
         let len = data.len() as u64;
         let mut carried = self.mount.run(move |w, s| {

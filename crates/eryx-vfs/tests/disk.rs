@@ -1498,6 +1498,64 @@ async fn a_wasi_0_2_program_writes_no_more_than_check_write_permits() {
     assert!(finish(mount, disk).await.is_some());
 }
 
+/// A stream outlives the descriptor it was opened on, as WASI has it: a
+/// program that drops the descriptor first still reads the stream to its
+/// end, and the filesystem carries on. The guest's descriptor goes once the
+/// stream does.
+#[tokio::test]
+async fn a_stream_outlives_its_descriptor() {
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk) = mount_disk(&objects, None).await;
+    assert_eq!(
+        run(
+            &mount,
+            &["write", "/data/kept", "read after its file closed"]
+        )
+        .await,
+        (0, "ok".to_string())
+    );
+    assert_eq!(
+        run_p2(&mount, &["orphaned", "kept"]).await,
+        Ok((0, "read after its file closed".to_string()))
+    );
+    // The mount is as it was: what comes next still works, and lands.
+    assert_eq!(
+        run(
+            &mount,
+            &["append", "/data/kept", "!", "--", "read", "/data/kept"]
+        )
+        .await,
+        (0, "ok\nread after its file closed!".to_string())
+    );
+    sound(mount.check(true).await.unwrap());
+    assert!(finish(mount, disk).await.is_some());
+}
+
+/// A file a program unlinked and never closed is let go of when the
+/// program's store is, not only at unmount: its descriptor goes with the
+/// store, and with it the guest's hold on the file.
+#[tokio::test]
+async fn a_file_left_open_and_unlinked_goes_with_its_program() {
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk) = mount_disk(&objects, None).await;
+    assert_eq!(
+        run(&mount, &["fill", "/data/big", "1048576"]).await,
+        (0, "ok".to_string())
+    );
+    let used = mount.usage().await.unwrap().used_bytes;
+    let (left, store) = run_p2_keeping_store(&mount, &["unlinkkeep", "/data/big"]).await;
+    assert_eq!(left, Ok((0, "ok".to_string())));
+    // Unlinked but open: its bytes are still in use.
+    assert_eq!(mount.usage().await.unwrap().used_bytes, used);
+    drop(store);
+    // And once the program is gone, they are not.
+    let after = mount.usage().await.unwrap().used_bytes;
+    assert!(after < used, "{after} of {used} still in use");
+    assert_eq!(run(&mount, &["ls", "/data"]).await, (0, String::new()));
+    sound(mount.check(true).await.unwrap());
+    assert!(finish(mount, disk).await.is_some());
+}
+
 /// Programs appending to one file at once, a line a write, through streams,
 /// and each writing a file of its own: every line lands once, and every
 /// file whole.

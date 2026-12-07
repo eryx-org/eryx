@@ -11,7 +11,8 @@
 //! - `fill PATH BYTES`: write BYTES bytes in 64 KiB chunks, then print `ok`.
 //! - `excl PATH`: create PATH with `O_CREAT|O_EXCL`, then print `ok`.
 //! - `unlinkread PATH`: open PATH, unlink it, then print what the open
-//!   file reads.
+//!   file reads; `unlinkkeep PATH` opens and unlinks it, prints `ok`, and
+//!   never closes it.
 //! - `appendn PATH TAG N`: append N lines `TAG-<i>`, one write each, then
 //!   print `ok`.
 //! - `symlink TARGET PATH`, `link FROM TO`: make a symbolic link (libc's
@@ -36,6 +37,10 @@
 //!   0.2's own streams, create NAME in the `/data` preopen and write to it
 //!   twice what one `check-write` permitted, then print `ok`. The second
 //!   write should trap instead.
+//! - `orphaned NAME` (built for `wasm32-wasip2` only): through WASI 0.2's
+//!   own calls, open NAME in the `/data` preopen, start a read stream on
+//!   it, drop the descriptor, then read the stream to its end and print
+//!   what it read: a stream outlives the descriptor it came from.
 //!
 //! A failure prints `error: <io::ErrorKind>`. The probe exits 1 if any
 //! operation failed.
@@ -102,6 +107,13 @@ fn run(args: &[&str]) -> std::io::Result<String> {
                 }
                 Ok("ok".to_string())
             }),
+        ["unlinkkeep", path] => std::fs::File::open(path).and_then(|f| {
+            std::fs::remove_file(path)?;
+            // Open past the program's end, as a program that exits with
+            // files open leaves them.
+            std::mem::forget(f);
+            Ok("ok".to_string())
+        }),
         ["unlinkread", path] => std::fs::File::open(path).and_then(|mut f| {
             std::fs::remove_file(path)?;
             let mut out = String::new();
@@ -148,6 +160,8 @@ fn run(args: &[&str]) -> std::io::Result<String> {
         ["sum", path] => sum(path),
         #[cfg(target_env = "p2")]
         ["unpermitted", name] => unpermitted(name).map(ok),
+        #[cfg(target_env = "p2")]
+        ["orphaned", name] => orphaned(name),
         _ => {
             eprintln!("usage: see src/main.rs");
             std::process::exit(2);
@@ -233,6 +247,40 @@ fn unpermitted(name: &str) -> std::io::Result<()> {
     stream.write(&bytes).map_err(|_| failed("write"))?;
     stream.write(&bytes).map_err(|_| failed("write"))?;
     Ok(())
+}
+
+#[cfg(target_env = "p2")]
+fn orphaned(name: &str) -> std::io::Result<String> {
+    use wasip2::filesystem::preopens::get_directories;
+    use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
+    use wasip2::io::streams::StreamError;
+
+    let failed = |what: &str| std::io::Error::other(what.to_string());
+    let (data, _) = get_directories()
+        .into_iter()
+        .find(|(_, at)| at == "/data")
+        .ok_or_else(|| failed("no /data"))?;
+    let file = data
+        .open_at(
+            PathFlags::empty(),
+            name,
+            OpenFlags::empty(),
+            DescriptorFlags::READ,
+        )
+        .map_err(|_| failed("open-at"))?;
+    let stream = file
+        .read_via_stream(0)
+        .map_err(|_| failed("read-via-stream"))?;
+    drop(file);
+    let mut read = Vec::new();
+    loop {
+        match stream.blocking_read(64 * 1024) {
+            Ok(bytes) => read.extend(bytes),
+            Err(StreamError::Closed) => break,
+            Err(StreamError::LastOperationFailed(_)) => return Err(failed("read")),
+        }
+    }
+    Ok(String::from_utf8_lossy(&read).into_owned())
 }
 
 fn c_path(path: &str) -> std::io::Result<CString> {
