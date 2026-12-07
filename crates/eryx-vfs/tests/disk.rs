@@ -80,6 +80,22 @@ fn guest() -> &'static GuestFs {
     GUEST.get_or_init(|| GuestFs::new(guest_component()).unwrap())
 }
 
+/// A filesystem guest whose listings never end (tests/fixtures/endless-fs).
+fn endless_guest() -> GuestFs {
+    let module = build(
+        "tests/fixtures/endless-fs/Cargo.toml",
+        "wasm32-unknown-unknown",
+        "endless_fs.wasm",
+    );
+    let component = wit_component::ComponentEncoder::default()
+        .module(&std::fs::read(module).unwrap())
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap();
+    GuestFs::new(&component).unwrap()
+}
+
 fn formatting() -> GuestFsOptions {
     GuestFsOptions {
         format: true,
@@ -564,6 +580,36 @@ async fn a_directory_of_many_pages_lists_whole() {
     assert_eq!(run(&mount, &["ls", "/data"]).await, (0, "".into()));
     sound(mount.check(true).await.unwrap());
     assert!(finish(mount, disk).await.is_some());
+}
+
+/// A guest that has gone wrong may list a directory without end. That
+/// costs the program that reads it, which takes what it wants, and the
+/// host a page of it; a name longer than any filesystem keeps fails the
+/// listing.
+#[tokio::test]
+async fn a_listing_that_never_ends_costs_the_host_a_page() {
+    let options = GuestFsOptions {
+        call_timeout: Duration::from_secs(5),
+        ..GuestFsOptions::default()
+    };
+    let mount = GuestFsMount::mount(
+        &endless_guest(),
+        shared(MemoryDevice::new(GEOMETRY)),
+        options,
+    )
+    .await
+    .unwrap();
+    let name = "x".repeat(4096);
+    assert_eq!(run(&mount, &["first", "/data"]).await, (0, name.clone()));
+    assert_eq!(run_p2(&mount, &["first", "/data"]).await, Ok((0, name)));
+    for (code, out) in [
+        run(&mount, &["first", "/data/long"]).await,
+        run_p2(&mount, &["first", "/data/long"]).await.unwrap(),
+    ] {
+        assert!(code == 1 && out.starts_with("error: "), "{out}");
+    }
+    // Nothing it answered stopped it.
+    mount.unmount().await.unwrap().synced.unwrap();
 }
 
 /// A program's store may be dropped where no runtime is, with a listing
