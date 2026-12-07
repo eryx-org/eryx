@@ -337,7 +337,7 @@ impl<S: VfsStorage + Clone + 'static> types::HostDescriptor for HybridVfsState<'
         fd: Resource<HybridDescriptor>,
     ) -> HybridFsResult<Resource<HybridReaddirIterator>> {
         let entries = self.directory_entries(&fd)?.await?;
-        Ok(self.table.push(HybridReaddirIterator::new(entries))?)
+        Ok(self.table.push(entries)?)
     }
 
     async fn sync(&mut self, fd: Resource<HybridDescriptor>) -> HybridFsResult<()> {
@@ -1795,21 +1795,28 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
 
 /// A pending directory listing, from [`HybridVfsState::directory_entries`].
 pub(crate) type DirectoryListing = std::pin::Pin<
-    Box<dyn std::future::Future<Output = HybridFsResult<Vec<types::DirectoryEntry>>> + Send>,
+    Box<dyn std::future::Future<Output = HybridFsResult<HybridReaddirIterator>> + Send>,
 >;
 
 impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
     /// List the directory `fd`, after its permission checks.
     ///
     /// The checks run now; the returned future does the listing and borrows
-    /// nothing, so the p3 bindings can drive it from a stream producer.
+    /// nothing, so the p3 bindings can drive it from a stream producer. A
+    /// filesystem guest's directory isn't listed whole: its entries are
+    /// taken a page at a time as they are read.
     pub(crate) fn directory_entries(
         &self,
         fd: &Resource<HybridDescriptor>,
     ) -> HybridFsResult<DirectoryListing> {
         let descriptor = self.table.get(fd)?;
         match descriptor {
-            HybridDescriptor::GuestFs(d) => Ok(d.read_directory()),
+            HybridDescriptor::GuestFs(d) => {
+                let listing = d.read_directory();
+                Ok(Box::pin(async move {
+                    listing.await.map(HybridReaddirIterator::paged)
+                }))
+            }
             HybridDescriptor::Vfs(vfs_desc) => {
                 if !vfs_desc.is_dir {
                     return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
@@ -1821,17 +1828,19 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                 let storage = self.ctx.storage_for(vfs_desc).clone();
                 Ok(Box::pin(async move {
                     let vfs_entries = storage.list(&path).await?;
-                    Ok(vfs_entries
-                        .into_iter()
-                        .map(|e| types::DirectoryEntry {
-                            name: e.name,
-                            type_: if e.metadata.is_dir {
-                                types::DescriptorType::Directory
-                            } else {
-                                types::DescriptorType::RegularFile
-                            },
-                        })
-                        .collect())
+                    Ok(HybridReaddirIterator::new(
+                        vfs_entries
+                            .into_iter()
+                            .map(|e| types::DirectoryEntry {
+                                name: e.name,
+                                type_: if e.metadata.is_dir {
+                                    types::DescriptorType::Directory
+                                } else {
+                                    types::DescriptorType::RegularFile
+                                },
+                            })
+                            .collect(),
+                    ))
                 }))
             }
             HybridDescriptor::RealDir { dir, .. } => {
@@ -1859,7 +1868,9 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                     entries.push(types::DirectoryEntry { name, type_ });
                 }
 
-                Ok(Box::pin(std::future::ready(Ok(entries))))
+                Ok(Box::pin(std::future::ready(Ok(
+                    HybridReaddirIterator::new(entries),
+                ))))
             }
             HybridDescriptor::RealFile { guest_path, .. } => {
                 Err(crate::VfsError::NotDirectory(guest_path.clone()).into())
@@ -1878,7 +1889,9 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                         },
                     })
                     .collect();
-                Ok(Box::pin(std::future::ready(Ok(entries))))
+                Ok(Box::pin(std::future::ready(Ok(
+                    HybridReaddirIterator::new(entries),
+                ))))
             }
             HybridDescriptor::Device(device) => {
                 Err(crate::VfsError::NotDirectory(device.path().to_owned()).into())
@@ -1992,8 +2005,17 @@ impl<S: VfsStorage + Clone + 'static> types::HostDirectoryEntryStream for Hybrid
         &mut self,
         stream: Resource<HybridReaddirIterator>,
     ) -> HybridFsResult<Option<types::DirectoryEntry>> {
-        let iterator = self.table.get_mut(&stream)?;
-        Ok(iterator.next())
+        loop {
+            let iterator = self.table.get_mut(&stream)?;
+            if let Some(entry) = iterator.next() {
+                return Ok(Some(entry));
+            }
+            let Some(page) = iterator.next_page() else {
+                return Ok(None);
+            };
+            let page = page.await;
+            self.table.get_mut(&stream)?.turn(page)?;
+        }
     }
 
     fn drop(&mut self, stream: Resource<HybridReaddirIterator>) -> wasmtime::Result<()> {
@@ -2017,6 +2039,11 @@ mod tests {
 
     fn vfs_err(err: HybridFsError) -> crate::VfsError {
         err.0
+    }
+
+    /// Every entry of a listing that has them all at hand.
+    fn listed(mut listing: HybridReaddirIterator) -> Vec<types::DirectoryEntry> {
+        std::iter::from_fn(|| listing.next()).collect()
     }
 
     /// Open the preopen at `index`, as the guest's libc does at startup.
@@ -2106,7 +2133,7 @@ mod tests {
 
         let stat = state.stat(borrow(&root)).await.unwrap();
         assert_eq!(stat.type_, types::DescriptorType::Directory);
-        let listing = state.directory_entries(&root).unwrap().await.unwrap();
+        let listing = listed(state.directory_entries(&root).unwrap().await.unwrap());
         let names: Vec<_> = listing.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["tmp", "mnt", "dev"]);
 
@@ -2295,7 +2322,7 @@ mod tests {
         assert_eq!(paths, ["/tmp", "/"]);
         let root = preopen(&mut state, 1);
 
-        let listing = state.directory_entries(&root).unwrap().await.unwrap();
+        let listing = listed(state.directory_entries(&root).unwrap().await.unwrap());
         let entries: Vec<_> = listing.iter().map(|e| (e.name.as_str(), e.type_)).collect();
         assert_eq!(
             entries,
@@ -2882,7 +2909,7 @@ mod tests {
             state.get_type_now(&sub).unwrap(),
             types::DescriptorType::Directory
         );
-        let entries = state.directory_entries(&sub).unwrap().await.unwrap();
+        let entries = listed(state.directory_entries(&sub).unwrap().await.unwrap());
         let names: Vec<_> = entries.into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["a"]);
         let file = open(&mut state, &sub, "a", types::OpenFlags::empty(), read)

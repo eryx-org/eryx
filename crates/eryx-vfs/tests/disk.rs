@@ -5,7 +5,8 @@
 //! The filesystem guest (crates/eryx-guest-fs) is built on first use, which
 //! needs the `wasm32-unknown-unknown` target, and so is the WASI 0.3 probe
 //! every test drives the mount with (tests/fixtures/p3-fs-probe), which
-//! needs `wasm32-wasip3`.
+//! needs `wasm32-wasip3`. Tests of what only WASI 0.2 programs can do build
+//! the probe for `wasm32-wasip2` too.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -20,7 +21,7 @@ use eryx_disk::{
 };
 use eryx_vfs::{
     ArcStorage, GuestFs, GuestFsMount, GuestFsOptions, HybridVfsCtx, HybridVfsState, HybridVfsView,
-    VfsError, add_hybrid_vfs_to_linker_p3,
+    VfsError, add_hybrid_vfs_to_linker, add_hybrid_vfs_to_linker_p3,
 };
 use tokio::sync::{Mutex, Semaphore};
 use wasmtime::component::{Component, Linker, ResourceTable};
@@ -77,6 +78,22 @@ fn guest_component() -> &'static Vec<u8> {
 fn guest() -> &'static GuestFs {
     static GUEST: OnceLock<GuestFs> = OnceLock::new();
     GUEST.get_or_init(|| GuestFs::new(guest_component()).unwrap())
+}
+
+/// A filesystem guest whose listings never end (tests/fixtures/endless-fs).
+fn endless_guest() -> GuestFs {
+    let module = build(
+        "tests/fixtures/endless-fs/Cargo.toml",
+        "wasm32-unknown-unknown",
+        "endless_fs.wasm",
+    );
+    let component = wit_component::ComponentEncoder::default()
+        .module(&std::fs::read(module).unwrap())
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap();
+    GuestFs::new(&component).unwrap()
 }
 
 fn formatting() -> GuestFsOptions {
@@ -211,15 +228,23 @@ fn probe() -> &'static Component {
     })
 }
 
-/// Run the probe (see tests/fixtures/p3-fs-probe) with the mount as its
-/// `/data`, returning its exit code and what it printed.
-async fn run(mount: &GuestFsMount, args: &[&str]) -> (i32, String) {
-    let engine = probe_engine();
-    let mut linker = Linker::<State>::new(engine);
-    wasmtime_wasi::p3::add_to_linker(&mut linker).unwrap();
-    linker.allow_shadowing(true);
-    add_hybrid_vfs_to_linker_p3(&mut linker).unwrap();
+/// The probe built for WASI 0.2: the same program, whose filesystem calls
+/// go through the hybrid VFS's WASI 0.2 bindings instead.
+fn probe_p2() -> &'static Component {
+    static PROBE: OnceLock<Component> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        let path = build(
+            "tests/fixtures/p3-fs-probe/Cargo.toml",
+            "wasm32-wasip2",
+            "p3-fs-probe.wasm",
+        );
+        Component::from_file(probe_engine(), path).unwrap()
+    })
+}
 
+/// A store for the probe with the mount as its `/data` and `args` as its
+/// arguments, and where what it prints goes.
+fn probe_store(mount: &GuestFsMount, args: &[&str]) -> (Store<State>, MemoryOutputPipe) {
     // The program's only filesystem is the disk: the context's own storage
     // is mounted nowhere.
     let unused = ArcStorage::new(Arc::new(eryx_vfs::InMemoryStorage::new()));
@@ -231,14 +256,44 @@ async fn run(mount: &GuestFsMount, args: &[&str]) -> (i32, String) {
         .stdout(stdout.clone())
         .stderr(stdout.clone())
         .build();
-    let mut store = Store::new(
-        engine,
+    let store = Store::new(
+        probe_engine(),
         State {
             wasi,
             table: ResourceTable::new(),
             vfs,
         },
     );
+    (store, stdout)
+}
+
+/// The probe's exit code and what it printed, or what it trapped with.
+fn exited(
+    result: wasmtime::Result<Result<(), ()>>,
+    stdout: &MemoryOutputPipe,
+) -> Result<(i32, String), String> {
+    let code = match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(())) => 1,
+        Err(err) => match err.downcast_ref::<I32Exit>() {
+            Some(exit) => exit.0,
+            None => return Err(format!("{err:?}")),
+        },
+    };
+    let out = String::from_utf8(stdout.contents().to_vec()).unwrap();
+    Ok((code, out.trim_end().to_string()))
+}
+
+/// Run the probe (see tests/fixtures/p3-fs-probe) with the mount as its
+/// `/data`, returning its exit code and what it printed.
+async fn run(mount: &GuestFsMount, args: &[&str]) -> (i32, String) {
+    let engine = probe_engine();
+    let mut linker = Linker::<State>::new(engine);
+    wasmtime_wasi::p3::add_to_linker(&mut linker).unwrap();
+    linker.allow_shadowing(true);
+    add_hybrid_vfs_to_linker_p3(&mut linker).unwrap();
+
+    let (mut store, stdout) = probe_store(mount, args);
     let command =
         wasmtime_wasi::p3::bindings::Command::instantiate_async(&mut store, probe(), &linker)
             .await
@@ -247,16 +302,31 @@ async fn run(mount: &GuestFsMount, args: &[&str]) -> (i32, String) {
         .run_concurrent(async move |accessor| command.wasi_cli_run().call_run(accessor).await)
         .await
         .and_then(|r| r);
-    let code = match result {
-        Ok(Ok(())) => 0,
-        Ok(Err(())) => 1,
-        Err(err) => err
-            .downcast_ref::<I32Exit>()
-            .map(|exit| exit.0)
-            .unwrap_or_else(|| panic!("the probe trapped: {err:?}")),
-    };
-    let out = String::from_utf8(stdout.contents().to_vec()).unwrap();
-    (code, out.trim_end().to_string())
+    exited(result, &stdout).unwrap_or_else(|trap| panic!("the probe trapped: {trap}"))
+}
+
+/// [`run`] the probe built for WASI 0.2: what it trapped with, if it did.
+async fn run_p2(mount: &GuestFsMount, args: &[&str]) -> Result<(i32, String), String> {
+    run_p2_keeping_store(mount, args).await.0
+}
+
+/// [`run_p2`], and the probe's store, with whatever its program left open.
+async fn run_p2_keeping_store(
+    mount: &GuestFsMount,
+    args: &[&str],
+) -> (Result<(i32, String), String>, Store<State>) {
+    let mut linker = Linker::<State>::new(probe_engine());
+    wasmtime_wasi::p2::add_to_linker_async(&mut linker).unwrap();
+    linker.allow_shadowing(true);
+    add_hybrid_vfs_to_linker(&mut linker).unwrap();
+
+    let (mut store, stdout) = probe_store(mount, args);
+    let command =
+        wasmtime_wasi::p2::bindings::Command::instantiate_async(&mut store, probe_p2(), &linker)
+            .await
+            .unwrap();
+    let result = command.wasi_cli_run().call_run(&mut store).await;
+    (exited(result, &stdout), store)
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +537,110 @@ async fn a_program_reads_and_writes_files_on_a_disk() {
         run(&mount, &["ls", "/data"]).await,
         (0, "a.txt\nbig\nlock\nn\nsub".into())
     );
+}
+
+/// A directory is listed as the program reads it, a page of entries at a
+/// time, from WASI 0.3 and 0.2 alike: one of more entries than a page
+/// lists whole, a listing left part-way leaves the filesystem as it was,
+/// and a directory removed as it is listed is removed whole.
+#[tokio::test]
+async fn a_directory_of_many_pages_lists_whole() {
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk) = mount_disk(&objects, None).await;
+    // Two pages and some, and two exactly.
+    let mut listings = Vec::new();
+    for (dir, files) in [("/data/a", 600), ("/data/b", 512)] {
+        let names: Vec<String> = (0..files).map(|file| format!("file-{file:03}")).collect();
+        let mut args = vec!["mkdir".to_string(), dir.to_string()];
+        for name in &names {
+            args.extend([
+                "--".to_string(),
+                "create".to_string(),
+                format!("{dir}/{name}"),
+            ]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(run(&mount, &args).await.0, 0);
+        listings.push((dir, names.join("\n")));
+    }
+
+    for (dir, listing) in &listings {
+        assert_eq!(run(&mount, &["ls", dir]).await, (0, listing.clone()));
+        assert_eq!(run_p2(&mount, &["ls", dir]).await, Ok((0, listing.clone())));
+        assert_eq!(run(&mount, &["first", dir]).await, (0, "file-000".into()));
+        assert_eq!(
+            run_p2(&mount, &["first", dir]).await,
+            Ok((0, "file-000".into()))
+        );
+    }
+    sound(mount.check(false).await.unwrap());
+
+    assert_eq!(run(&mount, &["rmtree", "/data/a"]).await, ok());
+    assert_eq!(run_p2(&mount, &["rmtree", "/data/b"]).await, Ok(ok()));
+    assert_eq!(run(&mount, &["ls", "/data"]).await, (0, "".into()));
+    sound(mount.check(true).await.unwrap());
+    assert!(finish(mount, disk).await.is_some());
+}
+
+/// A guest that has gone wrong may list a directory without end. That
+/// costs the program that reads it, which takes what it wants, and the
+/// host a page of it; a name longer than any filesystem keeps fails the
+/// listing.
+#[tokio::test]
+async fn a_listing_that_never_ends_costs_the_host_a_page() {
+    let options = GuestFsOptions {
+        call_timeout: Duration::from_secs(5),
+        ..GuestFsOptions::default()
+    };
+    let mount = GuestFsMount::mount(
+        &endless_guest(),
+        shared(MemoryDevice::new(GEOMETRY)),
+        options,
+    )
+    .await
+    .unwrap();
+    let name = "x".repeat(4096);
+    assert_eq!(run(&mount, &["first", "/data"]).await, (0, name.clone()));
+    assert_eq!(run_p2(&mount, &["first", "/data"]).await, Ok((0, name)));
+    for (code, out) in [
+        run(&mount, &["first", "/data/long"]).await,
+        run_p2(&mount, &["first", "/data/long"]).await.unwrap(),
+    ] {
+        assert!(code == 1 && out.starts_with("error: "), "{out}");
+    }
+    // Nothing it answered stopped it.
+    mount.unmount().await.unwrap().synced.unwrap();
+}
+
+/// A program's store may be dropped where no runtime is, with a listing
+/// the program never closed: the guest's listing is let go of all the
+/// same, and the mount carries on.
+#[test]
+fn a_listing_left_open_goes_with_its_store_wherever_it_is_dropped() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk, store) = runtime.block_on(async {
+        let (mount, disk) = mount_disk(&objects, None).await;
+        let mut args = vec!["mkdir".to_string(), "/data/dir".to_string()];
+        for file in 0..300 {
+            args.extend([
+                "--".to_string(),
+                "create".to_string(),
+                format!("/data/dir/{file:03}"),
+            ]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(run(&mount, &args).await.0, 0);
+        let (left, store) = run_p2_keeping_store(&mount, &["leave", "/data/dir"]).await;
+        assert_eq!(left, Ok((0, "000".into())));
+        (mount, disk, store)
+    });
+    drop(store);
+    runtime.block_on(async {
+        assert_eq!(run(&mount, &["ls", "/data"]).await, (0, "dir".into()));
+        sound(mount.check(false).await.unwrap());
+        assert!(finish(mount, disk).await.is_some());
+    });
 }
 
 /// Nothing leads out of a disk: not a path, not `..`, not a link. Paths
@@ -1294,6 +1468,34 @@ async fn a_guest_is_held_to_its_memory() {
         "{}",
         unmounted.memory_peak
     );
+}
+
+/// What a WASI 0.2 program writes to a stream waits in the host's memory
+/// until it goes to the guest, so a write past what `check-write`
+/// permitted traps, as WASI says it does. std's writes keep to the permit,
+/// and what was permitted lands.
+#[tokio::test]
+async fn a_wasi_0_2_program_writes_no_more_than_check_write_permits() {
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk) = mount_disk(&objects, None).await;
+    assert_eq!(
+        run_p2(
+            &mount,
+            &["fill", "/data/big", "1572864", "--", "sum", "/data/big"]
+        )
+        .await,
+        Ok((0, format!("ok\n{}", sum(&vec![b'x'; 1_572_864]))))
+    );
+
+    let trapped = run_p2(&mount, &["unpermitted", "over"]).await.unwrap_err();
+    assert!(trapped.contains("write not permitted"), "{trapped}");
+    // The write that was permitted went to the guest as the stream went.
+    assert_eq!(
+        run(&mount, &["sum", "/data/over"]).await,
+        (0, sum(&[b'x'; 64 * 1024]))
+    );
+    sound(mount.check(true).await.unwrap());
+    assert!(finish(mount, disk).await.is_some());
 }
 
 /// Programs appending to one file at once, a line a write, through streams,

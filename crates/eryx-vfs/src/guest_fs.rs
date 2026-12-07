@@ -41,7 +41,7 @@ use crate::error::{VfsError, VfsResult};
 use crate::guest_common::{Carried, Memory, stopped};
 use crate::hybrid::HybridDescriptor;
 use crate::hybrid_bindings::{HybridFsError, HybridFsResult, types as st};
-use crate::hybrid_host::{DirectoryListing, Op};
+use crate::hybrid_host::Op;
 use crate::streams::MAX_READ_CHUNK;
 
 mod bindings {
@@ -80,6 +80,11 @@ const TICK: Duration = Duration::from_millis(10);
 /// matching what the other storages' streams advertise through
 /// `check-write`.
 const WRITE_CHUNK: usize = 64 * 1024;
+/// Entries one call takes from a guest's directory listing.
+const LIST_PAGE: usize = 256;
+/// Longest name a directory listing passes on, in bytes: POSIX's
+/// `PATH_MAX`, far longer than any name a filesystem keeps.
+const MAX_NAME: usize = 4096;
 
 // ============================================================================
 // The guest, compiled
@@ -1081,45 +1086,17 @@ impl GuestFsDescriptor {
         )
     }
 
-    pub(crate) fn read_directory(&self) -> DirectoryListing {
+    /// Start the guest's listing of the directory, which is read a page at
+    /// a time as the sandbox reads it.
+    pub(crate) fn read_directory(&self) -> Op<GuestFsListing> {
         let handle = self.handle;
-        let listing = self.mount.run(move |w, s| {
-            Box::pin(async move {
-                let types = w.wasi_filesystem_types();
-                let stream = match types
-                    .descriptor()
-                    .call_read_directory(&mut *s, handle)
-                    .await?
-                {
-                    Ok(stream) => stream,
-                    Err(code) => return Ok(Err(code)),
-                };
-                let mut entries = Vec::new();
-                let end = loop {
-                    match types
-                        .directory_entry_stream()
-                        .call_read_directory_entry(&mut *s, stream)
-                        .await?
-                    {
-                        Ok(Some(entry)) => entries.push(entry),
-                        Ok(None) => break Ok(entries),
-                        Err(code) => break Err(code),
-                    }
-                };
-                stream.resource_drop_async(&mut *s).await?;
-                Ok(end)
-            })
-        });
-        Box::pin(async move {
-            let entries = listing.await?;
-            Ok(entries
-                .into_iter()
-                .map(|entry| st::DirectoryEntry {
-                    type_: dtype(entry.type_),
-                    name: entry.name,
-                })
-                .collect())
-        })
+        let mount = self.mount.clone();
+        op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move { descriptor!(w).call_read_directory(s, handle).await })
+            }),
+            move |stream| GuestFsListing { mount, stream },
+        )
     }
 
     /// Close the descriptor. The root stays the mount's.
@@ -1165,6 +1142,62 @@ impl GuestFsDescriptor {
     }
 }
 
+/// A directory's entries as its guest lists them, taken a page at a time as
+/// the sandbox reads them: the host holds one page of a listing, however
+/// many entries the directory has or the guest gives.
+pub(crate) struct GuestFsListing {
+    mount: GuestFsMount,
+    stream: ResourceAny,
+}
+
+impl GuestFsListing {
+    /// The next entries, at most [`LIST_PAGE`] of them, and whether the
+    /// listing ends with them.
+    pub(crate) fn page(&self) -> Op<(Vec<st::DirectoryEntry>, bool)> {
+        let stream = self.stream;
+        op(
+            self.mount.run(move |w, s| {
+                Box::pin(async move {
+                    let listing = w.wasi_filesystem_types().directory_entry_stream();
+                    let mut page = Vec::new();
+                    while page.len() < LIST_PAGE {
+                        match listing.call_read_directory_entry(&mut *s, stream).await? {
+                            Ok(Some(entry)) if entry.name.len() > MAX_NAME => {
+                                return Ok(Err(pt::ErrorCode::NameTooLong));
+                            }
+                            Ok(Some(entry)) => page.push(entry),
+                            Ok(None) => return Ok(Ok((page, true))),
+                            Err(code) => return Ok(Err(code)),
+                        }
+                    }
+                    Ok(Ok((page, false)))
+                })
+            }),
+            |(page, ended)| {
+                let page = page
+                    .into_iter()
+                    .map(|entry| st::DirectoryEntry {
+                        type_: dtype(entry.type_),
+                        name: entry.name,
+                    })
+                    .collect();
+                (page, ended)
+            },
+        )
+    }
+}
+
+impl Drop for GuestFsListing {
+    fn drop(&mut self) {
+        // The guest's listing goes too, once a page still being read is.
+        let stream = self.stream;
+        let mut closing = self
+            .mount
+            .run(move |_, s| Box::pin(async move { stream.resource_drop_async(s).await.map(Ok) }));
+        let _ = poll_once(&mut closing);
+    }
+}
+
 // ============================================================================
 // Streams, over the guest's positional reads and writes
 // ============================================================================
@@ -1176,6 +1209,8 @@ fn stream_error(e: VfsError) -> StreamError {
 /// Poll `carried` once where it is, without waiting: an operation that can't
 /// finish here goes on on a task of its own.
 fn poll_once<T: Send + 'static>(carried: &mut Carried<T>) -> Option<VfsResult<T>> {
+    // A drop may be anywhere, and a call into the guest sets a timer.
+    let _runtime = carried.runtime.enter();
     match std::pin::Pin::new(carried).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => Some(result),
         Poll::Pending => None,
@@ -1248,7 +1283,8 @@ impl InputStream for GuestFsInputStream {
 
 /// A write stream over a guest's file. What is written goes to the guest
 /// when the stream is flushed, polled or dropped, and that write, once
-/// begun, is finished whatever becomes of the stream.
+/// begun, is finished whatever becomes of the stream. It holds no more than
+/// `check-write` permits: a write past that traps, as WASI says it does.
 pub(crate) struct GuestFsOutputStream {
     mount: GuestFsMount,
     handle: ResourceAny,
@@ -1330,6 +1366,16 @@ impl OutputStream for GuestFsOutputStream {
     fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
         if let Some(e) = self.failed.take() {
             return Err(stream_error(e));
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        // The buffer is the host's memory, which only `check_write` bounds:
+        // wasmtime passes a WASI 0.2 `write` on without checking it.
+        if self.pending.is_some() || self.buf.len() + bytes.len() > WRITE_CHUNK {
+            return Err(StreamError::trap(
+                "write not permitted: more than check-write allowed",
+            ));
         }
         self.buf.extend_from_slice(&bytes);
         Ok(())

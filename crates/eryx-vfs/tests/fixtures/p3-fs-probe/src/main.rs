@@ -4,6 +4,9 @@
 //! - `write PATH TEXT`, `append PATH TEXT`: print `ok`.
 //! - `read PATH`: print the contents.
 //! - `ls PATH`: print the sorted entry names, one per line.
+//! - `first PATH`: print the name of the first entry the listing gives, and
+//!   read no more of it; `leave PATH` does that and never closes the
+//!   listing either.
 //! - `mkdir PATH`, `rm PATH`, `rename FROM TO`: print `ok`.
 //! - `fill PATH BYTES`: write BYTES bytes in 64 KiB chunks, then print `ok`.
 //! - `excl PATH`: create PATH with `O_CREAT|O_EXCL`, then print `ok`.
@@ -29,6 +32,10 @@
 //!   print `ok`; `noiseat PATH OFFSET SEED BYTES` writes them at OFFSET of
 //!   a file that is there, and leaves the rest of it.
 //! - `sum PATH`: print `<length> <FNV-1a of the contents, in hex>`.
+//! - `unpermitted NAME` (built for `wasm32-wasip2` only): through WASI
+//!   0.2's own streams, create NAME in the `/data` preopen and write to it
+//!   twice what one `check-write` permitted, then print `ok`. The second
+//!   write should trap instead.
 //!
 //! A failure prints `error: <io::ErrorKind>`. The probe exits 1 if any
 //! operation failed.
@@ -70,6 +77,12 @@ fn run(args: &[&str]) -> std::io::Result<String> {
                 .collect::<Result<Vec<_>, _>>()?;
             names.sort();
             Ok(names.join("\n"))
+        }),
+        ["first", path] => std::fs::read_dir(path).and_then(|mut entries| first(&mut entries)),
+        ["leave", path] => std::fs::read_dir(path).and_then(|mut entries| {
+            let name = first(&mut entries)?;
+            std::mem::forget(entries);
+            Ok(name)
         }),
         ["mkdir", path] => std::fs::create_dir(path).map(ok),
         ["rm", path] => std::fs::remove_file(path).map(ok),
@@ -133,10 +146,19 @@ fn run(args: &[&str]) -> std::io::Result<String> {
             })
             .map(ok),
         ["sum", path] => sum(path),
+        #[cfg(target_env = "p2")]
+        ["unpermitted", name] => unpermitted(name).map(ok),
         _ => {
             eprintln!("usage: see src/main.rs");
             std::process::exit(2);
         }
+    }
+}
+
+fn first(entries: &mut std::fs::ReadDir) -> std::io::Result<String> {
+    match entries.next() {
+        Some(entry) => Ok(entry?.file_name().to_string_lossy().into_owned()),
+        None => Ok(String::new()),
     }
 }
 
@@ -183,6 +205,34 @@ fn fill(path: &str, bytes: usize) -> std::io::Result<String> {
     }
     file.flush()?;
     Ok("ok".to_string())
+}
+
+#[cfg(target_env = "p2")]
+fn unpermitted(name: &str) -> std::io::Result<()> {
+    use wasip2::filesystem::preopens::get_directories;
+    use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
+
+    let failed = |what: &str| std::io::Error::other(what.to_string());
+    let (data, _) = get_directories()
+        .into_iter()
+        .find(|(_, at)| at == "/data")
+        .ok_or_else(|| failed("no /data"))?;
+    let file = data
+        .open_at(
+            PathFlags::empty(),
+            name,
+            OpenFlags::CREATE,
+            DescriptorFlags::WRITE,
+        )
+        .map_err(|_| failed("open-at"))?;
+    let stream = file
+        .write_via_stream(0)
+        .map_err(|_| failed("write-via-stream"))?;
+    let permit = stream.check_write().map_err(|_| failed("check-write"))?;
+    let bytes = vec![b'x'; permit as usize];
+    stream.write(&bytes).map_err(|_| failed("write"))?;
+    stream.write(&bytes).map_err(|_| failed("write"))?;
+    Ok(())
 }
 
 fn c_path(path: &str) -> std::io::Result<CString> {

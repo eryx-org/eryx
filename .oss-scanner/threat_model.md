@@ -190,7 +190,10 @@ What must hold:
   directory, no network. One that imports more is refused when it is
   compiled (`GuestFs::new`). It has a memory limit and a time limit on
   every call (`GuestFsOptions`), and what a read asks of it and passes on
-  is at most 1 MiB. One that traps or runs out of time is not called again.
+  is at most 1 MiB. A listing is taken from it 256 entries at a time, as
+  the program reads it, and a write stream holds no more than
+  `check-write` permitted (64 KiB) before it goes to the guest. One that
+  traps or runs out of time is not called again.
 - The sandbox's descriptors on a disk are the guest's (`GuestFsDescriptor`
   in `crates/eryx-vfs/src/guest_fs.rs`): the hybrid VFS passes each call's
   path to the guest unread, and resolves no path, link or `..` on the

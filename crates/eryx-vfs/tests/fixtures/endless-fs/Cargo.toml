@@ -1,0 +1,22 @@
+# A filesystem guest whose listings never end, for tests/disk.rs: what the
+# host holds of a listing must not depend on the guest ending it. Built by
+# the test itself, for wasm32-unknown-unknown, and made a component there.
+[package]
+name = "endless-fs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.63"
+
+[profile.release]
+opt-level = "s"
+strip = true
+panic = "abort"
+
+# Not part of the eryx workspace: it only builds for wasm32-unknown-unknown.
+[workspace]
