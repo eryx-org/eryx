@@ -317,9 +317,11 @@ message ExecuteRequest {
 // modification times, and symbolic and hard links work as in a local
 // filesystem, for the code and for the shell's commands alike: the code's
 // descriptors on a disk are routed to the filesystem's own, and the server
-// never resolves a path on one. A link can't cross from one disk to another
-// or out of a disk (EXDEV). A disk has one writer at a time per version:
-// runs that write to the same root don't see each other's changes.
+// never resolves a path on one. A hard link can't cross from one disk to
+// another or out of a disk (EXDEV), and a symbolic link to an absolute path
+// outside the disk can't be made (EPERM). A disk has one writer at a time
+// per version: runs that write to the same root don't see each other's
+// changes.
 message Disk {
   // Where the code sees it: a path as Mount.path takes, under one of the
   // server's --mount-root directories, and not at, inside or around a

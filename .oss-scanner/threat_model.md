@@ -277,7 +277,7 @@ Out of scope:
 - `crates/eryx-server/tests/` has gRPC end-to-end tests.
 - For disks, `crates/eryx-vfs/tests/disk.rs` mounts the filesystem guest on
   devices that fail, stall or were tampered with
-  (`cargo nextest run -p eryx-vfs --features disk --test disk`), and
+  (`cargo nextest run -p eryx-vfs --test disk`), and
   `crates/eryx-server/tests/disks.rs` drives them over gRPC, with the test
   as the client and as the object store.
 
