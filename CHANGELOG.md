@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `eryx` - [0.17.1](https://github.com/eryx-org/eryx/compare/eryx-v0.17.0...eryx-v0.17.1) - 2026-12-07
+
+### Added
+- *(vfs)* disks with routed descriptors, links and layers ([#1314](https://github.com/eryx-org/eryx/pull/1314))
+- *(net)* send egress through an HTTP proxy (--egress-proxy) ([#1304](https://github.com/eryx-org/eryx/pull/1304))
+- *(eryx)* let a child spawn wait for room instead of failing at once ([#1305](https://github.com/eryx-org/eryx/pull/1305))
+
+## `eryx-vfs` - [0.15.0](https://github.com/eryx-org/eryx/compare/eryx-vfs-v0.14.7...eryx-vfs-v0.15.0) - 2026-12-07
+
+### Added
+- *(vfs)* disks with routed descriptors, links and layers ([#1314](https://github.com/eryx-org/eryx/pull/1314))
+
 ## `eryx-build` - [0.17.0](https://github.com/eryx-org/eryx/compare/eryx-build-v0.16.6...eryx-build-v0.17.0) - 2026-12-04
 
 ### Added
