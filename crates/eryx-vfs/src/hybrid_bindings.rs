@@ -20,6 +20,9 @@
 // Re-export the HybridDescriptor from the hybrid module
 pub use crate::hybrid::HybridDescriptor;
 
+use crate::guest_fs::GuestFsListing;
+use crate::hybrid_host::Op;
+
 /// Error type for hybrid VFS filesystem operations.
 #[derive(Debug)]
 pub struct HybridFsError(pub crate::VfsError);
@@ -50,15 +53,19 @@ impl From<std::io::Error> for HybridFsError {
     }
 }
 
-/// Iterator for hybrid directory entries.
+/// Iterator for hybrid directory entries: all of a directory's, or for a
+/// filesystem guest's directory, the page of them it gave last.
 pub struct HybridReaddirIterator {
     entries: std::vec::IntoIter<types::DirectoryEntry>,
+    /// Where the next page comes from, until the guest's listing ends.
+    more: Option<GuestFsListing>,
 }
 
 impl std::fmt::Debug for HybridReaddirIterator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HybridReaddirIterator")
             .field("remaining", &self.entries.len())
+            .field("more", &self.more.is_some())
             .finish()
     }
 }
@@ -68,13 +75,51 @@ impl HybridReaddirIterator {
     pub fn new(entries: Vec<types::DirectoryEntry>) -> Self {
         Self {
             entries: entries.into_iter(),
+            more: None,
         }
     }
 
-    /// Get the next directory entry.
+    /// An iterator over a filesystem guest's listing, which it takes a page
+    /// at a time.
+    pub(crate) fn paged(listing: GuestFsListing) -> Self {
+        Self {
+            entries: Vec::new().into_iter(),
+            more: Some(listing),
+        }
+    }
+
+    /// Get the next directory entry of those already here: once there are
+    /// none, [`next_page`](Self::next_page) may have more.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<types::DirectoryEntry> {
         self.entries.next()
+    }
+
+    /// What reads the next page of a guest's listing, for [`turn`](Self::turn):
+    /// none once the listing has ended.
+    pub(crate) fn next_page(&self) -> Option<Op<(Vec<types::DirectoryEntry>, bool)>> {
+        self.more.as_ref().map(GuestFsListing::page)
+    }
+
+    /// Take the page [`next_page`](Self::next_page) read, or the error it
+    /// failed with, which ends the listing.
+    pub(crate) fn turn(
+        &mut self,
+        page: HybridFsResult<(Vec<types::DirectoryEntry>, bool)>,
+    ) -> HybridFsResult<()> {
+        match page {
+            Ok((entries, ended)) => {
+                self.entries = entries.into_iter();
+                if ended {
+                    self.more = None;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.more = None;
+                Err(e)
+            }
+        }
     }
 }
 

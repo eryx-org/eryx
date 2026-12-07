@@ -4,6 +4,8 @@
 //! - `write PATH TEXT`, `append PATH TEXT`: print `ok`.
 //! - `read PATH`: print the contents.
 //! - `ls PATH`: print the sorted entry names, one per line.
+//! - `first PATH`: print the name of the first entry the listing gives, and
+//!   read no more of it.
 //! - `mkdir PATH`, `rm PATH`, `rename FROM TO`: print `ok`.
 //! - `fill PATH BYTES`: write BYTES bytes in 64 KiB chunks, then print `ok`.
 //! - `excl PATH`: create PATH with `O_CREAT|O_EXCL`, then print `ok`.
@@ -74,6 +76,10 @@ fn run(args: &[&str]) -> std::io::Result<String> {
                 .collect::<Result<Vec<_>, _>>()?;
             names.sort();
             Ok(names.join("\n"))
+        }),
+        ["first", path] => std::fs::read_dir(path).and_then(|mut entries| match entries.next() {
+            Some(entry) => Ok(entry?.file_name().to_string_lossy().into_owned()),
+            None => Ok(String::new()),
         }),
         ["mkdir", path] => std::fs::create_dir(path).map(ok),
         ["rm", path] => std::fs::remove_file(path).map(ok),

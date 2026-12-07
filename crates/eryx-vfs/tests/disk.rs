@@ -515,6 +515,49 @@ async fn a_program_reads_and_writes_files_on_a_disk() {
     );
 }
 
+/// A directory is listed as the program reads it, a page of entries at a
+/// time, from WASI 0.3 and 0.2 alike: one of more entries than a page
+/// lists whole, a listing left part-way leaves the filesystem as it was,
+/// and a directory removed as it is listed is removed whole.
+#[tokio::test]
+async fn a_directory_of_many_pages_lists_whole() {
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk) = mount_disk(&objects, None).await;
+    // Two pages and some, and two exactly.
+    let mut listings = Vec::new();
+    for (dir, files) in [("/data/a", 600), ("/data/b", 512)] {
+        let names: Vec<String> = (0..files).map(|file| format!("file-{file:03}")).collect();
+        let mut args = vec!["mkdir".to_string(), dir.to_string()];
+        for name in &names {
+            args.extend([
+                "--".to_string(),
+                "create".to_string(),
+                format!("{dir}/{name}"),
+            ]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(run(&mount, &args).await.0, 0);
+        listings.push((dir, names.join("\n")));
+    }
+
+    for (dir, listing) in &listings {
+        assert_eq!(run(&mount, &["ls", dir]).await, (0, listing.clone()));
+        assert_eq!(run_p2(&mount, &["ls", dir]).await, Ok((0, listing.clone())));
+        assert_eq!(run(&mount, &["first", dir]).await, (0, "file-000".into()));
+        assert_eq!(
+            run_p2(&mount, &["first", dir]).await,
+            Ok((0, "file-000".into()))
+        );
+    }
+    sound(mount.check(false).await.unwrap());
+
+    assert_eq!(run(&mount, &["rmtree", "/data/a"]).await, ok());
+    assert_eq!(run_p2(&mount, &["rmtree", "/data/b"]).await, Ok(ok()));
+    assert_eq!(run(&mount, &["ls", "/data"]).await, (0, "".into()));
+    sound(mount.check(true).await.unwrap());
+    assert!(finish(mount, disk).await.is_some());
+}
+
 /// Nothing leads out of a disk: not a path, not `..`, not a link. Paths
 /// that would are refused as on any of the sandbox's mounts.
 #[tokio::test]
