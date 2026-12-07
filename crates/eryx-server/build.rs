@@ -39,7 +39,15 @@ const WORKSPACE_DISK_FS: &str = "../eryx-runtime/disk-fs.wasm";
 /// building the server with disks needs nothing but cargo.
 fn embed_disk_fs() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-env-changed=ERYX_DISK_FS_WASM");
-    println!("cargo::rerun-if-changed={WORKSPACE_DISK_FS}");
+    // Cargo takes a watched file that doesn't exist for one that changed,
+    // and would run this again on every build of a checkout without the
+    // guest. So until there is one, watch the directory it will appear in
+    // (a few files, which rarely change).
+    if Path::new(WORKSPACE_DISK_FS).is_file() {
+        println!("cargo::rerun-if-changed={WORKSPACE_DISK_FS}");
+    } else {
+        println!("cargo::rerun-if-changed=../eryx-runtime");
+    }
     let out = PathBuf::from(std::env::var("OUT_DIR")?).join("disk-fs.wasm");
 
     // A path that is set and doesn't exist is a mistake, not a reason to
