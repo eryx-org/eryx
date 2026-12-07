@@ -115,6 +115,12 @@ pub struct ServerLimits {
     /// default: such a request is rejected with `INVALID_ARGUMENT` rather than
     /// run with the field ignored.
     pub allow_plaintext_secrets: bool,
+    /// The proxy every request's network goes through instead of to the
+    /// hosts its code names (see `eryx::NetConfig::with_egress_proxy`),
+    /// with the request's `network_config.proxy_authorization`. The proxy
+    /// then decides what requests may reach, so they can set no other
+    /// network policy.
+    pub egress_proxy: Option<eryx::EgressProxy>,
     /// Limits on each request's `mounts`.
     pub mounts: crate::mounts::MountLimits,
     /// Where each request's `mounts` may go.
@@ -137,6 +143,7 @@ impl Default for ServerLimits {
             max_child_memory_bytes: 256 * 1024 * 1024,
             max_child_spawn_wait: Duration::from_secs(30),
             allow_plaintext_secrets: false,
+            egress_proxy: None,
             mounts: crate::mounts::MountLimits::default(),
             mount_roots: crate::mounts::MountRoots::default(),
         }
@@ -150,6 +157,14 @@ impl ServerLimits {
         &self,
         mut nc: crate::proto::eryx::v1::NetworkConfig,
     ) -> Result<(NetConfig, eryx::net::ChildNetwork, Vec<eryx::Credential>), Status> {
+        if self.egress_proxy.is_some()
+            && let Some(field) = policy_fields(&nc).next()
+        {
+            return Err(Status::invalid_argument(format!(
+                "network_config.{field} can't be set: this server sends requests through its \
+                 egress proxy, which decides what they may reach"
+            )));
+        }
         let child = *nc.child_network.take().unwrap_or_default();
         let injections = std::mem::take(&mut nc.header_injections);
         let plaintext = nc.allow_plaintext_secrets;
@@ -171,6 +186,12 @@ impl ServerLimits {
         Ok(match (child.mode(), child.narrow) {
             (Mode::None, None) => eryx::net::ChildNetwork::None,
             (Mode::Inherit, None) => eryx::net::ChildNetwork::Inherit,
+            (Mode::Narrow, Some(_)) if self.egress_proxy.is_some() => {
+                return invalid(
+                    "MODE_NARROW can't be used: this server sends requests through its egress \
+                     proxy, which decides what children may reach",
+                );
+            }
             (Mode::Narrow, Some(narrow)) => {
                 if narrow.child_network.is_some()
                     || narrow.allow_plaintext_secrets
@@ -231,6 +252,12 @@ impl ServerLimits {
 
     /// Parse one `NetworkConfig`, clamped to these limits.
     fn network(&self, nc: crate::proto::eryx::v1::NetworkConfig) -> Result<NetConfig, Status> {
+        if self.egress_proxy.is_none() && !nc.proxy_authorization.is_empty() {
+            return Err(Status::invalid_argument(
+                "network_config.proxy_authorization: this server has no egress proxy (start it \
+                 with --egress-proxy)",
+            ));
+        }
         if nc.allow_plaintext_secrets && !self.allow_plaintext_secrets {
             return Err(Status::invalid_argument(
                 "network_config.allow_plaintext_secrets is not enabled on this server \
@@ -253,6 +280,22 @@ impl ServerLimits {
         } else {
             base.io_timeout()
         };
+        if let Some(proxy) = &self.egress_proxy {
+            // `network_with_children` refused the policy fields.
+            let mut proxy = proxy.clone();
+            if !nc.proxy_authorization.is_empty() {
+                proxy = proxy.with_authorization(nc.proxy_authorization);
+            }
+            let config = base
+                .with_max_connections(max_connections.min(self.max_connections))
+                .with_connect_timeout(connect_timeout.min(self.max_io_timeout))
+                .with_io_timeout(io_timeout.min(self.max_io_timeout))
+                .with_egress_proxy(proxy);
+            config
+                .validate()
+                .map_err(|e| Status::invalid_argument(format!("network_config: {e}")))?;
+            return Ok(config);
+        }
         let mut config = base
             .allow_all_hosts(nc.allow_all_hosts)
             .with_allowed_hosts(nc.allowed_hosts)
@@ -558,13 +601,14 @@ impl EryxService {
 
 /// The protocol features this server honours, which older servers ignore
 /// without an error, as `GetInfo` and every `ExecuteResult` list them.
-const CAPABILITIES: [Capability; 6] = [
+const CAPABILITIES: [Capability; 7] = [
     Capability::MountAccessReports,
     Capability::MountWriteBudget,
     Capability::NestedListings,
     Capability::HeaderInjections,
     Capability::RedirectRedaction,
     Capability::WorkingDir,
+    Capability::EgressProxy,
 ];
 
 /// [`CAPABILITIES`] as the proto carries them.
@@ -1360,6 +1404,25 @@ fn http_rule(r: crate::proto::eryx::v1::HttpRule) -> HttpRule {
     rule.with_methods(r.methods)
         .with_paths(r.paths)
         .with_queries(r.queries)
+}
+
+/// The fields `nc` sets that decide what its network may reach, by name:
+/// what a server's egress proxy decides instead.
+fn policy_fields(nc: &crate::proto::eryx::v1::NetworkConfig) -> impl Iterator<Item = &'static str> {
+    [
+        ("allowed_hosts", !nc.allowed_hosts.is_empty()),
+        ("blocked_hosts", !nc.blocked_hosts.is_empty()),
+        ("allow_all_hosts", nc.allow_all_hosts),
+        ("blocked_networks", !nc.blocked_networks.is_empty()),
+        ("allowed_networks", !nc.allowed_networks.is_empty()),
+        ("internal_hosts", !nc.internal_hosts.is_empty()),
+        ("allow_plaintext_secrets", nc.allow_plaintext_secrets),
+        ("http_rules", !nc.http_rules.is_empty()),
+        ("header_injections", !nc.header_injections.is_empty()),
+    ]
+    .into_iter()
+    .filter(|(_, set)| *set)
+    .map(|(name, _)| name)
 }
 
 /// Parse `network_config.header_injections` into credentials for the guest
