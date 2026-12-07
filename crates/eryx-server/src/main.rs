@@ -1330,7 +1330,8 @@ mod tests {
 
     /// The server won't start with an egress proxy setting that can't
     /// apply: --egress-proxy-ca for an `http://` proxy, which has no TLS to
-    /// verify, or --shell-command-tunnels, which can't go through one.
+    /// verify, or --shell-command-tunnels, which can't go through one. Nor
+    /// with credentials in the URL, which its error doesn't repeat.
     #[test]
     fn egress_proxy_flags_refuse_what_cant_apply() {
         let parse = |extra: &[&str]| {
@@ -1341,6 +1342,15 @@ mod tests {
         let https = ["--egress-proxy", "https://egress.internal:8443"];
         let proxy = egress_proxy(&parse(&https)).unwrap().unwrap();
         assert_eq!(proxy.url(), "https://egress.internal:8443");
+        let userinfo = [
+            "--egress-proxy",
+            "https://user:hunter2@egress.internal:8443",
+        ];
+        let err = egress_proxy(&parse(&userinfo)).unwrap_err();
+        assert!(
+            err.starts_with("--egress-proxy: ") && !err.contains("hunter2"),
+            "{err}"
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let ca = dir.path().join("ca.pem");

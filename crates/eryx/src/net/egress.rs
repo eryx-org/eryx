@@ -63,10 +63,13 @@ impl EgressProxy {
     ///
     /// # Errors
     ///
-    /// Describes a URL of another shape.
+    /// Describes a URL of another shape, without repeating it, since one
+    /// may hold a password: credentials in it (`user:password@`, as an
+    /// `HTTP_PROXY` URL may have) are refused, for the `Proxy-Authorization`
+    /// to carry instead (see [`with_authorization`](Self::with_authorization)).
     pub fn new(url: &str) -> Result<Self, String> {
         let invalid =
-            || format!("egress proxy URL {url:?} isn't http://host[:port] or https://host[:port]");
+            || "egress proxy URL isn't http://host[:port] or https://host[:port]".to_owned();
         let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
             (true, rest)
         } else if let Some(rest) = url.strip_prefix("http://") {
@@ -74,6 +77,17 @@ impl EgressProxy {
         } else {
             return Err(invalid());
         };
+        if rest
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|a| a.contains('@'))
+        {
+            return Err(
+                "egress proxy URL can't hold credentials (user:password@): send them as its \
+                 Proxy-Authorization instead"
+                    .into(),
+            );
+        }
         let rest = rest.strip_suffix('/').unwrap_or(rest);
         let authority = rest
             .parse::<http::uri::Authority>()
@@ -461,6 +475,18 @@ mod tests {
         ] {
             assert!(EgressProxy::new(url).is_err(), "{url}");
         }
+        // Never echoed: a URL of HTTP_PROXY's shape may hold a password.
+        for url in [
+            "https://user:hunter2@egress.internal:8443",
+            "http://hunter2@egress.internal",
+            "socks5://user:hunter2@egress.internal",
+            "https://egress.internal/?token=hunter2",
+        ] {
+            let err = EgressProxy::new(url).unwrap_err();
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+        let err = EgressProxy::new("https://user:hunter2@egress.internal").unwrap_err();
+        assert!(err.contains("Proxy-Authorization"), "{err}");
     }
 
     #[test]
