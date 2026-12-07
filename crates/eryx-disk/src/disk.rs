@@ -648,6 +648,34 @@ impl Ahead {
     }
 }
 
+/// Fetch several chunks at once, each from the store it is in, and hand
+/// each to `each` as it arrives: at most `parallel` are held here at once,
+/// however many are wanted.
+async fn fetch_each(
+    store: &Store,
+    parallel: usize,
+    wanted: &[(u32, Hash)],
+    mut each: impl FnMut(u32, Hash, Result<Bytes, DiskError>),
+) {
+    if wanted.is_empty() {
+        return;
+    }
+    let objects: Vec<ObjectRef> = wanted.iter().map(|(_, h)| ObjectRef::to_get(*h)).collect();
+    if let Err(e) = store.prepare(Access::Get, &objects).await {
+        let message = e.to_string();
+        for (index, h) in wanted {
+            each(*index, *h, Err(ObjectError::Failed(message.clone()).into()));
+        }
+        return;
+    }
+    let mut fetched = futures::stream::iter(wanted.iter().copied())
+        .map(|(index, h)| async move { (index, h, store.tier(&h).fetch(&h).await) })
+        .buffer_unordered(parallel);
+    while let Some((index, h, result)) = fetched.next().await {
+        each(index, h, result);
+    }
+}
+
 /// One run's view of a disk: the version it opened plus what it wrote.
 ///
 /// What the run writes is staged in memory and uploaded under its hash,
@@ -839,7 +867,9 @@ impl Disk {
     }
 
     /// Fetch the chunks a previous run read first, together. A guess: a
-    /// failure here fails nothing.
+    /// failure here fails nothing. Each chunk goes to its cache, or to
+    /// `ahead`, as it arrives, so however long the list, what the host
+    /// holds of it is what `ahead` does and the fetches on their way.
     async fn warm(&mut self, hot: &[u32]) {
         let mut seen = HashSet::new();
         let wanted: Vec<(u32, Hash)> = hot
@@ -848,35 +878,13 @@ impl Disk {
             .filter_map(|index| Some((*index, self.base.chunk(*index)?)))
             .filter(|(_, h)| !self.store.tier(h).holds(h))
             .collect();
-        for (index, h, result) in self.fetch_many(&wanted).await {
-            if let (Ok(data), None) = (result, &self.store.tier(&h).cache) {
-                self.ahead.insert(index, data);
+        let (store, ahead) = (&self.store, &mut self.ahead);
+        fetch_each(store, self.parallel, &wanted, |index, h, result| {
+            if let (Ok(data), None) = (result, &store.tier(&h).cache) {
+                ahead.insert(index, data);
             }
-        }
-    }
-
-    /// Fetch several chunks at once, each from the store it is in.
-    async fn fetch_many(
-        &self,
-        wanted: &[(u32, Hash)],
-    ) -> Vec<(u32, Hash, Result<Bytes, DiskError>)> {
-        if wanted.is_empty() {
-            return Vec::new();
-        }
-        let objects: Vec<ObjectRef> = wanted.iter().map(|(_, h)| ObjectRef::to_get(*h)).collect();
-        if let Err(e) = self.store.prepare(Access::Get, &objects).await {
-            let message = e.to_string();
-            return wanted
-                .iter()
-                .map(|(i, h)| (*i, *h, Err(ObjectError::Failed(message.clone()).into())))
-                .collect();
-        }
-        let store = &self.store;
-        futures::stream::iter(wanted.iter().copied())
-            .map(|(index, h)| async move { (index, h, store.tier(&h).fetch(&h).await) })
-            .buffer_unordered(self.parallel)
-            .collect()
-            .await
+        })
+        .await;
     }
 
     /// Hash chunks the stage let go of and send the ones the store lacks.
@@ -982,15 +990,17 @@ impl Device for Disk {
             batch.push((next, h));
         }
         let mut out = Err(DeviceError::Failed);
-        for (fetched, h, result) in self.fetch_many(&batch).await {
+        let (store, ahead) = (&self.store, &mut self.ahead);
+        fetch_each(store, self.parallel, &batch, |fetched, h, result| {
             if fetched == index {
                 out = result.map(Some).map_err(|_| DeviceError::Failed);
-            } else if let (Ok(data), None) = (result, &self.store.tier(&h).cache) {
+            } else if let (Ok(data), None) = (result, &store.tier(&h).cache) {
                 // What was fetched ahead is a guess: a failure there is not
                 // this call's.
-                self.ahead.insert(fetched, data);
+                ahead.insert(fetched, data);
             }
-        }
+        })
+        .await;
         out
     }
 
@@ -1053,7 +1063,7 @@ impl Device for Disk {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use super::*;
     use crate::objects::MemoryObjects;
@@ -1733,6 +1743,110 @@ mod tests {
             disk.get(*index).await.unwrap().unwrap();
         }
         assert_eq!(objects.gets(), gets);
+    }
+
+    /// A store whose objects count themselves while anything holds them.
+    #[derive(Default)]
+    struct Lending {
+        inner: MemoryObjects,
+        held: Arc<AtomicUsize>,
+        most: AtomicUsize,
+    }
+
+    /// An object a [`Lending`] store handed out: one fewer is held once the
+    /// last of it goes.
+    struct Lent {
+        data: Bytes,
+        held: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for Lent {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for Lent {
+        fn drop(&mut self) {
+            self.held.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Lending {
+        async fn get(&self, hash: &Hash) -> Result<Bytes, ObjectError> {
+            let data = self.inner.get(hash).await?;
+            let held = self.held.fetch_add(1, Ordering::Relaxed) + 1;
+            self.most.fetch_max(held, Ordering::Relaxed);
+            Ok(Bytes::from_owner(Lent {
+                data,
+                held: self.held.clone(),
+            }))
+        }
+
+        async fn put(&self, hash: &Hash, data: Bytes) -> Result<(), ObjectError> {
+            self.inner.put(hash, data).await
+        }
+    }
+
+    /// A disk opened with a long hot list holds little of it at once: each
+    /// chunk goes to the cache, or to what is fetched ahead, as it arrives.
+    #[tokio::test]
+    async fn opening_a_disk_holds_little_of_its_hot_list_at_once() {
+        const PARALLEL: usize = 4;
+        /// `chunks` chunks of `len` bytes, all of them hot: windows on one
+        /// buffer, so the test itself holds little.
+        async fn hot_disk(chunks: u32, len: usize) -> (Arc<Lending>, Hash, Vec<u32>) {
+            let geometry = Geometry {
+                chunk_max: len as u32,
+                chunk_count: chunks,
+            };
+            let buffer = chunk(7, len + chunks as usize);
+            let objects = Arc::new(Lending::default());
+            let mut disk = Disk::create(objects.clone(), geometry, options());
+            for index in 0..chunks {
+                let at = index as usize;
+                disk.put(index, buffer.slice(at..at + len)).await.unwrap();
+            }
+            disk.flush().await.unwrap();
+            let root = disk.finish().await.unwrap().root.unwrap();
+            (objects, root, (0..chunks).collect())
+        }
+        async fn open(
+            objects: &Arc<Lending>,
+            root: Hash,
+            hot: Vec<u32>,
+            cache: Option<Arc<Cache>>,
+        ) -> (Disk, usize) {
+            objects.most.store(0, Ordering::Relaxed);
+            let options = DiskOptions {
+                hot,
+                cache,
+                parallel: PARALLEL,
+                ..options()
+            };
+            let disk = Disk::open(objects.clone(), root, options).await.unwrap();
+            (disk, objects.most.load(Ordering::Relaxed))
+        }
+
+        // With a cache, a chunk is let go of once it is there.
+        let (objects, root, hot) = hot_disk(512, 64).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path(), 1 << 20).unwrap());
+        let (disk, most) = open(&objects, root, hot, Some(cache)).await;
+        assert!(most <= PARALLEL, "{most} chunks held at once");
+        assert_eq!(objects.held.load(Ordering::Relaxed), 0);
+        drop(disk);
+
+        // Without one, it waits for the sandbox with those fetched ahead,
+        // which hold 64 MiB: half of these.
+        let (objects, root, hot) = hot_disk(64, 2 << 20).await;
+        let (disk, most) = open(&objects, root, hot, None).await;
+        let ahead = AHEAD_BYTES / (2 << 20);
+        assert!(most <= ahead + PARALLEL, "{most} chunks held at once");
+        assert_eq!(objects.held.load(Ordering::Relaxed), ahead);
+        drop(disk);
+        assert_eq!(objects.held.load(Ordering::Relaxed), 0);
     }
 
     /// A store that can be told to fail puts or to hand out wrong bytes.
