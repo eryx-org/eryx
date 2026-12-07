@@ -204,7 +204,9 @@ from](#a-disk-made-from-another).
   What the store returns is checked against its hash before anything uses
   it, and so is what the cache holds. On a miss the following chunks are
   fetched with it, twice as many each time, by index alone and separately for
-  each part of the disk.
+  each part of the disk. A chunk fetched ahead, or from the hot list as the
+  disk opens, goes to the cache as it arrives, or without one waits in 64
+  MiB of memory that lets the oldest go.
 - **A run that is given up on** (`Disk::abandon`) stores nothing more and
   makes no version. `Outcome::failure` says what the store first refused or
   failed at, which the sandbox was only told as a failed call.
@@ -340,7 +342,14 @@ a path in a sandbox.
   again, and a `Disk` lands the run with `finish`.
 - **Limits.** The guest gets a memory limit and a time limit for each call.
   A guest that traps or runs out of time is not called again: every call
-  after that fails, and nothing more is stored.
+  after that fails, and nothing more is stored. What the host holds for the
+  program is bounded too: a read passes on at most 1 MiB, a directory is
+  listed 256 entries at a time as the program reads it, and a write stream
+  holds what `check-write` permitted, 64 KiB, and traps on more.
+- **A listing is not a snapshot.** As on most filesystems, an entry added
+  or removed while a directory is being listed may or may not show; the
+  guest lists by name, so a directory emptied as it is listed is emptied
+  whole.
 - **Calls run one at a time, in the order they began.** One that has begun
   is finished whatever becomes of its caller: a sandbox that is stopped in
   the middle of one leaves a filesystem that can still be unmounted.
