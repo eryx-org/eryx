@@ -291,6 +291,14 @@ async fn run(mount: &GuestFsMount, args: &[&str]) -> (i32, String) {
 
 /// [`run`] the probe built for WASI 0.2: what it trapped with, if it did.
 async fn run_p2(mount: &GuestFsMount, args: &[&str]) -> Result<(i32, String), String> {
+    run_p2_keeping_store(mount, args).await.0
+}
+
+/// [`run_p2`], and the probe's store, with whatever its program left open.
+async fn run_p2_keeping_store(
+    mount: &GuestFsMount,
+    args: &[&str],
+) -> (Result<(i32, String), String>, Store<State>) {
     let mut linker = Linker::<State>::new(probe_engine());
     wasmtime_wasi::p2::add_to_linker_async(&mut linker).unwrap();
     linker.allow_shadowing(true);
@@ -302,7 +310,7 @@ async fn run_p2(mount: &GuestFsMount, args: &[&str]) -> Result<(i32, String), St
             .await
             .unwrap();
     let result = command.wasi_cli_run().call_run(&mut store).await;
-    exited(result, &stdout)
+    (exited(result, &stdout), store)
 }
 
 // ---------------------------------------------------------------------------
@@ -556,6 +564,37 @@ async fn a_directory_of_many_pages_lists_whole() {
     assert_eq!(run(&mount, &["ls", "/data"]).await, (0, "".into()));
     sound(mount.check(true).await.unwrap());
     assert!(finish(mount, disk).await.is_some());
+}
+
+/// A program's store may be dropped where no runtime is, with a listing
+/// the program never closed: the guest's listing is let go of all the
+/// same, and the mount carries on.
+#[test]
+fn a_listing_left_open_goes_with_its_store_wherever_it_is_dropped() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk, store) = runtime.block_on(async {
+        let (mount, disk) = mount_disk(&objects, None).await;
+        let mut args = vec!["mkdir".to_string(), "/data/dir".to_string()];
+        for file in 0..300 {
+            args.extend([
+                "--".to_string(),
+                "create".to_string(),
+                format!("/data/dir/{file:03}"),
+            ]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(run(&mount, &args).await.0, 0);
+        let (left, store) = run_p2_keeping_store(&mount, &["leave", "/data/dir"]).await;
+        assert_eq!(left, Ok((0, "000".into())));
+        (mount, disk, store)
+    });
+    drop(store);
+    runtime.block_on(async {
+        assert_eq!(run(&mount, &["ls", "/data"]).await, (0, "dir".into()));
+        sound(mount.check(false).await.unwrap());
+        assert!(finish(mount, disk).await.is_some());
+    });
 }
 
 /// Nothing leads out of a disk: not a path, not `..`, not a link. Paths

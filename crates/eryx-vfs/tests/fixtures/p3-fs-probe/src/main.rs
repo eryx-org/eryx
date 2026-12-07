@@ -5,7 +5,8 @@
 //! - `read PATH`: print the contents.
 //! - `ls PATH`: print the sorted entry names, one per line.
 //! - `first PATH`: print the name of the first entry the listing gives, and
-//!   read no more of it.
+//!   read no more of it; `leave PATH` does that and never closes the
+//!   listing either.
 //! - `mkdir PATH`, `rm PATH`, `rename FROM TO`: print `ok`.
 //! - `fill PATH BYTES`: write BYTES bytes in 64 KiB chunks, then print `ok`.
 //! - `excl PATH`: create PATH with `O_CREAT|O_EXCL`, then print `ok`.
@@ -77,9 +78,11 @@ fn run(args: &[&str]) -> std::io::Result<String> {
             names.sort();
             Ok(names.join("\n"))
         }),
-        ["first", path] => std::fs::read_dir(path).and_then(|mut entries| match entries.next() {
-            Some(entry) => Ok(entry?.file_name().to_string_lossy().into_owned()),
-            None => Ok(String::new()),
+        ["first", path] => std::fs::read_dir(path).and_then(|mut entries| first(&mut entries)),
+        ["leave", path] => std::fs::read_dir(path).and_then(|mut entries| {
+            let name = first(&mut entries)?;
+            std::mem::forget(entries);
+            Ok(name)
         }),
         ["mkdir", path] => std::fs::create_dir(path).map(ok),
         ["rm", path] => std::fs::remove_file(path).map(ok),
@@ -149,6 +152,13 @@ fn run(args: &[&str]) -> std::io::Result<String> {
             eprintln!("usage: see src/main.rs");
             std::process::exit(2);
         }
+    }
+}
+
+fn first(entries: &mut std::fs::ReadDir) -> std::io::Result<String> {
+    match entries.next() {
+        Some(entry) => Ok(entry?.file_name().to_string_lossy().into_owned()),
+        None => Ok(String::new()),
     }
 }
 

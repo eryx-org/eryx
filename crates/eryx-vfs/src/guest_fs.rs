@@ -1209,6 +1209,8 @@ fn stream_error(e: VfsError) -> StreamError {
 /// Poll `carried` once where it is, without waiting: an operation that can't
 /// finish here goes on on a task of its own.
 fn poll_once<T: Send + 'static>(carried: &mut Carried<T>) -> Option<VfsResult<T>> {
+    // A drop may be anywhere, and a call into the guest sets a timer.
+    let _runtime = carried.runtime.enter();
     match std::pin::Pin::new(carried).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => Some(result),
         Poll::Pending => None,
