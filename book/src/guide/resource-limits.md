@@ -315,12 +315,42 @@ A shell sandbox's commands run as child processes, whose memory is outside
   arguments and environments may hold.
 
 At most 64 commands may be running at once (`eryx: too many commands running
-(limit 64)`), whatever the pool's size. Raising `max_child_memory_bytes` raises
-how much host memory one execution can use, so size it for the host's memory
-and the number of concurrent executions. Neither limit is cleared by
+(limit 64)`), whatever the pool's size.
+
+A command that finds either limit full waits for room, so commands started in
+the background (`&`, `xargs -P`) run a few at a time rather than failing. It
+waits up to `max_child_spawn_wait` (default 30 seconds) for others to finish,
+then is refused with the messages above. Only starting waits: a running command
+whose memory grows past the pool fails at once, as it can't wait on memory it
+might be the one to give back. A command bigger than the whole pool is refused
+at once, and so is one started while 256 others already wait for a place or
+their instance metadata (the up to 64 running ones waiting for their initial
+memory don't count). Commands that run in a guest runtime, such as `python3`,
+wait only for a place and their metadata, not their initial memory. Only the
+shell's own commands wait: one a command or nested shell starts is refused at
+once, as its spawner may hold the room it would wait for. A pipeline's
+later stages can wait on its earlier ones, so a pipeline too big for the pool
+now fails after the wait rather than at once. Set `max_child_spawn_wait` to
+zero to refuse at once.
+
+A waiting command starts once its reservation fits. That's what its earlier
+runs grew to: the 95th percentile of the peaks of the last 50 runs of the same
+command name, at most half the pool, but never less than what those runs
+needed to start. So commands that grow well past their initial memory, such as
+Go CLIs, aren't started more at once than can finish. A command that hasn't run
+yet reserves only what it needs to start. Only commands the shell starts
+reserve this, and not commands allowed to spawn their own (`--shell-command-spawn`,
+such as git): their children share the pool, so they get the plain wait without
+footprint admission. What's learned lasts for the life of the process. A
+command's reservation is `eryx_command_memory_reservation_bytes{command}`, and
+each run's peak `eryx_command_peak_memory_bytes{command}`.
+
+Raising `max_child_memory_bytes` raises how much host memory one execution can
+use, so size it for the host's memory and the number of concurrent executions. Neither limit is cleared by
 `ResourceLimits::unlimited()`. pyeryx can't set them yet; the gRPC server takes
 them as `resource_limits.max_child_memory_bytes` and `max_child_host_bytes`,
-capped by `--max-child-memory-bytes` and `--max-child-host-bytes`.
+capped by `--max-child-memory-bytes` and `--max-child-host-bytes`, and sets the
+wait for every request with `--max-child-spawn-wait-secs`.
 
 ```rust
 # extern crate eryx;

@@ -106,6 +106,10 @@ pub struct ServerLimits {
     /// together, and the value for requests that set none
     /// (`resource_limits.max_child_memory_bytes`).
     pub max_child_memory_bytes: u64,
+    /// How long a shell execution's child command may wait for room (a
+    /// place among the running commands, or memory) before it's refused;
+    /// zero refuses at once.
+    pub max_child_spawn_wait: Duration,
     /// Whether a request may set `network_config.allow_plaintext_secrets`,
     /// which sends real secret values over unencrypted connections. Off by
     /// default: such a request is rejected with `INVALID_ARGUMENT` rather than
@@ -131,6 +135,7 @@ impl Default for ServerLimits {
             max_open_host_files: eryx::vfs::DEFAULT_MAX_OPEN_HOST_FILES,
             max_child_host_bytes: 64 * 1024 * 1024,
             max_child_memory_bytes: 256 * 1024 * 1024,
+            max_child_spawn_wait: Duration::from_secs(30),
             allow_plaintext_secrets: false,
             mounts: crate::mounts::MountLimits::default(),
             mount_roots: crate::mounts::MountRoots::default(),
@@ -323,6 +328,7 @@ impl ServerLimits {
                     .unwrap_or(self.max_child_memory_bytes)
                     .min(self.max_child_memory_bytes),
             )
+            .with_max_child_spawn_wait(self.max_child_spawn_wait)
     }
 }
 

@@ -839,10 +839,14 @@ async fn a_child_holds_a_bounded_number_of_handles() {
 
 /// A child counts against the live-child limit until it finishes, not just
 /// until it's waited on: background jobs that are still running hold their
-/// slots, so the ones past the limit are refused.
+/// slots, so the ones past the limit are refused (with no wait for room).
 #[tokio::test]
 async fn running_children_count_as_live() {
-    let sandbox = shell().with_command("tc", test_cmd()).build().unwrap();
+    let sandbox = shell()
+        .with_command("tc", test_cmd())
+        .with_resource_limits(ResourceLimits::default().with_max_child_spawn_wait(Duration::ZERO))
+        .build()
+        .unwrap();
     // Each foreground `tc` yields, so every background job's child is waited
     // on (and was, before, no longer counted) before the next one spawns.
     // Killing them at the end saves the implicit `wait` for them.
@@ -868,7 +872,8 @@ async fn running_children_count_as_live() {
 
 /// When running commands fill the child memory pool
 /// (`max_child_memory_bytes`), the next one isn't started, and the shell's
-/// stderr says why; a larger pool runs them all.
+/// stderr says why; a larger pool runs them all. (With no wait for room:
+/// see `fan_outs_wider_than_the_memory_pool_wait_for_room`.)
 #[cfg(feature = "coreutils")]
 #[tokio::test]
 async fn a_full_memory_pool_says_so() {
@@ -877,7 +882,11 @@ async fn a_full_memory_pool_says_so() {
     let script = format!("{}; true", ["sleep 0.2"; 8].join(" | "));
     let limited = |mib: u64| {
         shell()
-            .with_resource_limits(ResourceLimits::default().with_max_child_memory_bytes(mib << 20))
+            .with_resource_limits(
+                ResourceLimits::default()
+                    .with_max_child_memory_bytes(mib << 20)
+                    .with_max_child_spawn_wait(Duration::ZERO),
+            )
             .build()
             .unwrap()
     };
@@ -892,6 +901,194 @@ async fn a_full_memory_pool_says_so() {
     assert!(!stderr.contains("too many commands"), "{stderr}");
 
     let out = limited(64).execute(&script).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{out:?}");
+}
+
+/// A shell sandbox whose children share a pool of `mib` MiB and wait up to
+/// `wait` for room in it.
+#[cfg(feature = "coreutils")]
+fn pooled(mib: u64, wait: Duration) -> Sandbox {
+    shell()
+        .with_resource_limits(
+            ResourceLimits::default()
+                .with_max_child_memory_bytes(mib << 20)
+                .with_max_child_spawn_wait(wait),
+        )
+        .build()
+        .unwrap()
+}
+
+/// A fan-out wider than the child memory pool waits for room, rather than
+/// failing: about three coreutils commands fit 16 MiB, so twelve in the
+/// background run a few at a time.
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn fan_outs_wider_than_the_memory_pool_wait_for_room() {
+    let script = "for i in {1..12}; do sleep 0.2 & done; wait";
+    let started = Instant::now();
+    let out = pooled(16, Duration::from_secs(20))
+        .execute(script)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{out:?}");
+    // At most three ran at once, so it took four rounds or so.
+    assert!(
+        started.elapsed() >= Duration::from_millis(600),
+        "{:?}",
+        started.elapsed()
+    );
+    // With no wait, the same fan-out fails.
+    let out = pooled(16, Duration::ZERO).execute(script).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("(child memory pool full: "),
+        "{out:?}"
+    );
+}
+
+/// A spawn that waits longer than `max_child_spawn_wait` for room is
+/// refused as it would have been at once, saying why.
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn a_spawn_that_waits_too_long_is_refused() {
+    // About three fit 16 MiB; the rest wait a second, while the first ones
+    // still sleep, and are refused.
+    let started = Instant::now();
+    let out = pooled(16, Duration::from_secs(1))
+        .execute("for i in {1..8}; do sleep 3 & done; wait")
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("eryx: not enough memory for sleep (child memory pool full: "),
+        "{stderr}"
+    );
+    // Refused after their wait, not at once, and not after a second round.
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
+/// A command the pool can't fit even alone is refused at once: nothing
+/// could ever make room for it.
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn a_spawn_too_big_for_the_whole_pool_is_refused_at_once() {
+    let started = Instant::now();
+    let out = pooled(1, Duration::from_secs(20))
+        .execute("sleep 0; true")
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("(child memory pool full: "),
+        "{out:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A pipeline's stages are all spawned before any runs, so in a pool that
+/// fits one at a time the later ones wait for the earlier ones: the waiting
+/// stages hold no memory, so the pipeline finishes rather than deadlocking.
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn waiting_pipeline_stages_do_not_deadlock() {
+    let script = format!("{}; true", ["sleep 0.1"; 6].join(" | "));
+    let out = pooled(6, Duration::from_secs(20))
+        .execute(&script)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{out:?}");
+}
+
+/// A command's spawns reserve what its earlier runs grew to. Six jobs that
+/// each start small and grow to 100 MiB overrun the 256 MiB pool while
+/// nothing is learned (the growth past their start is refused); once their
+/// command's footprint is learned, they start two at a time and all finish.
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn spawns_reserve_their_commands_learned_footprint() {
+    // Its own name: footprints are learned per command name, process-wide.
+    let sandbox = shell()
+        .with_command("grower", test_cmd())
+        .with_resource_limits(
+            ResourceLimits::default()
+                .with_execution_timeout(Duration::from_secs(60))
+                .with_max_child_spawn_wait(Duration::from_secs(30)),
+        )
+        .build()
+        .unwrap();
+    let script = "for i in {1..6}; do sleep 0.3 | grower alloc 100 >/dev/null & done; wait; true";
+    let cold = sandbox.execute(script).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&cold.stderr).contains("error: OutOfMemory"),
+        "nothing learned yet, so growth overruns the pool: {cold:?}"
+    );
+    let learned = sandbox.execute(script).await.unwrap();
+    assert!(
+        !String::from_utf8_lossy(&learned.stderr).contains("OutOfMemory"),
+        "{learned:?}"
+    );
+}
+
+/// A command whose learned start (from a larger pool: footprints are
+/// process-wide) is more than this execution's whole pool is refused at
+/// once, rather than waiting for room that can never be there.
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn a_learned_start_bigger_than_the_pool_is_refused_at_once() {
+    // A coreutils command starts with about 4 MiB.
+    pooled(256, Duration::from_secs(20))
+        .execute("sleep 0")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let out = pooled(3, Duration::from_secs(20))
+        .execute("sleep 0; true")
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("(child memory pool full: "),
+        "{out:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A command that may spawn reserves only its start, not its learned
+/// footprint: its children draw on the same pool, so room it reserved but
+/// doesn't use would refuse them.
+#[tokio::test]
+async fn a_spawning_commands_reservation_leaves_room_for_its_children() {
+    // Its own name: footprints are learned per command name, process-wide.
+    let sandbox = shell()
+        .with_command("parent", spawning_cmd())
+        .build()
+        .unwrap();
+    // Learn a 160 MiB footprint for it.
+    let out = run_script(&sandbox, "echo hi | parent alloc 160").await;
+    assert_eq!(out, "hi\n");
+    let out = run_script(&sandbox, "echo hi | parent alloc 160").await;
+    assert_eq!(out, "hi\n");
+    // Reserving it (128 MiB, half the pool) would leave its child too little.
+    let out = run_script(&sandbox, "echo hi | parent spawn parent alloc 160").await;
+    assert_eq!(out, "hi\n");
+}
+
+/// More background jobs than the 64 commands that may run at once wait for
+/// a place, rather than being refused.
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn background_jobs_past_the_live_limit_wait_for_a_place() {
+    let out = pooled(1024, Duration::from_secs(20))
+        .execute("for i in {1..70}; do sleep 0.2 & done; wait")
+        .await
+        .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{out:?}");
 }
 
@@ -1769,11 +1966,16 @@ async fn a_childs_sh_shares_the_executions_limits() {
         start.elapsed()
     );
 
-    // The pool is 256 MiB, which the shell's instance shares.
-    let sandbox = shell().with_command("tc", spawning_cmd()).build().unwrap();
-    let out = run_script(&sandbox, "tc spawn sh -c 'echo hi | tc alloc 160'").await;
+    // The pool is 256 MiB, which the shell's instance shares. Its own name:
+    // a spawn reserves its command's learned footprint (process-wide, by
+    // name), which other tests' heavy `tc` runs would raise.
+    let sandbox = shell()
+        .with_command("nest", spawning_cmd())
+        .build()
+        .unwrap();
+    let out = run_script(&sandbox, "nest spawn sh -c 'echo hi | nest alloc 160'").await;
     assert_eq!(out, "hi\n");
-    let out = run_script(&sandbox, "tc spawn sh -c 'echo hi | tc alloc 300'").await;
+    let out = run_script(&sandbox, "nest spawn sh -c 'echo hi | nest alloc 300'").await;
     assert!(out.contains("OutOfMemory"), "{out}");
 }
 

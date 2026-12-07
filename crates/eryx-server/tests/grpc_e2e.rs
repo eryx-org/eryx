@@ -1110,7 +1110,8 @@ async fn shell_requests_set_command_options_and_child_limits() {
     );
 
     // Children over the request's memory pool: a coreutils command reserves
-    // about 4 MiB, so three of eight stages fit 16 MiB.
+    // about 4 MiB, so none fits 1 MiB, and three of eight stages fit 16 MiB
+    // at once, the rest waiting for room (`--max-child-spawn-wait-secs`).
     let pipeline = format!("{}; true", ["sleep 0.2"; 8].join(" | "));
     let pooled = |mib: u64| {
         execute_request(
@@ -1124,14 +1125,14 @@ async fn shell_requests_set_command_options_and_child_limits() {
             },
         )
     };
-    let full = pooled(16).await.unwrap();
+    let full = pooled(1).await.unwrap();
     assert!(
         String::from_utf8_lossy(&full.stderr).contains("(child memory pool full: ")
-            && String::from_utf8_lossy(&full.stderr).contains(" of 16 MiB in use; "),
+            && String::from_utf8_lossy(&full.stderr).contains(" of 1 MiB in use; "),
         "{full:?}"
     );
-    let roomy = pooled(64).await.unwrap();
-    assert!(roomy.stderr.is_empty(), "{roomy:?}");
+    let waited = pooled(16).await.unwrap();
+    assert!(waited.stderr.is_empty(), "{waited:?}");
 
     // Shell state carries over through the snapshot.
     let first = execute_request(
