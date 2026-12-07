@@ -1248,7 +1248,8 @@ impl InputStream for GuestFsInputStream {
 
 /// A write stream over a guest's file. What is written goes to the guest
 /// when the stream is flushed, polled or dropped, and that write, once
-/// begun, is finished whatever becomes of the stream.
+/// begun, is finished whatever becomes of the stream. It holds no more than
+/// `check-write` permits: a write past that traps, as WASI says it does.
 pub(crate) struct GuestFsOutputStream {
     mount: GuestFsMount,
     handle: ResourceAny,
@@ -1330,6 +1331,16 @@ impl OutputStream for GuestFsOutputStream {
     fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
         if let Some(e) = self.failed.take() {
             return Err(stream_error(e));
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        // The buffer is the host's memory, which only `check_write` bounds:
+        // wasmtime passes a WASI 0.2 `write` on without checking it.
+        if self.pending.is_some() || self.buf.len() + bytes.len() > WRITE_CHUNK {
+            return Err(StreamError::trap(
+                "write not permitted: more than check-write allowed",
+            ));
         }
         self.buf.extend_from_slice(&bytes);
         Ok(())

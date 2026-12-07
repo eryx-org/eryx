@@ -5,7 +5,8 @@
 //! The filesystem guest (crates/eryx-guest-fs) is built on first use, which
 //! needs the `wasm32-unknown-unknown` target, and so is the WASI 0.3 probe
 //! every test drives the mount with (tests/fixtures/p3-fs-probe), which
-//! needs `wasm32-wasip3`.
+//! needs `wasm32-wasip3`. Tests of what only WASI 0.2 programs can do build
+//! the probe for `wasm32-wasip2` too.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -20,7 +21,7 @@ use eryx_disk::{
 };
 use eryx_vfs::{
     ArcStorage, GuestFs, GuestFsMount, GuestFsOptions, HybridVfsCtx, HybridVfsState, HybridVfsView,
-    VfsError, add_hybrid_vfs_to_linker_p3,
+    VfsError, add_hybrid_vfs_to_linker, add_hybrid_vfs_to_linker_p3,
 };
 use tokio::sync::{Mutex, Semaphore};
 use wasmtime::component::{Component, Linker, ResourceTable};
@@ -211,15 +212,23 @@ fn probe() -> &'static Component {
     })
 }
 
-/// Run the probe (see tests/fixtures/p3-fs-probe) with the mount as its
-/// `/data`, returning its exit code and what it printed.
-async fn run(mount: &GuestFsMount, args: &[&str]) -> (i32, String) {
-    let engine = probe_engine();
-    let mut linker = Linker::<State>::new(engine);
-    wasmtime_wasi::p3::add_to_linker(&mut linker).unwrap();
-    linker.allow_shadowing(true);
-    add_hybrid_vfs_to_linker_p3(&mut linker).unwrap();
+/// The probe built for WASI 0.2: the same program, whose filesystem calls
+/// go through the hybrid VFS's WASI 0.2 bindings instead.
+fn probe_p2() -> &'static Component {
+    static PROBE: OnceLock<Component> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        let path = build(
+            "tests/fixtures/p3-fs-probe/Cargo.toml",
+            "wasm32-wasip2",
+            "p3-fs-probe.wasm",
+        );
+        Component::from_file(probe_engine(), path).unwrap()
+    })
+}
 
+/// A store for the probe with the mount as its `/data` and `args` as its
+/// arguments, and where what it prints goes.
+fn probe_store(mount: &GuestFsMount, args: &[&str]) -> (Store<State>, MemoryOutputPipe) {
     // The program's only filesystem is the disk: the context's own storage
     // is mounted nowhere.
     let unused = ArcStorage::new(Arc::new(eryx_vfs::InMemoryStorage::new()));
@@ -231,14 +240,44 @@ async fn run(mount: &GuestFsMount, args: &[&str]) -> (i32, String) {
         .stdout(stdout.clone())
         .stderr(stdout.clone())
         .build();
-    let mut store = Store::new(
-        engine,
+    let store = Store::new(
+        probe_engine(),
         State {
             wasi,
             table: ResourceTable::new(),
             vfs,
         },
     );
+    (store, stdout)
+}
+
+/// The probe's exit code and what it printed, or what it trapped with.
+fn exited(
+    result: wasmtime::Result<Result<(), ()>>,
+    stdout: &MemoryOutputPipe,
+) -> Result<(i32, String), String> {
+    let code = match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(())) => 1,
+        Err(err) => match err.downcast_ref::<I32Exit>() {
+            Some(exit) => exit.0,
+            None => return Err(format!("{err:?}")),
+        },
+    };
+    let out = String::from_utf8(stdout.contents().to_vec()).unwrap();
+    Ok((code, out.trim_end().to_string()))
+}
+
+/// Run the probe (see tests/fixtures/p3-fs-probe) with the mount as its
+/// `/data`, returning its exit code and what it printed.
+async fn run(mount: &GuestFsMount, args: &[&str]) -> (i32, String) {
+    let engine = probe_engine();
+    let mut linker = Linker::<State>::new(engine);
+    wasmtime_wasi::p3::add_to_linker(&mut linker).unwrap();
+    linker.allow_shadowing(true);
+    add_hybrid_vfs_to_linker_p3(&mut linker).unwrap();
+
+    let (mut store, stdout) = probe_store(mount, args);
     let command =
         wasmtime_wasi::p3::bindings::Command::instantiate_async(&mut store, probe(), &linker)
             .await
@@ -247,16 +286,23 @@ async fn run(mount: &GuestFsMount, args: &[&str]) -> (i32, String) {
         .run_concurrent(async move |accessor| command.wasi_cli_run().call_run(accessor).await)
         .await
         .and_then(|r| r);
-    let code = match result {
-        Ok(Ok(())) => 0,
-        Ok(Err(())) => 1,
-        Err(err) => err
-            .downcast_ref::<I32Exit>()
-            .map(|exit| exit.0)
-            .unwrap_or_else(|| panic!("the probe trapped: {err:?}")),
-    };
-    let out = String::from_utf8(stdout.contents().to_vec()).unwrap();
-    (code, out.trim_end().to_string())
+    exited(result, &stdout).unwrap_or_else(|trap| panic!("the probe trapped: {trap}"))
+}
+
+/// [`run`] the probe built for WASI 0.2: what it trapped with, if it did.
+async fn run_p2(mount: &GuestFsMount, args: &[&str]) -> Result<(i32, String), String> {
+    let mut linker = Linker::<State>::new(probe_engine());
+    wasmtime_wasi::p2::add_to_linker_async(&mut linker).unwrap();
+    linker.allow_shadowing(true);
+    add_hybrid_vfs_to_linker(&mut linker).unwrap();
+
+    let (mut store, stdout) = probe_store(mount, args);
+    let command =
+        wasmtime_wasi::p2::bindings::Command::instantiate_async(&mut store, probe_p2(), &linker)
+            .await
+            .unwrap();
+    let result = command.wasi_cli_run().call_run(&mut store).await;
+    exited(result, &stdout)
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,6 +1340,34 @@ async fn a_guest_is_held_to_its_memory() {
         "{}",
         unmounted.memory_peak
     );
+}
+
+/// What a WASI 0.2 program writes to a stream waits in the host's memory
+/// until it goes to the guest, so a write past what `check-write`
+/// permitted traps, as WASI says it does. std's writes keep to the permit,
+/// and what was permitted lands.
+#[tokio::test]
+async fn a_wasi_0_2_program_writes_no_more_than_check_write_permits() {
+    let objects = Arc::new(MemoryObjects::new());
+    let (mount, disk) = mount_disk(&objects, None).await;
+    assert_eq!(
+        run_p2(
+            &mount,
+            &["fill", "/data/big", "1572864", "--", "sum", "/data/big"]
+        )
+        .await,
+        Ok((0, format!("ok\n{}", sum(&vec![b'x'; 1_572_864]))))
+    );
+
+    let trapped = run_p2(&mount, &["unpermitted", "over"]).await.unwrap_err();
+    assert!(trapped.contains("write not permitted"), "{trapped}");
+    // The write that was permitted went to the guest as the stream went.
+    assert_eq!(
+        run(&mount, &["sum", "/data/over"]).await,
+        (0, sum(&[b'x'; 64 * 1024]))
+    );
+    sound(mount.check(true).await.unwrap());
+    assert!(finish(mount, disk).await.is_some());
 }
 
 /// Programs appending to one file at once, a line a write, through streams,
