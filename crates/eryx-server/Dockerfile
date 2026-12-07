@@ -140,16 +140,25 @@ COPY --from=runtime /build/crates/eryx-runtime/*.cwasm crates/eryx-runtime/
 # On arm64, jemalloc (when the server uses it) gets 64 KiB pages: it fixes
 # its page size at build time, and 64 KiB runs on 4K, 16K and 64K-page
 # kernels alike, where the 4K default fails on the larger ones.
+#
+# The disk filesystem guest (crates/eryx-guest-fs, which serves
+# ExecuteRequest.disks) is built first, from source: it is plain Rust for
+# wasm32-unknown-unknown, with a lock of its own. The server's build script
+# embeds what ERYX_DISK_FS_WASM names, and fails if it isn't there.
 ARG ERYX_LANGUAGES
 ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
   --mount=type=cache,id=eryx-server-target,sharing=locked,target=/build/target \
   if [ "$TARGETARCH" = arm64 ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi \
   && find Cargo.toml Cargo.lock crates -type f -exec touch {} + \
+  && rustup target add wasm32-unknown-unknown \
+  && cargo build --release --locked --target wasm32-unknown-unknown \
+  --manifest-path crates/eryx-guest-fs/Cargo.toml --target-dir target/disk-fs \
   && features= && for lang in ${ERYX_LANGUAGES//,/ }; do \
   [ "$lang" = python ] || features+=",eryx-server/$lang"; \
   done \
-  && cargo build --release -p eryx-server --no-default-features \
+  && ERYX_DISK_FS_WASM=/build/target/disk-fs/wasm32-unknown-unknown/release/eryx_guest_fs.wasm \
+  cargo build --release -p eryx-server --no-default-features \
   --features "eryx/embedded,eryx/preinit$features" \
   && cp target/release/eryx-server /usr/local/bin/eryx-server
 

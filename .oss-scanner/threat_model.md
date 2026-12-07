@@ -33,6 +33,10 @@ Untrusted input reaches the host through:
 - **Bytes the host decodes that the guest produced.** This covers session
   snapshots (`crates/eryx/src/session/`) and callback replay journals
   (`crates/eryx/src/replay.rs`).
+- **Disks.** Chunks a filesystem guest reads and writes, what it answers
+  the host, and what an object store returns (`crates/eryx-disk/`,
+  `crates/eryx-vfs/src/guest_fs.rs` and `disk.rs`,
+  `crates/eryx-server/src/disks.rs`). See [Disks](#disks).
 - **`eryx-server` (gRPC).** Request fields and client-supplied snapshots and
   journals (`crates/eryx-server/src/`). The server is meant to sit behind a
   trusted backend, not to face the internet directly. Treat request *code* as
@@ -147,6 +151,73 @@ same network policy and secret substitution apply; there's no host HTTP
 client behind it. Node built-ins that would reach the host (`fs`,
 `child_process`, `net`, `http`, `os` and so on) are stubs that throw.
 
+## Disks
+
+A disk (`ExecuteRequest.disks`, `docs/disks.md`) is storage that outlives a
+run: a numbered array of chunks kept in an object store, with a filesystem
+on it that runs as a WebAssembly guest of its own (`crates/eryx-guest-fs`,
+built from `crates/eryx-diskfs`). The host's side holds to one rule: bytes
+a sandbox can influence are payload. It copies, measures, hashes and stores
+them, and never decodes them, uses them as a name or branches on what they
+hold.
+
+Hostile here, beside the sandboxed code:
+
+- **A disk's contents.** A disk opened for a run may have been written by
+  an earlier hostile run, or altered where it is stored. The filesystem
+  guest parses it and may trap, loop or go wrong on it; the host must not.
+- **The filesystem guest, once it has read hostile bytes.** Treat what it
+  passes the host as attacker-controlled: chunk indexes, counts and bytes,
+  and its answers (names, sizes, attributes, error codes, the lines of a
+  check).
+- **The object store, for integrity.** It may return other bytes, fail or
+  stall. It is trusted with what is put in it.
+
+Trusted: the gRPC client, with the `root` it names, the URLs it signs and
+the credentials it sends; the server's `--disk-*` flags; and the filesystem
+guest's code as the operator built it, like a command's.
+
+What must hold:
+
+- The host never interprets a chunk. `crates/eryx-disk/` has no paths,
+  names or file metadata. What a guest passes a device is an index or a
+  count, checked against the disk's geometry, or bytes.
+- What comes from a store or the cache is checked against its SHA-256
+  before anything uses it, and a manifest's length is checked before
+  anything is sized by its counts.
+- A filesystem guest is offered its disk (`eryx:disk/device`), the wall
+  clock and `wasi:io`, and nothing else: no more of WASI, no host
+  directory, no network. One that imports more is refused when it is
+  compiled (`GuestFs::new`). It has a memory limit and a time limit on
+  every call (`GuestFsOptions`), and what a read asks of it and passes on
+  is at most 1 MiB. A listing is taken from it 256 entries at a time, as
+  the program reads it, and a write stream holds no more than
+  `check-write` permitted (64 KiB) before it goes to the guest. One that
+  traps or runs out of time is not called again.
+- The sandbox's descriptors on a disk are the guest's (`GuestFsDescriptor`
+  in `crates/eryx-vfs/src/guest_fs.rs`): the hybrid VFS passes each call's
+  path to the guest unread, and resolves no path, link or `..` on the
+  mount. It checks only that a path is relative and that one given to the
+  mount's root doesn't climb above it; that a link or rename stays on one
+  mount (`EXDEV`); and that an absolute link target is inside the mount,
+  whose mount point it takes off and puts back. A descriptor reaches only
+  its own mount's guest, and no error quotes a path. What a guest answers
+  goes to the program as data: a mistake in the guest reaches the same
+  disk and nothing else.
+- A run reaches its own disks' objects and no others: with credentials,
+  what their policy allows, a disk's prefix for its own objects and only
+  reads for a layer's. Requests are not redirected. URLs, their headers
+  and credentials stay out of errors, logs, traces and metrics.
+- The server's cache is scoped by the client's `cache_key`: one key finds
+  nothing of another's, not even whether both hold the same bytes.
+- The bounds: `--max-disks`, `--max-disk-bytes`, the limits on chunk size
+  and count, `--disk-stage-bytes`, `--max-disk-memory-bytes` and the
+  timeouts.
+
+Accepted (see "What is not built" in `docs/disks.md`): a version is bounded
+by its disk's size, but what a run uploads on the way to it is not; and
+objects no version names are the client's to delete.
+
 ## Components that matter most / least
 
 Most important:
@@ -175,8 +246,8 @@ bindings in `js/`, where they handle guest-produced data.
 Out of scope:
 
 - Code that only runs inside a guest or a child (`crates/eryx-guest-*/`,
-  CPython, QuickJS, brush, command components) misbehaving *within* the
-  sandbox. Guests and children are already assumed hostile, so a crash or a
+  `crates/eryx-diskfs/`, CPython, QuickJS, brush, command components)
+  misbehaving *within* the sandbox. Guests and children are already assumed hostile, so a crash or a
   bug in them is not a vulnerability unless it changes host behaviour.
 - Bugs in Wasmtime, CPython, wasi-libc or other upstream dependencies. Report
   those upstream. A bug in how *eryx* configures or uses them is in scope.
@@ -204,6 +275,11 @@ Out of scope:
   `cargo nextest run -p eryx --features embedded,shell --test child_network`
   (or `--test commands`).
 - `crates/eryx-server/tests/` has gRPC end-to-end tests.
+- For disks, `crates/eryx-vfs/tests/disk.rs` mounts the filesystem guest on
+  devices that fail, stall or were tampered with
+  (`cargo nextest run -p eryx-vfs --test disk`), and
+  `crates/eryx-server/tests/disks.rs` drives them over gRPC, with the test
+  as the client and as the object store.
 
 ## How you rate severity
 

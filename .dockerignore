@@ -1,3 +1,4 @@
 target/
+crates/eryx-guest-fs/target/
 .git/
 js/node_modules/

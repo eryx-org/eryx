@@ -1,10 +1,21 @@
 # A minimal `wasm32-wasip3` command used by tests/p3_filesystem.rs to drive the
 # p3 hybrid VFS through real guest filesystem calls. Built by the test itself.
+# tests/disk.rs builds it for `wasm32-wasip2` too, to drive the p2 bindings.
 [package]
 name = "p3-fs-probe"
 version = "0.0.0"
 edition = "2024"
 publish = false
 
-# Not part of the eryx workspace: it only builds for wasm32-wasip3.
+[dependencies]
+# wasi-libc's symlink, stat and open, which std only has behind an unstable
+# feature on WASI: as pnpm calls them.
+libc = "0.2.191"
+
+# WASI 0.2's own streams, for a write std would never make.
+[target.'cfg(target_env = "p2")'.dependencies]
+wasip2 = "1.0.4"
+
+# Not part of the eryx workspace: it only builds for wasm32-wasip3 and
+# wasm32-wasip2.
 [workspace]

@@ -592,6 +592,16 @@ which removes them when the sandbox goes back to the pool. An
 `InProcessSession` created from the sandbox mounts them too. Two mounts at the
 same guest path (including `/data`) fail the execution.
 
+One kind of volume keeps nothing of the sandbox's on the host but opaque
+bytes: a filesystem guest's mount (`VolumeMount::guest_fs`, with an
+`eryx_vfs::GuestFsMount`), whose filesystem runs in the sandbox as a guest of
+its own and whose data is numbered chunks in an object store. The sandbox's
+descriptors on it are routed to the guest's, links included, and the host
+resolves none of its paths. It is what the gRPC server's
+[disks](./grpc-server.md#disks) are; see
+[`docs/disks.md`](https://github.com/eryx-org/eryx/blob/main/docs/disks.md)
+for using it from Rust.
+
 ## Best Practices
 
 1. **Use shared storage for multi-session workflows** - When sessions need to share data

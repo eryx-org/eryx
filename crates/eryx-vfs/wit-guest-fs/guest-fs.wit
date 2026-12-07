@@ -1,0 +1,62 @@
+// A filesystem that runs in the sandbox, as a guest of its own.
+//
+// It exports plain `wasi:filesystem`, and eryx routes a mount's descriptors
+// to it: for each descriptor the sandbox holds under the mount, the host
+// keeps the guest's own descriptor and passes each call on, with the path
+// as the sandbox gave it. The host never resolves a path, so `.`, `..`,
+// links and the layout are the guest's business.
+//
+// What the guest keeps its files in is not here. That is some other import
+// the host attaches: `eryx:disk/device`, numbered chunks of bytes the host
+// stores and never reads. The host keeps the disk's versions, so a guest
+// names chunks by number, never an object.
+package eryx:guest-fs@0.2.0;
+
+/// A mount's lifetime, and what `wasi:filesystem` has no word for.
+interface mount {
+  use wasi:filesystem/types@0.2.12.{descriptor, error-code};
+
+  /// How full the filesystem is, in bytes of what it is kept in.
+  record usage {
+    /// All it has to keep things in.
+    total-bytes: u64,
+    /// What file data can still be given.
+    free-bytes: u64,
+    /// What its own records take: names, inodes, where a file's bytes are.
+    meta-bytes: u64,
+    /// File data in use.
+    used-bytes: u64,
+    /// File data nothing refers to any more, and not yet free.
+    dead-bytes: u64,
+    /// Files, directories and links.
+    nodes: u64,
+  }
+
+  /// Mount the filesystem. With `format`, an empty one is started if there
+  /// is none. Returns its root directory. Called once, before anything
+  /// else.
+  mount: func(read-only: bool, format: bool) -> result<descriptor, string>;
+
+  /// Store everything the filesystem holds, as one consistent state, and
+  /// end the mount: every descriptor fails afterwards.
+  unmount: func() -> result<_, string>;
+
+  /// Write all of `data` at the end of the file, as one step: what
+  /// `wasi:filesystem`'s append stream needs and positional writes can't
+  /// give. Returns the file's new size.
+  append: func(file: borrow<descriptor>, data: list<u8>) -> result<u64, error-code>;
+
+  get-usage: func() -> result<usage, string>;
+
+  /// Check the filesystem against everything that must hold of it, reading
+  /// all file data too if `data`. Returns what is wrong, a line for each
+  /// problem.
+  check: func(data: bool) -> result<list<string>, string>;
+}
+
+/// A filesystem guest, as far as the host's router knows one.
+world guest-fs {
+  import wasi:clocks/wall-clock@0.2.12;
+  export wasi:filesystem/types@0.2.12;
+  export mount;
+}

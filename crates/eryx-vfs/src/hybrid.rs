@@ -433,6 +433,9 @@ pub enum HybridDescriptor {
     },
     /// A device file under `/dev`.
     Device(Device),
+    /// A file or directory on a guest filesystem's mount: the guest's own
+    /// descriptor, to which every call goes.
+    GuestFs(crate::guest_fs::GuestFsDescriptor),
 }
 
 /// The device files [`HybridVfsCtx::add_root`] serves under `/dev`.
@@ -486,6 +489,7 @@ impl std::fmt::Debug for HybridDescriptor {
                 .field("guest_path", guest_path)
                 .finish(),
             HybridDescriptor::Device(device) => f.debug_tuple("Device").field(device).finish(),
+            HybridDescriptor::GuestFs(d) => f.debug_tuple("GuestFs").field(d).finish(),
         }
     }
 }
@@ -500,6 +504,8 @@ impl HybridDescriptor {
             HybridDescriptor::RealFile { guest_path, .. } => guest_path,
             HybridDescriptor::Synthetic { guest_path } => guest_path,
             HybridDescriptor::Device(device) => device.path(),
+            // A guest filesystem's descriptor has no path the host knows of.
+            HybridDescriptor::GuestFs(_) => "",
         }
     }
 }
@@ -602,6 +608,13 @@ pub enum HybridPreopen {
     },
     /// The read-only root, `/`: see [`HybridVfsCtx::add_root`].
     Root,
+    /// A guest filesystem's mount: see [`HybridVfsCtx::add_guest_fs_preopen`].
+    GuestFs {
+        /// Guest-visible path (e.g., "/workspace")
+        guest_path: String,
+        /// The mount, whose root this is.
+        mount: crate::guest_fs::GuestFsMount,
+    },
 }
 
 impl std::fmt::Debug for HybridPreopen {
@@ -625,6 +638,11 @@ impl std::fmt::Debug for HybridPreopen {
                 .field("dir", dir)
                 .finish(),
             HybridPreopen::Root => f.write_str("Root"),
+            HybridPreopen::GuestFs { guest_path, mount } => f
+                .debug_struct("GuestFs")
+                .field("guest_path", guest_path)
+                .field("mount", mount)
+                .finish(),
         }
     }
 }
@@ -968,7 +986,9 @@ impl<S: VfsStorage + Clone> HybridVfsCtx<S> {
         // file instead, so it doesn't count.
         let has_root = self.preopens.iter().any(|p| match p {
             HybridPreopen::Root => true,
-            HybridPreopen::Vfs { guest_path, .. } => normalize_guest_path(guest_path) == "/",
+            HybridPreopen::Vfs { guest_path, .. } | HybridPreopen::GuestFs { guest_path, .. } => {
+                normalize_guest_path(guest_path) == "/"
+            }
             HybridPreopen::Real { guest_path, dir } => {
                 dir.dir.mapped_names().is_none() && normalize_guest_path(guest_path) == "/"
             }
@@ -1050,7 +1070,8 @@ impl<S: VfsStorage + Clone> HybridVfsCtx<S> {
             .enumerate()
             .flat_map(|(index, preopen)| {
                 let (guest_path, names): (_, Option<Vec<String>>) = match preopen {
-                    HybridPreopen::Vfs { guest_path, .. } => (guest_path, None),
+                    HybridPreopen::Vfs { guest_path, .. }
+                    | HybridPreopen::GuestFs { guest_path, .. } => (guest_path, None),
                     HybridPreopen::Real { guest_path, dir } => (
                         guest_path,
                         dir.dir
@@ -1122,6 +1143,10 @@ impl<S: VfsStorage + Clone> HybridVfsCtx<S> {
                 },
                 "/".to_owned(),
             ),
+            HybridPreopen::GuestFs { guest_path, mount } => (
+                HybridDescriptor::GuestFs(mount.root_descriptor(&normalize_guest_path(guest_path))),
+                guest_path.clone(),
+            ),
         }
     }
 
@@ -1141,9 +1166,9 @@ impl<S: VfsStorage + Clone> HybridVfsCtx<S> {
             .collect();
         gone.extend(self.preopens.iter().enumerate().filter_map(|(i, p)| {
             let at = match p {
-                HybridPreopen::Vfs { guest_path, .. } | HybridPreopen::Real { guest_path, .. } => {
-                    guest_path
-                }
+                HybridPreopen::Vfs { guest_path, .. }
+                | HybridPreopen::Real { guest_path, .. }
+                | HybridPreopen::GuestFs { guest_path, .. } => guest_path,
                 HybridPreopen::Root => return None,
             };
             (normalize_guest_path(at) == path).then_some(i)
@@ -1152,6 +1177,21 @@ impl<S: VfsStorage + Clone> HybridVfsCtx<S> {
         self.preopens.retain(|_| {
             index += 1;
             !gone.contains(&(index - 1))
+        });
+    }
+
+    /// Mount a guest filesystem at `guest_path`. Every descriptor under it
+    /// is the guest's, and every call on one goes to the guest with its
+    /// path as the sandbox gave it. A read-only mount refuses writes here
+    /// too.
+    pub fn add_guest_fs_preopen(
+        &mut self,
+        guest_path: impl Into<String>,
+        mount: crate::guest_fs::GuestFsMount,
+    ) {
+        self.preopens.push(HybridPreopen::GuestFs {
+            guest_path: guest_path.into(),
+            mount,
         });
     }
 

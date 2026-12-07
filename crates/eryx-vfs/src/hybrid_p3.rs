@@ -29,7 +29,7 @@ use crate::hybrid::{HybridDescriptor, HybridVfsState};
 use crate::hybrid_bindings::{
     self as p2, HybridFilesystem, HybridFsError, HybridFsResult, types as p2t,
 };
-use crate::hybrid_host::{DirectoryListing, link_at_now, stream_error_code};
+use crate::hybrid_host::{DirectoryListing, Op, stream_error_code};
 use crate::storage::VfsStorage;
 use crate::streams::MAX_READ_CHUNK;
 
@@ -348,14 +348,19 @@ impl<U, S: VfsStorage + Clone + 'static> types::HostDescriptorWithStore<U> for H
     }
 
     async fn link_at(
-        _store: &Accessor<U, Self>,
-        _fd: Resource<HybridDescriptor>,
-        _old_flags: types::PathFlags,
-        _old_path: String,
-        _new_fd: Resource<HybridDescriptor>,
-        _new_path: String,
+        store: &Accessor<U, Self>,
+        fd: Resource<HybridDescriptor>,
+        old_flags: types::PathFlags,
+        old_path: String,
+        new_fd: Resource<HybridDescriptor>,
+        new_path: String,
     ) -> HybridFsResult<()> {
-        link_at_now()
+        store
+            .with(|mut s| {
+                s.get()
+                    .link_at_op(&fd, path_flags(old_flags), old_path, &new_fd, new_path)
+            })?
+            .await
     }
 
     async fn open_at(
@@ -413,10 +418,12 @@ impl<U, S: VfsStorage + Clone + 'static> types::HostDescriptorWithStore<U> for H
     async fn symlink_at(
         store: &Accessor<U, Self>,
         fd: Resource<HybridDescriptor>,
-        _old_path: String,
-        _new_path: String,
+        old_path: String,
+        new_path: String,
     ) -> HybridFsResult<()> {
-        store.with(|mut s| s.get().symlink_at_now(&fd))
+        store
+            .with(|mut s| s.get().symlink_at_op(&fd, old_path, new_path))?
+            .await
     }
 
     async fn unlink_file_at(
@@ -434,6 +441,10 @@ impl<U, S: VfsStorage + Clone + 'static> types::HostDescriptorWithStore<U> for H
         a: Resource<HybridDescriptor>,
         b: Resource<HybridDescriptor>,
     ) -> wasmtime::Result<bool> {
+        if let Some(same) = store.with(|mut s| s.get().guest_fs_same_object(&a, &b))? {
+            // A guest that can't answer hasn't shown them to be the same.
+            return Ok(same.await.unwrap_or(false));
+        }
         store.with(|mut s| s.get().is_same_object_now(&a, &b))
     }
 
@@ -510,7 +521,8 @@ impl<U, S: VfsStorage + Clone + 'static> types::HostDescriptorWithStore<U> for H
                 let (tx, rx) = oneshot::channel();
                 let producer = ReaddirProducer {
                     listing: Some(listing),
-                    entries: Vec::new().into_iter(),
+                    entries: p2::HybridReaddirIterator::new(Vec::new()),
+                    page: None,
                     result: Some(tx),
                 };
                 Ok((
@@ -696,10 +708,13 @@ impl<D> StreamConsumer<D> for WriteConsumer {
     }
 }
 
-/// Lists a directory once, then streams its entries.
+/// Lists a directory once, then streams its entries: a filesystem guest's a
+/// page at a time, as they are read.
 struct ReaddirProducer {
     listing: Option<DirectoryListing>,
-    entries: std::vec::IntoIter<p2t::DirectoryEntry>,
+    entries: p2::HybridReaddirIterator,
+    /// The next page of a guest's listing, being read.
+    page: Option<Op<(Vec<p2t::DirectoryEntry>, bool)>>,
     result: Option<ResultTx>,
 }
 
@@ -733,24 +748,33 @@ impl<D> StreamProducer<D> for ReaddirProducer {
             let res = ready!(listing.as_mut().poll(cx));
             me.listing = None;
             match res {
-                Ok(entries) => me.entries = entries.into_iter(),
+                Ok(entries) => me.entries = entries,
                 Err(err) => {
                     me.close(Err(result_code(err)?));
                     return Poll::Ready(Ok(StreamResult::Dropped));
                 }
             }
         }
-        match me.entries.next() {
-            Some(p2t::DirectoryEntry { type_, name }) => {
+        loop {
+            if let Some(p2t::DirectoryEntry { type_, name }) = me.entries.next() {
                 dst.set_buffer(Some(types::DirectoryEntry {
                     type_: descriptor_type(type_),
                     name,
                 }));
-                Poll::Ready(Ok(StreamResult::Completed))
+                return Poll::Ready(Ok(StreamResult::Completed));
             }
-            None => {
+            if me.page.is_none() {
+                me.page = me.entries.next_page();
+            }
+            let Some(page) = me.page.as_mut() else {
                 me.close(Ok(()));
-                Poll::Ready(Ok(StreamResult::Dropped))
+                return Poll::Ready(Ok(StreamResult::Dropped));
+            };
+            let page = ready!(page.as_mut().poll(cx));
+            me.page = None;
+            if let Err(err) = me.entries.turn(page) {
+                me.close(Err(result_code(err)?));
+                return Poll::Ready(Ok(StreamResult::Dropped));
             }
         }
     }

@@ -3,8 +3,9 @@ resolver = "2"
 members = ["crates/*"]
 # The shell guest (wasm32-wasip3, plus a wasm32-wasip2 build for js/eryx) and
 # the bundler (wasm32-wasip2) build only for wasm and pin their dependencies
-# (brush, rolldown) with their own locks.
-exclude = ["crates/eryx-guest-shell", "crates/eryx-bundler"]
+# (brush, rolldown) with their own locks. The filesystem guest
+# (wasm32-unknown-unknown) builds only for wasm too.
+exclude = ["crates/eryx-guest-shell", "crates/eryx-bundler", "crates/eryx-guest-fs"]
 
 # Dev tools (install via cargo or mise):
 # - cargo-nextest: Fast test runner (`cargo nextest run`)
@@ -24,6 +25,9 @@ authors = ["Ben Sully <ben.sully88@gmail.com>"]
 # Self-explanatory crates are left unannotated.
 anyhow = "1.0"
 async-trait = "0.1"
+# S3 request signing for disks (eryx-disk): the AWS SDK's own signer.
+aws-credential-types = "1.2"
+aws-sigv4 = { version = "1.6", default-features = false, features = ["sign-http", "http1"] }
 base64 = "0.23"
 bytes = "1"
 blake3 = "1.8"
@@ -35,6 +39,9 @@ eryx = { path = "crates/eryx", version = "^0.17.0" }
 eryx-macros = { path = "crates/eryx-macros", version = "^0.17.0" }
 eryx-runtime = { path = "crates/eryx-runtime", version = "^0.17.0" } #unified
 eryx-vfs = { path = "crates/eryx-vfs", version = "^0.14.7" } #unified
+# No version: eryx-disk isn't published, so nothing published may depend on
+# it (a path-only dev-dependency is dropped when a crate is packaged).
+eryx-disk = { path = "crates/eryx-disk", default-features = false }
 flate2 = "1.0"
 futures = "0.3"
 hex = "0.4"
@@ -42,6 +49,8 @@ hmac = "0.13"
 http = "1.5"           # request-target parsing
 ipnet = "2"
 libc = "0.2"
+# Chunk compression in the disk filesystem. Its safe encoder and decoder.
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18.1", default-features = false, features = ["http-listener"] }
 opentelemetry = "0.33"
@@ -53,6 +62,7 @@ pyo3-async-runtimes = "0.30" # asyncio awaitables for pyeryx
 pythonize = "0.30"
 rand = "0.10"           # secret placeholder generation
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] } # child proxy CA and test certificates
+redb = "5.0"            # the disk filesystem's names and inodes
 regex = "1.13"          # HTTP rule query patterns
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rmcp = "3.0"            # Model Context Protocol SDK

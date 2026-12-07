@@ -62,6 +62,10 @@ enum Capability {
   // NetworkConfig.proxy_authorization, and a server started with
   // --egress-proxy sending every request's network through that proxy.
   CAPABILITY_EGRESS_PROXY = 7;
+  // ExecuteRequest.disks. A server that has the capability but was
+  // started without a disk filesystem doesn't report it, and refuses a
+  // request with disks (FAILED_PRECONDITION) rather than ignore them.
+  CAPABILITY_DISKS = 8;
 }
 
 // Messages sent from the client (Go worker) to the server (Eryx).
@@ -276,6 +280,222 @@ message ExecuteRequest {
   // the working_dir it was recorded with. A server without
   // CAPABILITY_WORKING_DIR ignores it.
   string working_dir = 23;
+
+  // Directories whose files outlive the run: the code reads and writes
+  // them like any others, the server keeps them in an object store as
+  // chunks of bytes it never reads, and ExecuteResult.disks says which
+  // version of each to open next time. See Disk. A server without
+  // CAPABILITY_DISKS ignores them, so check for it first.
+  repeated Disk disks = 24;
+}
+
+// A directory whose files outlive the run; see ExecuteRequest.disks.
+//
+// A disk is a numbered array of chunks, each an object stored under the
+// SHA-256 of its bytes. The filesystem that makes files of them runs in the
+// sandbox, as a guest of its own: the server fetches and stores chunks by
+// number without reading them, and no path or file name from a disk ever
+// reaches it. A version of a disk is a list of its chunks' hashes, stored
+// as objects too; a version's `root` is the hash that names it.
+//
+// A run opens one version and may leave another. Its files are fetched as
+// the code reads them. What it changes is stored as new objects beside the
+// old ones, which are never changed, so the version it opened stays whole.
+// Once the code finishes, the server stores the new version and reports its
+// root in ExecuteResult.disks. Which root is a disk's current one is
+// the client's to record: two runs that open the same root each leave a
+// version of their own, and the client keeps one (compare and swap on the
+// root it sent).
+//
+// Changes are stored for a failed run too, as far as its code got, so
+// check ExecuteResult.success before keeping a root. They're dropped when
+// the run is cancelled or suspends: a resumed run starts again from the
+// root it is given. Like mounts, disks aren't saved with persist_state
+// nor recorded in a callback journal.
+//
+// Files, directories, renames, appends, truncation, sparse files,
+// modification times, and symbolic and hard links work as in a local
+// filesystem, for the code and for the shell's commands alike: the code's
+// descriptors on a disk are routed to the filesystem's own, and the server
+// never resolves a path on one. A hard link can't cross from one disk to
+// another or out of a disk (EXDEV), and a symbolic link to an absolute path
+// outside the disk can't be made (EPERM). A disk has one writer at a time
+// per version: runs that write to the same root don't see each other's
+// changes.
+message Disk {
+  // Where the code sees it: a path as Mount.path takes, under one of the
+  // server's --mount-root directories, and not at, inside or around a
+  // mount or another disk (INVALID_ARGUMENT otherwise). A request can
+  // have up to the server's --max-disks (4 by default).
+  string path = 1;
+
+  // The version to open: a DiskResult.root, 32 bytes. Empty: a new,
+  // empty disk. A root the store has no version under, or one that isn't
+  // a disk's, fails the run before its code starts
+  // (FAILURE_KIND_SANDBOX_ERROR, with DiskResult.error).
+  bytes root = 2;
+
+  // Refuse changes: writing, creating or deleting in it fails, nothing is
+  // stored and the run leaves no version. Only with a root
+  // (INVALID_ARGUMENT otherwise).
+  bool read_only = 3;
+
+  // Where the disk's objects are kept. One is required. Every object is
+  // named by the SHA-256 of its bytes, written once and never changed, and
+  // what the server reads back is checked against its name before
+  // anything uses it, so a store can lose a disk but not alter one.
+  oneof store {
+    // In S3, or a store that speaks its protocol, with credentials the
+    // server signs its own requests with.
+    S3Store s3 = 5;
+    // In a directory of the server's (its --disk-store-dir), for a server
+    // that runs alone or in development.
+    ServerStore server = 6;
+  }
+
+  // For a new disk: the most it can ever hold, in bytes, files and the
+  // filesystem's own records together, rounded up to whole chunks. A disk
+  // can't be resized, and room it doesn't use costs nothing, so leave
+  // plenty. 0: the server's --disk-default-bytes (64 GiB by default).
+  // More than its --max-disk-bytes, or than 1,048,576 chunks, is
+  // INVALID_ARGUMENT. Ignored with a root: a version has the size it was
+  // made with.
+  uint64 size_bytes = 7;
+
+  // For a new disk: the size of its chunks in bytes, a multiple of 4096
+  // from 65536 to 4194304 (INVALID_ARGUMENT otherwise). 0: 1 MiB, which
+  // suits source trees. A change to a file stores the chunks it touches
+  // again, whole, so smaller chunks cost less to change and more requests
+  // to read. Ignored with a root.
+  uint32 chunk_bytes = 8;
+
+  // The DiskResult.hot of the disk's last run: the chunks it read
+  // first, which this run fetches together as it opens the disk rather
+  // than one after another as the code gets to them. At most 1024 (the
+  // server reports up to 128). Optional.
+  repeated uint32 hot = 9;
+
+  // Lets the server keep this disk's chunks in a directory between runs
+  // (its --disk-cache-dir), so a later run with the same key reads them
+  // there. Runs with different keys share nothing in the cache, not even
+  // whether both hold the same bytes, so use one key per tenant, or per
+  // disk: up to 256 bytes that name it, such as "tenant-12/home". Empty:
+  // the server keeps nothing of the disk once the run ends. What the
+  // cache returns is checked against the chunk's hash like anything else.
+  string cache_key = 10;
+
+  // Versions in stores of their own that `root` was made from, read-only:
+  // a disk that starts as a copy of another, such as one every tenant's
+  // disk starts from, without that version's objects being copied. An
+  // object a layer's version names is read from that layer's store; every
+  // other object is the disk's own, and so is everything the run stores. A
+  // chunk a layer has is never stored again, so the disk's store holds only
+  // what changed.
+  //
+  // To make such a disk, open the layer's root itself as `root`, with the
+  // layer. Open every later version with the same layers: what it has of
+  // them is nowhere else. An object is read from the first layer whose
+  // version names it, so a layer made from another comes after it. Only
+  // with a root (INVALID_ARGUMENT otherwise); at most 4.
+  repeated DiskLayer layers = 11;
+}
+
+// A version a disk is made from; see Disk.layers.
+message DiskLayer {
+  // The layer's version: a DiskResult.root, 32 bytes.
+  bytes root = 1;
+  // Where the layer's objects are, as Disk.store. One is required. The
+  // server only reads it.
+  oneof store {
+    S3Store s3 = 2;
+    ServerStore server = 3;
+  }
+  // As Disk.cache_key, for the layer's objects. A layer every tenant's
+  // disk is made from can have one key for all of them: what they read of
+  // it is the same.
+  string cache_key = 4;
+}
+
+// S3 credentials for the server to sign its requests with: see Disk.s3.
+//
+// An object's key is `prefix` followed by its hash in lowercase hex. The
+// credentials are all that keeps the server to this disk's part of the
+// bucket, so make them temporary and scope them to the prefix: with AWS,
+// a role assumed with a session policy that allows s3:GetObject and
+// s3:PutObject on arn:aws:s3:::BUCKET/PREFIX* and nothing else (for a
+// layer, s3:GetObject alone). They're sent in plaintext over the gRPC
+// connection, like SecretConfig.value.
+message S3Store {
+  // The service's URL, without a bucket or a path:
+  // "https://s3.eu-west-1.amazonaws.com", "http://minio:9000".
+  string endpoint = 1;
+  // The region requests are signed for, such as "eu-west-1".
+  string region = 2;
+  string bucket = 3;
+  // What comes before an object's hash in its key, such as
+  // "tenant-12/home/". May be empty.
+  string prefix = 4;
+  string access_key_id = 5;
+  string secret_access_key = 6;
+  // For temporary credentials. Empty: none.
+  string session_token = 7;
+  // Put the bucket in the path (ENDPOINT/BUCKET/KEY) rather than the host
+  // name (BUCKET.ENDPOINT/KEY), as stores other than AWS's usually want.
+  bool path_style = 8;
+}
+
+// A directory on the server: see Disk.server. Only on a server started
+// with --disk-store-dir (FAILED_PRECONDITION otherwise).
+message ServerStore {
+  // Which store under that directory: a name of the client's choosing, 1
+  // to 64 of [A-Za-z0-9_-] (INVALID_ARGUMENT otherwise). Disks under one
+  // name share their objects, so give each tenant its own.
+  string name = 1;
+}
+
+// What a run left of one of its disks; see ExecuteResult.disks.
+message DiskResult {
+  // The disk's path, as in ExecuteRequest.disks.
+  string path = 1;
+  // The version to open next time. With `changed`, the one this run left.
+  // Otherwise the request's root, as it was: the run changed nothing, the
+  // disk was read-only, the run suspended, or `error` is set. Empty only
+  // for a new disk that got no version.
+  bytes root = 2;
+  // Whether `root` is a new version, stored in full.
+  bool changed = 3;
+  // Why the disk couldn't be opened, or its changes couldn't be stored:
+  // the store (the disk's or a layer's) refused or failed, or the disk's
+  // filesystem stopped. The run has then failed
+  // (FAILURE_KIND_SANDBOX_ERROR, unless it had failed already), and the
+  // disk is as the request's root has it. Empty otherwise.
+  string error = 4;
+  // The chunks the run read first, at most 128: Disk.hot for the
+  // disk's next run.
+  repeated uint32 hot = 5;
+  DiskStats stats = 6;
+}
+
+// What a run did with a disk, and how full it left it.
+message DiskStats {
+  // Objects the server fetched from the store, and their bytes.
+  uint64 objects_fetched = 1;
+  uint64 bytes_fetched = 2;
+  // Objects the server sent to the store, and their bytes.
+  uint64 objects_stored = 3;
+  uint64 bytes_stored = 4;
+  // Chunks read from the server's cache instead of the store.
+  uint64 cache_hits = 5;
+  // Chunks in the version `root` names: the objects it keeps alive, beside
+  // one for each 1024 of them and the root.
+  uint64 chunks = 6;
+  // Bytes of file data in use, and the bytes of the disk's size that are
+  // still free, as its filesystem counts them. 0 if the filesystem couldn't
+  // say.
+  uint64 used_bytes = 7;
+  uint64 free_bytes = 8;
+  // Files, directories and links in the disk.
+  uint64 entries = 9;
 }
 
 // A directory the client serves to the code; see ExecuteRequest.mounts.
@@ -1180,6 +1400,11 @@ message ExecuteResult {
   // applied, since the server answering GetInfo may not be the one that ran
   // the code. Empty from a server older than capability reporting.
   repeated Capability capabilities = 21;
+
+  // What the run left of each of the request's disks, in the request's
+  // order: the version to open next time. Empty when the run was
+  // cancelled.
+  repeated DiskResult disks = 22;
 }
 
 // Why an execution failed, when success is false.

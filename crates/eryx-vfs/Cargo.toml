@@ -19,11 +19,12 @@ async-trait.workspace = true
 bitflags = "2"
 bytes.workspace = true
 cap-primitives = "4"
+futures.workspace = true
 # /dev/urandom.
 rand.workspace = true
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
@@ -46,9 +47,13 @@ serde = ["dep:serde"]
 denylist = ["serde"]
 
 [dev-dependencies]
+# tests/disk.rs mounts disks: eryx-disk implements `eryx_vfs::disk::Device`.
+eryx-disk.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# tests/disk.rs makes a component of the filesystem guest it builds.
+wit-component.workspace = true
 
 [lints]
 workspace = true

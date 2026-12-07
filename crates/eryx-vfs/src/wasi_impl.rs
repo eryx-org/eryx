@@ -328,6 +328,9 @@ pub fn vfs_error_to_error_code(err: &crate::VfsError) -> types::ErrorCode {
         VfsError::Unsupported(_) => types::ErrorCode::Unsupported,
         // ENOSPC: indistinguishable from a full disk from the guest's side.
         VfsError::QuotaExceeded(_) => types::ErrorCode::InsufficientSpace,
+        // Guest filesystem mounts are the hybrid VFS's alone: this VFS has
+        // none, so their errors never come through here.
+        VfsError::Guest(_) => types::ErrorCode::Io,
     }
 }
 

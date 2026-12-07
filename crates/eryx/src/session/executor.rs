@@ -636,6 +636,11 @@ pub enum VolumeSource {
     /// its own writes over files they share: one lower storage for them all,
     /// and a fresh upper layer per run.
     Storage(eryx_vfs::ArcStorage),
+    /// A filesystem that runs in the sandbox as a guest of its own, kept on
+    /// a disk: the sandbox's descriptors under the mount are routed to the
+    /// guest's, and the host passes paths to it unread; see
+    /// [`eryx_vfs::GuestFsMount`].
+    GuestFs(eryx_vfs::GuestFsMount),
 }
 
 #[cfg(feature = "unstable-vfs")]
@@ -676,6 +681,18 @@ impl VolumeMount {
             source: VolumeSource::Storage(eryx_vfs::ArcStorage::new(storage)),
             guest_path: guest_path.into(),
             read_only: false,
+            max_file_size: None,
+        }
+    }
+
+    /// Create a volume served by a filesystem guest's mount; see
+    /// [`VolumeSource::GuestFs`]. It is read-only if the mount is.
+    #[must_use]
+    pub fn guest_fs(guest_path: impl Into<String>, mount: eryx_vfs::GuestFsMount) -> Self {
+        Self {
+            read_only: mount.read_only(),
+            source: VolumeSource::GuestFs(mount),
+            guest_path: guest_path.into(),
             max_file_size: None,
         }
     }
@@ -1013,6 +1030,21 @@ pub(crate) fn mount_volume(
         VolumeSource::Host(path) => path,
         VolumeSource::Storage(storage) => {
             ctx.add_storage_preopen(&volume.guest_path, storage.clone(), dir_perms, file_perms);
+            return Ok(());
+        }
+        // The mount says whether it is read-only, and enforces it: a
+        // read-only volume over a writable one would be writable, so it is
+        // refused rather than mounted.
+        VolumeSource::GuestFs(mount) => {
+            if volume.read_only && !mount.read_only() {
+                return Err(ErrorKind::WasmEngine(format!(
+                    "Failed to mount volume {}: it is read-only, but its filesystem \
+                     was mounted writable; mount the filesystem read-only",
+                    volume.guest_path
+                ))
+                .into());
+            }
+            ctx.add_guest_fs_preopen(&volume.guest_path, mount.clone());
             return Ok(());
         }
     };

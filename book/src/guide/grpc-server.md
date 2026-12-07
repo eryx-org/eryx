@@ -25,6 +25,8 @@ cargo build --release -p eryx-server --features eryx/embedded,eryx/preinit
 ./target/release/eryx-server
 ```
 
+To serve [disks](#disks), the server also needs their filesystem, a small WebAssembly component built from `crates/eryx-guest-fs`. `mise run build-fs-guest` builds it to `crates/eryx-runtime/disk-fs.wasm`, where the server's build finds and embeds it; a server built without it says so in a build warning, and serves disks only when given the component with `--disk-fs`. The published image has it built in.
+
 Every flag also has an environment variable, so the server is easy to configure in a container:
 
 | Flag | Env var | Default | Description |
@@ -67,6 +69,16 @@ Every flag also has an environment variable, so the server is easy to configure 
 | `--max-mount-dir-entries` | `ERYX_MAX_MOUNT_DIR_ENTRIES` | `10000` | Most entries one directory's listing may have. |
 | `--max-mount-write-bytes` | `ERYX_MAX_MOUNT_WRITE_BYTES` | `67108864` (64 MiB) | Most host memory one execution's changes to its [writable mounts](#writable-mounts) may hold, all together; past it, writes fail with `ENOSPC`. A mount's `max_write_bytes` can lower it for that mount. |
 | `--max-mount-access-entries` | `ERYX_MAX_MOUNT_ACCESS_ENTRIES` | `10000` | Most paths one execution [reports as used](#reporting-what-the-code-used) on its mounts, all together; past it, the report is marked truncated. |
+| `--disk-fs` | `ERYX_DISK_FS` | *(built in)* | The [disk](#disks) filesystem to serve disks with: the component `mise run build-fs-guest` builds. It replaces the one built into the server (the published image has one). A server with neither refuses requests with disks. |
+| `--max-disks` | `ERYX_MAX_DISKS` | `4` | Most [disks](#disks) one request may have; `0` refuses them all. |
+| `--max-disk-bytes` | `ERYX_MAX_DISK_BYTES` | `1099511627776` (1 TiB) | The largest disk a request may make or open: what it can hold, not what it does. A disk also has at most 1,048,576 chunks, whatever their size. |
+| `--disk-default-bytes` | `ERYX_DISK_DEFAULT_BYTES` | `68719476736` (64 GiB) | The size of a new disk whose request names none. |
+| `--max-disk-memory-bytes` | `ERYX_MAX_DISK_MEMORY_BYTES` | `536870912` (512 MiB) | Most host memory the filesystem of one mounted disk may use, on top of the execution's own memory. Its caches hold up to 112 MiB, and a clone of 25,000 files took 71 MiB; one that needs more than it may have stops, and the run's changes to that disk are lost. |
+| `--disk-stage-bytes` | `ERYX_DISK_STAGE_BYTES` | `67108864` (64 MiB) | Most host memory one mounted disk holds of what the code wrote before the oldest of it is stored. |
+| `--disk-timeout-ms` | `ERYX_DISK_TIMEOUT_MS` | `300000` | Longest a request's disks may take to open before its code starts, and to store their changes after it finishes: each on top of the execution timeout. |
+| `--disk-cache-dir` | `ERYX_DISK_CACHE_DIR` | *(none)* | Directory to keep disks' chunks in between runs, for requests that give a `cache_key`. It holds tenants' file data (compressed, not encrypted), kept apart by key, and can be deleted at any time. Without it nothing of a disk stays on the server once its run ends. |
+| `--disk-cache-bytes` | `ERYX_DISK_CACHE_BYTES` | `4294967296` (4 GiB) | Most bytes `--disk-cache-dir` may hold, all disks together; the least recently used chunks go first. |
+| `--disk-store-dir` | `ERYX_DISK_STORE_DIR` | *(none)* | Directory to keep disks themselves in, for requests whose disk has a `server` store. For a server that runs alone; without it such requests are refused. |
 | `--allow-plaintext-secrets` | `ERYX_ALLOW_PLAINTEXT_SECRETS` | *(off)* | Let requests set `network_config.allow_plaintext_secrets`, which sends real secret values over unencrypted connections. Off by default: such requests are rejected with `INVALID_ARGUMENT`, so secrets are only substituted over TLS. See [Plain HTTP](./secrets.md#plain-http). |
 | `--egress-proxy` | `ERYX_EGRESS_PROXY` | *(off)* | Send every request's network through this HTTP proxy (`http://host:port` or `https://host:port`), which decides what it may reach: see [Egress through a proxy](#egress-through-a-proxy). Not with `--shell-command-tunnels`. |
 | `--egress-proxy-ca` | `ERYX_EGRESS_PROXY_CA` | *(none)* | PEM CA certificates to trust for an `https://` `--egress-proxy`, besides the system roots. |
@@ -183,11 +195,11 @@ It is **bidirectional streaming**. A `ClientMessage` is an `ExecuteRequest`, a `
 
 With [mounts](#mounts), the server also sends **`FsRequest`** messages as the code uses them, and the client answers each with an **`FsResponse`** carrying its `op_id`.
 
-If the client disconnects, the server cancels the in-flight execution, including CPU-bound code, and returns the sandbox to the pool promptly instead of waiting for timeouts. A client may instead half-close its side of the stream (e.g. grpc-go's `CloseSend()`) and keep reading: execution then runs to completion, but any callback the script awaits after that fails immediately, since no response can arrive.
+If the client disconnects, the server cancels the in-flight execution, including CPU-bound code, and returns the sandbox to the pool promptly instead of waiting for timeouts. A client may instead half-close its side of the stream (e.g. grpc-go's `CloseSend()`) and keep reading: execution then runs to completion, but any callback the script awaits after that fails immediately, since no response can arrive, and so does anything that needs the client to answer for a mount or sign a disk's URLs.
 
 ### What a server supports
 
-An older server ignores fields it doesn't know without an error, so a client that relies on one checks for it. `GetInfo` returns the server's `version` (for logs) and its `capabilities`: mount access reports (`report_access`), write budgets (`max_write_bytes`), nested listings, header injections, redirect redaction (a credentialed request's redirect elsewhere loses its `Location`), and `working_dir`. A server older than `GetInfo` answers `UNIMPLEMENTED` and supports none of them. `CAPABILITY_EGRESS_PROXY` means it knows `network_config.proxy_authorization` (see [Egress through a proxy](#egress-through-a-proxy)); an older server ignores the field. Every `ExecuteResult` lists the same `capabilities`, from the server that ran the code: behind a load balancer that may not be the one `GetInfo` asked, so check the result before applying a run's changes.
+An older server ignores fields it doesn't know without an error, so a client that relies on one checks for it. `GetInfo` returns the server's `version` (for logs) and its `capabilities`: mount access reports (`report_access`), write budgets (`max_write_bytes`), nested listings, header injections, redirect redaction (a credentialed request's redirect elsewhere loses its `Location`), `working_dir`, and [disks](#disks) (which only a server with a disk filesystem reports). A server older than `GetInfo` answers `UNIMPLEMENTED` and supports none of them. `CAPABILITY_EGRESS_PROXY` means it knows `network_config.proxy_authorization` (see [Egress through a proxy](#egress-through-a-proxy)); an older server ignores the field. Every `ExecuteResult` lists the same `capabilities`, from the server that ran the code: behind a load balancer that may not be the one `GetInfo` asked, so check the result before applying a run's changes.
 
 ## Configuring a request
 
@@ -204,6 +216,7 @@ An older server ignores fields it doesn't know without an error, so a client tha
 | `disable_stdout_scrub` / `disable_stderr_scrub` | Turn off placeholder scrubbing on stdout/stderr (scrubbing is **on** by default when secrets or header injections are present). |
 | `files` | [Supporting files](./vfs.md) written into the sandbox VFS — `FILE_KIND_MODULE` files go on `sys.path`, `FILE_KIND_DATA` files are readable but not importable. |
 | `mounts` | Directories under `/mnt/` that the client serves as the code uses them, read-only unless `writable`. See [Mounts](#mounts). |
+| `disks` | Directories under `/mnt/` whose files outlive the run: kept in an object store as chunks the server never reads, and opened again by the next run. See [Disks](#disks). |
 | `persist_state` / `state_snapshot` | [Session state](./sessions.md): when `persist_state` is true the server snapshots state into `ExecuteResult.state_snapshot`; supplying `state_snapshot` restores it before execution. |
 | `enable_tracing` | Stream `TraceEvent` messages for line/call/return/exception/callback events, and for the shell's child processes (`process_start`/`process_end`, with `pid`, `exit_code`, and `ppid` for a nested child). `context_json` carries a `callback_start`'s arguments and a `process_start`'s `{"args": [...]}`, with secret placeholders replaced by `[REDACTED]`; context counts against the execution's trace budget. |
 | `result_variable` / `scrub_result` | Capture a [result variable](./callbacks.md) (default `result`) into `ExecuteResult.result` as JSON. `scrub_result` opts the result into placeholder scrubbing (off by default — the result is a programmatic side channel). |
@@ -311,6 +324,75 @@ Each path comes once, with its strongest use (`path` is relative to `mount`, as 
 - The server's own lookups don't count: to place the code's writes, copy a file up before a partial write, or check a rename. Nor does what the code reads back from its own writes, or a path after it deleted it: those are in the `FsChange`s.
 - Past `--max-mount-access-entries` paths, all mounts together, `ExecuteResult.fs_accesses_truncated` is set and the report is incomplete: treat everything served to the run as used.
 
+### Disks
+
+A mount is a view of the client's files for one run. A disk is a directory of the code's own, which the next run finds as this one left it: a home for an agent, a checkout that stays cloned. `disks: [{path: "/mnt/work", s3: {...}}]` makes one; the result's `disks[0].root` names what the run left, and `disks: [{path: "/mnt/work", root: <that root>, s3: {...}}]` opens it again.
+
+The server keeps a disk as numbered chunks of bytes (1 MiB by default), each an object in a store, named by the SHA-256 of its bytes. It fetches and stores chunks without reading them. The filesystem that makes files of them runs in the sandbox, as a guest of its own beside the code's, and the code's descriptors on a disk are routed to the filesystem's own, so no path or file name from a disk ever reaches the server: everything the server handles is the client's (a mount path, a root, where the objects are) or a hash it computed itself. A version of a disk is the list of its chunks' hashes, stored as objects too, and its `root` is the 32-byte hash that names that list. [`docs/disks.md`](https://github.com/eryx-org/eryx/blob/main/docs/disks.md) has the design.
+
+A run opens one version and may leave another:
+
+- Files are fetched as the code reads them: opening a disk fetches its list of chunks, not its files. The [working tree of an 85,000-file repository](https://github.com/eryx-org/eryx/blob/main/docs/disks.md#what-was-measured) is some 1,000 objects, and a run that reads three files fetches a handful.
+- What the code changes is stored as new objects. Objects are written once and never changed, so the version the run opened stays whole, and versions share what they have in common.
+- Once the code finishes, the server stores the new version and reports it in `ExecuteResult.disks`, one `DiskResult` for each disk, in the request's order:
+
+| `DiskResult` | Meaning |
+|----------------|---------|
+| `root` | The version to open next time. With `changed`, the one this run left; otherwise the request's own. |
+| `changed` | Whether `root` is a new version. A run that only read, or a `read_only` disk, leaves none. |
+| `error` | Why the disk couldn't be opened, or its changes couldn't be stored. The run has then failed, and the disk is as the request's root has it. |
+| `hot` | The chunks the run read first. Pass them as `Disk.hot` next time, and that run fetches them together as it opens the disk instead of one after another. |
+| `stats` | Objects and bytes fetched and stored, chunks read from the server's cache, and how full the disk is (`used_bytes`, `free_bytes`, `entries`). |
+
+Which root is a disk's current one is the client's to record. Two runs that open the same root each leave a version of their own and neither sees the other's changes, so keep a run's root only if the disk's current root is still the one you sent it (a compare-and-swap on the row that holds it).
+
+- Changes are stored for a failed run too, as far as its code got, so check `ExecuteResult.success` before keeping a root. They're dropped when the run is cancelled or [suspends](#suspension): a resumed run starts again from the root it is given.
+- If a disk can't be opened (the store refuses, the root isn't one), the run fails before its code starts, with `FAILURE_KIND_SANDBOX_ERROR`. If its changes can't be stored, the run fails after: `success` is false even if the code worked, since its files are gone.
+- A disk's path follows the rules of a mount's: under a [`--mount-root`](#running-the-server), and not at, inside or around a mount or another disk.
+- A new disk (no `root`) has `size_bytes` of room, 64 GiB by default: the most it can ever hold. It can't be resized, and room it doesn't use costs nothing, so leave plenty. `chunk_bytes` sets its chunk size (64 KiB to 4 MiB, 1 MiB by default); a disk has at most 1,048,576 chunks.
+- Each disk is stored on its own. With several in a request, one can fail while another has a new root: the run has failed, and which roots to keep is the client's call.
+- A mounted disk costs the server memory beside the code's own: its filesystem (at most `--max-disk-memory-bytes`), up to `--disk-stage-bytes` of what the code wrote and hasn't been stored yet, and up to 32 chunks each on their way from and to the store.
+- Files, directories, renames, appends, truncation, sparse files, modification times, and symbolic and hard links work as in a local filesystem, for the code and for the shell's commands: `git clone`, `grep -r`, a build and a `pnpm install` with pnpm's defaults all run in one. The server resolves no path on a disk. A hard link can't lead from one disk to another or out of a disk (`EXDEV`), a symbolic link to an absolute path outside the disk can't be made (`EPERM`), and a disk's absolute links lead where they did wherever it is mounted next.
+- Like mounts, disks work for every language, aren't saved with `persist_state`, and aren't recorded in a [callback journal](#callback-replay).
+- With a `cache_key`, a server started with `--disk-cache-dir` keeps the disk's chunks in that directory, and a later run with the same key reads them there. Runs with different keys share nothing in the cache, so use one per tenant or per disk. Without a key, or without the directory, every run fetches what it reads from the store.
+
+A disk's objects are in one of two places, set by the `store` each `Disk` names.
+
+#### S3 credentials
+
+With `s3`, the client sends credentials (`endpoint`, `region`, `bucket`, `prefix`, `access_key_id`, `secret_access_key`, an optional `session_token`, and `path_style` for stores other than AWS's), and the server signs its own requests: nothing is asked of the client during the run. An object's key is `prefix` followed by its hash in hex. There is no presigned URL for a prefix, only for one object, so credentials are how a part of a bucket is handed over.
+
+The credentials are then all that keeps the server to the disk's part of the bucket, so make them temporary and scope them to the prefix. With AWS, assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else. Credentials minted for a tenant can serve each of its runs while they last. They travel in the request like [secrets](./secrets.md) do, in plaintext unless the connection has [TLS](#transport-security-tls--mtls).
+
+#### Layers
+
+A disk can be made from a version kept elsewhere: a `layer`, with its own `root`, `store` and `cache_key`. What the layer's version names is read from the layer's store; every other object is the disk's own, and everything a run stores goes to the disk's store. A chunk the layer has is never stored again. This is how many disks start from one prepared version (an installed toolchain, a checkout) without each copying it:
+
+```text
+disks: [{
+  path: "/mnt/work",
+  root: <the layer's root>,                  # the first run opens the layer's version itself
+  s3: {prefix: "tenants/12/work/", ...},     # where this disk's own objects go
+  cache_key: "tenants/12/work",
+  layers: [{root: <the layer's root>, s3: {prefix: "shared/", ...}, cache_key: "shared"}],
+}]
+```
+
+The result's `root` is a version of the disk's own, which holds only what changed; open it next time with the same `layers`. A version made from a layer needs it: opened without it, what the version has of the layer is missing, and reading it fails as a store that lost it does.
+
+- A layer is only read. Its credentials need `s3:GetObject` and nothing more.
+- Its `cache_key` keeps its chunks in the server's cache apart from the disk's. Disks of many tenants made from one layer can share one key for it: what they read of it is the same, and what each of them writes is under its own key.
+- A disk can have up to four layers. An object is read from the first one whose version names it, so a layer that was itself made from another comes after it.
+- A new disk (no `root`) can't have layers: open the layer's own root, as above.
+
+#### A store on the server
+
+With `server: {name: "alice"}`, the objects are files in a directory of the server's own, `--disk-store-dir`, one subdirectory for each name (1 to 64 of `[A-Za-z0-9_-]`). It needs no object store, which suits a server that runs alone or in development; a server without the flag refuses it. Disks under one name share their objects, so give each tenant its own.
+
+#### Deleting what no version needs
+
+Nothing deletes objects: a version a client no longer keeps, and what a run stored and didn't keep, stay in the store. To collect them, mark every object of the versions being kept and delete the rest of the disk's prefix, leaving anything newer than a run in flight could be. A version's objects are its root, the pages its root lists, and the chunks they list; the format is short and fixed, and in [`docs/disks.md`](https://github.com/eryx-org/eryx/blob/main/docs/disks.md#manifests).
+
 ## Reading the result
 
 `ExecuteResult` is the final message. Its key fields:
@@ -329,6 +411,7 @@ Each path comes once, with its strongest use (`path` is relative to `mount`, as 
 | `callback_journal` | The recorded replay journal, when the request opted in. |
 | `suspended` / `suspended_callback` | Set when a callback [suspended](#suspension) execution. |
 | `output_truncated` | Set when output was dropped: stdout plus stderr went past the [output cap](#output-cap). |
+| `disks` | What the run left of each of the request's [disks](#disks): the `root` to open next time, whether it is a new version (`changed`), and an `error` if its changes couldn't be stored. |
 
 ### Output cap
 
@@ -476,6 +559,18 @@ Such a server takes no other network policy: a request's `network_config` may se
   | `eryx_mount_limit_hits_total` | counter | `limit`: `ops`, `transfer_bytes`, `cache_bytes`, `listing_bytes`, `dir_entries`, `write_bytes` | Operations refused at a [`--max-mount*` limit](#running-the-server). `listing_bytes` and `dir_entries` count a whole answer that's over the limit: if a nested listing in it is what overflowed, that is also counted as a rejected nested listing, by its own reason. |
   | `eryx_mount_accesses_reported` | histogram | | Paths each run [reported as used](#reporting-what-the-code-used), for requests with `report_access`. |
   | `eryx_mount_access_reports_truncated_total` | counter | | Access reports cut short by `--max-mount-access-entries`. |
+  For [disks](#disks):
+
+  | Metric | Type | Labels | What |
+  |--------|------|--------|------|
+  | `eryx_disk_opens_total` | counter | `store`: `s3`, `server`; `result`: `ok`, `error` | Disks opened before a run's code started, and those that couldn't be. |
+  | `eryx_disk_open_duration_seconds` | histogram | | How long a request's disks took to open and mount, all together. |
+  | `eryx_disk_store_duration_seconds` | histogram | | How long a request's disks took to store their changes after the code finished. |
+  | `eryx_disk_store_failures_total` | counter | `store` | Disks whose changes couldn't be stored, which fails their run. |
+  | `eryx_disk_objects_total` | counter | `store`; `op`: `get`, `put` | Objects fetched from and sent to disks' stores. |
+  | `eryx_disk_object_bytes_total` | counter | `store`; `op`: `get`, `put` | Their bytes. |
+  | `eryx_disk_cache_hits_total` | counter | | Chunks read from `--disk-cache-dir` instead of a store. |
+  | `eryx_disk_fs_memory_bytes` | histogram | | The most memory a mounted disk's filesystem had, which `--max-disk-memory-bytes` limits. |
 - **Tracing** — the server reads the W3C `traceparent`/`tracestate` headers from incoming gRPC metadata, so its spans become children of the caller's trace. When a callback is dispatched, `CallbackRequest.trace_context` carries a `traceparent` so the client can link its callback-handling spans back to the server-side span. An `execute` span whose execution fails (anything but success or suspension) has error status, with the `failure_kind` as its description. Each `FsRequest` has a server-side `fs_request` span (with its `op`, and the failure as `error`; error status if the request itself failed rather than the client answering, e.g., not found), and its `trace_context` carries that span's `traceparent` the same way.
 
 ## Next Steps

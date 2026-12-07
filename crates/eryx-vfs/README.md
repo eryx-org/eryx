@@ -121,6 +121,45 @@ let overlay = OverlayStorage::new("/cache", Arc::clone(&lower), upper)?;
 `OverlayStorage::changes` lists what the overlay did (removals, new
 directories, written files), in an order that can be applied elsewhere.
 
+## A Filesystem That Runs in the Sandbox
+
+Every storage above keeps a sandbox's files on the host, by path. A
+`GuestFsMount` keeps none: the filesystem is a WebAssembly guest of its own
+that exports `wasi:filesystem`, which the mount runs under Wasmtime with a
+memory limit and a time limit. The hybrid VFS routes the sandbox's
+descriptors on the mount to the guest's, and passes each call's path on
+unread: what a path means, links included, is decided inside the sandbox.
+
+The guest is offered its disk, the time and `wasi:io`, and nothing else. Its
+disk is any `eryx_disk::Device`: numbered chunks of bytes, which the host
+stores (in an object store, with `eryx_disk::Disk`) and never reads.
+
+```rust
+use eryx_disk::{DirObjects, Disk, DiskOptions, Geometry};
+use eryx_vfs::{GuestFs, GuestFsMount, GuestFsOptions};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+// Once: the filesystem guest (crates/eryx-guest-fs, `mise run build-fs-guest`)
+let fs = GuestFs::new(&std::fs::read("disk-fs.wasm")?)?;
+// Per run: a disk, and the guest's filesystem on it
+let objects = Arc::new(DirObjects::new("/var/lib/disks/tenant-1")?);
+let geometry = Geometry { chunk_max: (1 << 20) + 1, chunk_count: 65536 };
+let disk = Arc::new(Mutex::new(Disk::create(objects, geometry, DiskOptions::default())));
+let options = GuestFsOptions { format: true, ..Default::default() };
+let mount = GuestFsMount::mount(&fs, disk.clone(), options).await?;
+// eryx::VolumeMount::guest_fs("/workspace", mount.clone()), or
+// HybridVfsCtx::add_guest_fs_preopen("/workspace", mount.clone())
+
+// After the run: what it left is the disk's next version
+mount.unmount().await?.synced?;
+drop(mount);
+let disk = Arc::into_inner(disk).expect("the mount let go of it").into_inner();
+let root = disk.finish().await?.root;
+```
+
+See [`docs/disks.md`](https://github.com/eryx-org/eryx/blob/main/docs/disks.md).
+
 ## Testing
 
 ```bash

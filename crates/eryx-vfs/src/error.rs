@@ -95,4 +95,9 @@ pub enum VfsError {
     /// (`OSError` in Python), the same as a full disk.
     #[error("filesystem full: {0}")]
     QuotaExceeded(String),
+
+    /// What a filesystem guest answered: its own WASI error code, passed to
+    /// the sandbox as it is.
+    #[error("filesystem guest: {0:?}")]
+    Guest(crate::hybrid_bindings::types::ErrorCode),
 }
