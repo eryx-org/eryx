@@ -889,6 +889,13 @@ async fn connect(
     port: u16,
 ) -> Result<(), ProxyError> {
     let policy = &shared.policy;
+    // The egress proxy only takes requests it can read.
+    if shared.allow_tunnels && policy.is_proxied() {
+        count::deny(Denial::TunnelRefused);
+        return Err(ProxyError::Refused(
+            "blind tunnels can't go through the egress proxy".into(),
+        ));
+    }
     let upstream = policy.connect(host, port, shared.connect_timeout).await?;
 
     if shared.allow_tunnels {
@@ -1003,7 +1010,7 @@ where
         // A write that fails may have sent some of it, so only a request
         // refused before anything was written is refunded.
         match framer.frame(&first) {
-            Ok(out) => up_w.write_all(&out).await?,
+            Ok(out) => send(&mut up_w, &out).await?,
             Err(e) => {
                 shared.refund_sent(first.len());
                 return Err(e.into());
@@ -1034,7 +1041,7 @@ where
                 }
                 match framer.frame(&buf[..n]) {
                     // Not refunded if it fails: some of it may have gone.
-                    Ok(out) => up_w.write_all(&out).await?,
+                    Ok(out) => send(&mut up_w, &out).await?,
                     Err(e) => {
                         shared.refund_sent(n);
                         if let Some(response) = ProxyError::from(e).response(&shared.policy) {
@@ -1052,7 +1059,7 @@ where
                     return Ok(());
                 }
                 let granted = shared.take_received(data.len());
-                child_w.write_all(&data[..granted]).await?;
+                send(&mut child_w, &data[..granted]).await?;
                 if granted < data.len() {
                     let _ = child_w.shutdown().await;
                     return Err(limit_spent());
@@ -1060,6 +1067,16 @@ where
             }
         }
     }
+}
+
+/// Write all of `data` to one side of a relayed connection, and flush it.
+/// A TLS stream (the child's, or an upstream's) takes what it's given into
+/// rustls's buffer and writes what the socket will take: the rest goes only
+/// when it's written to or flushed again, which nothing does while the
+/// relay waits for the other side to answer.
+async fn send<W: AsyncWrite + Unpin>(side: &mut W, data: &[u8]) -> std::io::Result<()> {
+    side.write_all(data).await?;
+    side.flush().await
 }
 
 /// A connection ended mid-stream by its spent byte limit, counted.
@@ -2888,5 +2905,108 @@ mod tests {
         let mut rest = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut rest)).await;
         assert_eq!(received(&seen), "");
+    }
+
+    /// Read from `stream` until it holds a header block and `len` bytes of
+    /// body after it.
+    async fn read_message<S: AsyncRead + Unpin>(stream: &mut S, len: usize) -> Vec<u8> {
+        let mut message = Vec::new();
+        let mut buf = [0u8; 4096];
+        while find_header_end(&message).is_none_or(|end| message.len() < end + len) {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "ended after {} bytes", message.len());
+            message.extend_from_slice(&buf[..n]);
+        }
+        message
+    }
+
+    /// A request and its response get through whole over TLS streams that
+    /// can't take them at once: the child's, which the proxy terminates,
+    /// and the upstream's (an `https://` egress proxy's, say). rustls takes
+    /// what it's given into its buffer and writes what the socket will, and
+    /// the rest goes only when the stream is written to or flushed again,
+    /// which nothing does while the proxy waits for the other side to
+    /// answer (both keep their connections open). Pipes this small fill on
+    /// the first write.
+    #[tokio::test]
+    async fn backed_up_tls_streams_get_everything() {
+        const LEN: usize = 48 * 1024;
+        let cert = rcgen::generate_simple_self_signed(vec!["api.test".into()]).unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+        let acceptor = TlsAcceptor::from(Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.cert.der().clone()], key)
+                .unwrap(),
+        ));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let connector = TlsConnector::from(Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ));
+        let name = || ServerName::try_from("api.test").unwrap();
+        let (child, child_end) = tokio::io::duplex(1024);
+        let (upstream_end, upstream) = tokio::io::duplex(1024);
+        let (child, child_end, upstream_end, upstream) = tokio::join!(
+            connector.connect(name(), child),
+            acceptor.accept(child_end),
+            connector.connect(name(), upstream_end),
+            acceptor.accept(upstream),
+        );
+        let (mut child, mut upstream) = (child.unwrap(), upstream.unwrap());
+
+        let child = tokio::spawn(async move {
+            let head =
+                format!("POST /up HTTP/1.1\r\nHost: api.test\r\nContent-Length: {LEN}\r\n\r\n");
+            child.write_all(head.as_bytes()).await.unwrap();
+            child.write_all(&[b'q'; LEN]).await.unwrap();
+            child.flush().await.unwrap();
+            (read_message(&mut child, LEN).await, child)
+        });
+        let upstream = tokio::spawn(async move {
+            let request = read_message(&mut upstream, LEN).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n");
+            upstream.write_all(head.as_bytes()).await.unwrap();
+            upstream.write_all(&[b'r'; LEN]).await.unwrap();
+            upstream.flush().await.unwrap();
+            (request, upstream)
+        });
+
+        let policy = Arc::new(NetPolicy::new(NetConfig::default(), HashMap::new()).unwrap());
+        let framer = policy
+            .request_framer("api.test", 443, true)
+            .http_only("api.test");
+        let shared = Shared {
+            connect_timeout: policy.connect_timeout(),
+            io_timeout: policy.io_timeout(),
+            policy,
+            ca: Ca::new().unwrap(),
+            allow_tunnels: false,
+            budgets: vec![NetBudget::new(0, None)],
+            credentials: Vec::new(),
+            proxy_auth: None,
+        };
+        let pumped = pump(
+            &shared,
+            child_end.unwrap(),
+            upstream_end.unwrap(),
+            framer,
+            Vec::new(),
+        );
+        let ((response, _child), (request, _upstream)) = tokio::select! {
+            (child, upstream) = async { tokio::join!(child, upstream) } => {
+                (child.unwrap(), upstream.unwrap())
+            }
+            pumped = pumped => panic!("the proxy stopped first: {pumped:?}"),
+            () = tokio::time::sleep(Duration::from_secs(10)) => {
+                panic!("the request or its response stalled")
+            }
+        };
+        assert!(request.starts_with(b"POST /up HTTP/1.1\r\n"));
+        assert!(request.ends_with(&[b'q'; LEN]));
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(response.ends_with(&[b'r'; LEN]));
     }
 }

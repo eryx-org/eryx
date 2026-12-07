@@ -59,10 +59,13 @@ enum Capability {
   CAPABILITY_REDIRECT_REDACTION = 5;
   // ExecuteRequest.working_dir.
   CAPABILITY_WORKING_DIR = 6;
+  // NetworkConfig.proxy_authorization, and a server started with
+  // --egress-proxy sending every request's network through that proxy.
+  CAPABILITY_EGRESS_PROXY = 7;
   // ExecuteRequest.disks. A server that has the capability but was
   // started without a disk filesystem doesn't report it, and refuses a
   // request with disks (FAILED_PRECONDITION) rather than ignore them.
-  CAPABILITY_DISKS = 7;
+  CAPABILITY_DISKS = 8;
 }
 
 // Messages sent from the client (Go worker) to the server (Eryx).
@@ -962,6 +965,31 @@ message NetworkConfig {
   // sees and can't set: see HeaderInjection. A ChildNetwork's narrow config
   // can't set them (INVALID_ARGUMENT).
   repeated HeaderInjection header_injections = 13;
+  // The Proxy-Authorization the server's egress proxy gets with every one of
+  // this request's requests, e.g. "Bearer" and a token the proxy accepts.
+  // Never shown to the code or logged; the proxy's responses reach the code
+  // as it sends them, so it has to consume this rather than pass it on.
+  //
+  // A server started with --egress-proxy sends every request's network
+  // through that proxy, whether this is set or not (a proxy that wants it
+  // then refuses what's sent without): the code's TLS ends on the server,
+  // which sends each of its HTTP/1.1 requests, and its shell commands', to
+  // the proxy in absolute-form ("GET https://api.example.com/path
+  // HTTP/1.1") instead of to the host, and the proxy decides what it may
+  // reach. Hosts aren't resolved or checked on the server, and nothing but
+  // HTTP/1.1 requests for the host connected to goes out (no other
+  // protocols, HTTP/2, CONNECT or Upgrade, and no TRACE, which the proxy
+  // may answer with this header echoed). So such a server takes only
+  // max_connections, connect_timeout_ms, io_timeout_ms, child_network
+  // (MODE_NONE or MODE_INHERIT) and this: any other field, a request's
+  // secrets, and a command's narrowed network are INVALID_ARGUMENT, since
+  // the proxy is the policy (it substitutes its own secrets). The proxy's
+  // responses, its refusals included, reach the code as the host's.
+  //
+  // Setting it on a server without --egress-proxy is INVALID_ARGUMENT. A
+  // server older than CAPABILITY_EGRESS_PROXY ignores it, and with no hosts
+  // allowed lets nothing out.
+  string proxy_authorization = 14;
 }
 
 // Headers the host adds to every request one of `http_rules` matches: the guest's own (Python's sockets and HTTP clients,

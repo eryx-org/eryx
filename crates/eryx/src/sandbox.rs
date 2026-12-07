@@ -540,7 +540,8 @@ impl Sandbox {
         }
         execute_builder = execute_builder
             .with_max_child_host_bytes(self.resource_limits.max_child_host_bytes)
-            .with_max_child_memory_bytes(self.resource_limits.max_child_memory_bytes);
+            .with_max_child_memory_bytes(self.resource_limits.max_child_memory_bytes)
+            .with_max_child_spawn_wait(self.resource_limits.max_child_spawn_wait);
 
         // Add memory limit if configured
         if let Some(limit) = self.resource_limits.max_memory_bytes {
@@ -4331,6 +4332,21 @@ pub struct ResourceLimits {
     /// coreutils command, 17 MiB for `python3`. Only applies to shell
     /// sandboxes with commands. `None` uses the default of 256 MiB.
     pub max_child_memory_bytes: Option<u64>,
+    /// How long a command the shell starts may wait for room before it's
+    /// refused: for one of the 64 places for running commands, or for
+    /// [`max_child_memory_bytes`](Self::max_child_memory_bytes) to fit its
+    /// initial memory.
+    ///
+    /// Commands started in the background (`&`, `xargs -P`) beyond either
+    /// limit then wait for others to finish, rather than failing at once. A
+    /// running command that asks for more memory never waits, it fails as
+    /// before. At most 256 commands wait at once per execution for a place or
+    /// their instance metadata (besides the running ones waiting for their
+    /// initial memory); past that a command is refused at once. Only the
+    /// shell's own commands wait, not those a command or nested shell starts. Only applies to shell sandboxes with
+    /// commands. `None` uses the default of 30 seconds, and zero refuses at
+    /// once, as before this limit.
+    pub max_child_spawn_wait: Option<Duration>,
 }
 
 impl Default for ResourceLimits {
@@ -4346,6 +4362,7 @@ impl Default for ResourceLimits {
             max_open_host_files: None,    // eryx-vfs default (256)
             max_child_host_bytes: None,   // 64 MiB
             max_child_memory_bytes: None, // 256 MiB
+            max_child_spawn_wait: None,   // 30 seconds
         }
     }
 }
@@ -4379,6 +4396,7 @@ impl ResourceLimits {
             max_open_host_files: None,
             max_child_host_bytes: None,
             max_child_memory_bytes: None,
+            max_child_spawn_wait: None,
         }
     }
 
@@ -4477,6 +4495,16 @@ impl ResourceLimits {
     #[must_use]
     pub fn with_max_child_memory_bytes(mut self, bytes: impl Into<Option<u64>>) -> Self {
         self.max_child_memory_bytes = bytes.into();
+        self
+    }
+
+    /// Set how long a command may wait for room before it's refused.
+    ///
+    /// Pass `None` to use the default of 30 seconds, or zero to refuse at
+    /// once; see [`max_child_spawn_wait`](Self::max_child_spawn_wait).
+    #[must_use]
+    pub fn with_max_child_spawn_wait(mut self, wait: impl Into<Option<Duration>>) -> Self {
+        self.max_child_spawn_wait = wait.into();
         self
     }
 }

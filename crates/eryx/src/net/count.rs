@@ -9,7 +9,9 @@
 use super::{TcpError, TlsError};
 
 /// Connections dialled, by `transport` (`tcp`, or `tls` for a handshake
-/// that completed on one).
+/// that completed on one). Through an egress proxy, each `tcp` one is to
+/// the proxy, and the code's TLS upgrades aren't handshakes, so aren't
+/// counted.
 const CONNECTIONS_TOTAL: &str = "eryx_net_connections_total";
 /// Dials and handshakes that failed, by `reason`.
 const CONNECT_FAILURES_TOTAL: &str = "eryx_net_connect_failures_total";
@@ -63,11 +65,15 @@ pub(crate) enum Denial {
     HttpRuleDenied,
     /// A secret's placeholder where that secret isn't allowed.
     SecretDenied,
-    /// A `CONNECT` or `Upgrade` where they can't be checked or would carry
-    /// a credential.
+    /// A `CONNECT` or `Upgrade` where they can't be checked, would carry a
+    /// credential or would go through an egress proxy, or a TLS upgrade
+    /// through one after a request.
     UpgradeRefused,
+    /// A `TRACE` through an egress proxy, which may answer it with the
+    /// request as it got it, `Proxy-Authorization` included.
+    TraceRefused,
     /// The child proxy refused a `CONNECT` tunnel: its host has HTTP rules
-    /// or a credential.
+    /// or a credential, or the network goes through an egress proxy.
     TunnelRefused,
     /// A credential that's only sent over TLS, on plain HTTP.
     CredentialNeedsTls,
@@ -78,7 +84,7 @@ pub(crate) enum Denial {
 }
 
 impl Denial {
-    const ALL: [Denial; 14] = [
+    const ALL: [Denial; 15] = [
         Denial::HostBlocked,
         Denial::HostNotAllowed,
         Denial::BlockedNetwork,
@@ -89,6 +95,7 @@ impl Denial {
         Denial::HttpRuleDenied,
         Denial::SecretDenied,
         Denial::UpgradeRefused,
+        Denial::TraceRefused,
         Denial::TunnelRefused,
         Denial::CredentialNeedsTls,
         Denial::ConnectionLimit,
@@ -107,6 +114,7 @@ impl Denial {
             Denial::HttpRuleDenied => "http_rule_denied",
             Denial::SecretDenied => "secret_denied",
             Denial::UpgradeRefused => "upgrade_refused",
+            Denial::TraceRefused => "trace_refused",
             Denial::TunnelRefused => "tunnel_refused",
             Denial::CredentialNeedsTls => "credential_needs_tls",
             Denial::ConnectionLimit => "connection_limit",
