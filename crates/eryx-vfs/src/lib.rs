@@ -35,6 +35,7 @@
 #![deny(unsafe_code)]
 
 mod bindings;
+pub mod disk;
 mod error;
 mod file_io;
 mod fork_local;

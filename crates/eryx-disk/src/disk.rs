@@ -1025,7 +1025,7 @@ impl Device for Disk {
         if self.read_only {
             return Err(DeviceError::ReadOnly);
         }
-        let range = self.geometry.range(first, count)?;
+        let range = crate::device::range(&self.geometry, first, count)?;
         self.stats.discards += u64::from(count);
         self.call(|| format!("discard {first} {count}"));
         for index in range {

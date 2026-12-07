@@ -39,7 +39,9 @@ eryx = { path = "crates/eryx", version = "^0.17.0" }
 eryx-macros = { path = "crates/eryx-macros", version = "^0.17.0" }
 eryx-runtime = { path = "crates/eryx-runtime", version = "^0.17.0" } #unified
 eryx-vfs = { path = "crates/eryx-vfs", version = "^0.14.7" } #unified
-eryx-disk = { path = "crates/eryx-disk", version = "^0.17.0", default-features = false }
+# No version: eryx-disk isn't published, so nothing published may depend on
+# it (a path-only dev-dependency is dropped when a crate is packaged).
+eryx-disk = { path = "crates/eryx-disk", default-features = false }
 flate2 = "1.0"
 futures = "0.3"
 hex = "0.4"

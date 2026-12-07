@@ -28,6 +28,12 @@ git_release_enable = true
 name = "eryx-diskfs"
 release = false
 
+# Not published while disks are experimental (`publish = false`): only
+# eryx-server, which isn't published either, uses it.
+[[package]]
+name = "eryx-disk"
+release = false
+
 [changelog]
 body = """
 

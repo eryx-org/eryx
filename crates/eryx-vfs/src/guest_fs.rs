@@ -19,7 +19,7 @@
 //!                                      |  stored under their hash     |
 //! ```
 //!
-//! The disk stays the host's ([`eryx_disk::Disk`]): the guest names chunks
+//! The disk stays the host's (`eryx_disk::Disk`): the guest names chunks
 //! by their index and the host decides which object each is, so a guest can
 //! only ever reach the chunks of the version it was given and what it wrote,
 //! and the root of what a run leaves is computed here, from what was stored.
@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::disk::{Device, DeviceError};
 use bytes::{Bytes, BytesMut};
-use eryx_disk::{Device, DeviceError};
 use futures::future::{BoxFuture, FutureExt as _};
 use tokio::sync::Mutex;
 use wasmtime::component::{Component, HasData, HasSelf, Linker, ResourceAny, ResourceTable};
@@ -402,7 +402,7 @@ impl GuestFsMount {
     /// Start `fs` on `device` and mount the filesystem it holds. Whoever
     /// mounts keeps their own handle on `device`, and has it to themselves
     /// again once the mount has ended ([`unmount`](Self::unmount) or
-    /// [`abandon`](Self::abandon)): with [`eryx_disk::Disk`], that is when
+    /// [`abandon`](Self::abandon)): with `eryx_disk::Disk`, that is when
     /// the run's version is made from what was stored.
     ///
     /// Must be called within a Tokio runtime: an operation whose caller goes

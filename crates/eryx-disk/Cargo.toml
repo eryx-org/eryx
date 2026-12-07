@@ -8,6 +8,10 @@ repository.workspace = true
 authors.workspace = true
 description = "Disks for the eryx sandbox: numbered arrays of opaque chunks kept in an object store"
 readme = "README.md"
+# Not on crates.io while disks are experimental: only eryx-server, which
+# isn't published either, uses it. The device trait it implements is
+# eryx-vfs's, so nothing published depends on this crate.
+publish = false
 
 [features]
 default = ["http"]
@@ -37,6 +41,9 @@ aws-credential-types = { workspace = true, optional = true }
 aws-sigv4 = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytes.workspace = true
+# The device trait a disk implements, which eryx-vfs's router serves to the
+# filesystem guest.
+eryx-vfs.workspace = true
 futures.workspace = true
 hex.workspace = true
 http = { workspace = true, optional = true }

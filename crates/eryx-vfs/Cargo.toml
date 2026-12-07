@@ -19,8 +19,6 @@ async-trait.workspace = true
 bitflags = "2"
 bytes.workspace = true
 cap-primitives = "4"
-# A disk's device: what a filesystem guest is kept on.
-eryx-disk.workspace = true
 futures.workspace = true
 # /dev/urandom.
 rand.workspace = true
@@ -49,6 +47,8 @@ serde = ["dep:serde"]
 denylist = ["serde"]
 
 [dev-dependencies]
+# tests/disk.rs mounts disks: eryx-disk implements `eryx_vfs::disk::Device`.
+eryx-disk.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

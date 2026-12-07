@@ -1,72 +1,20 @@
-//! The storage interface a sandbox gets.
+//! The storage interface a sandbox gets: [`Device`], whose trait is
+//! eryx-vfs's (the router that serves it to the guest), and a device in memory.
 
 use bytes::Bytes;
 
-/// Most bytes one chunk may hold, and how many chunks the disk has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Geometry {
-    /// Most bytes one chunk may hold.
-    pub chunk_max: u32,
-    /// Chunks in the disk: indexes run from 0 to one less.
-    pub chunk_count: u32,
-}
+pub use eryx_vfs::disk::{Device, DeviceError, Geometry};
 
-impl Geometry {
-    /// `first..first + count` as indexes, if they are all in the disk.
-    pub(crate) fn range(
-        &self,
-        first: u32,
-        count: u32,
-    ) -> Result<std::ops::Range<u32>, DeviceError> {
-        match first.checked_add(count) {
-            Some(end) if end <= self.chunk_count => Ok(first..end),
-            _ => Err(DeviceError::OutOfRange),
-        }
+/// `first..first + count` as indexes, if they are all in the disk.
+pub(crate) fn range(
+    geometry: &Geometry,
+    first: u32,
+    count: u32,
+) -> Result<std::ops::Range<u32>, DeviceError> {
+    match first.checked_add(count) {
+        Some(end) if end <= geometry.chunk_count => Ok(first..end),
+        _ => Err(DeviceError::OutOfRange),
     }
-}
-
-/// Why a device refused a call. Carries nothing of what was stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum DeviceError {
-    /// The index is not in the disk.
-    #[error("chunk index out of range")]
-    OutOfRange,
-    /// More bytes than a chunk may hold.
-    #[error("chunk too large")]
-    TooLarge,
-    /// The device was attached read-only.
-    #[error("the disk is read-only")]
-    ReadOnly,
-    /// The disk may not hold more.
-    #[error("no space left in the disk")]
-    NoSpace,
-    /// The storage behind the device failed.
-    #[error("the disk's storage failed")]
-    Failed,
-}
-
-/// A numbered array of opaque chunks: what a filesystem in the sandbox stores
-/// its data in.
-///
-/// Everything a sandbox can influence here is an index, a count or bytes.
-/// Implementations check the first two against the [`Geometry`] and never
-/// look inside the third.
-#[async_trait::async_trait]
-pub trait Device: Send {
-    /// Most bytes a chunk may hold, and how many chunks there are.
-    fn geometry(&self) -> Geometry;
-
-    /// The chunk at `index`; `None` if it was never written or was discarded.
-    async fn get(&mut self, index: u32) -> Result<Option<Bytes>, DeviceError>;
-
-    /// Replace the chunk at `index`. Storing no bytes discards the chunk.
-    async fn put(&mut self, index: u32, data: Bytes) -> Result<(), DeviceError>;
-
-    /// The sandbox uses nothing in chunks `first..first + count` any more.
-    async fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError>;
-
-    /// The chunks written so far are a consistent state.
-    async fn flush(&mut self) -> Result<(), DeviceError>;
 }
 
 /// A device kept in memory, for tests and scratch space. Never stored
@@ -133,7 +81,7 @@ impl Device for MemoryDevice {
         if self.read_only {
             return Err(DeviceError::ReadOnly);
         }
-        for index in self.geometry.range(first, count)? {
+        for index in range(&self.geometry, first, count)? {
             self.chunks[index as usize] = None;
         }
         Ok(())
