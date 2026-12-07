@@ -88,8 +88,8 @@ walkdir = "2.5"
 # Browser WASM bindings. Exact pin: must match the mise `cargo:wasm-bindgen-cli`
 # version, and lets Renovate move the =-pinned js-sys/web-sys family with it.
 wasm-bindgen = "=0.2.130"
-wasm-encoder = "0.263"
-wasmparser = "0.263"
+wasm-encoder = "0.264"
+wasmparser = "0.264"
 # wasmtime v40+ required for the async component model.
 # 44.0.2 patches GHSA-2r75-cxrj-cmph (WASI path_open TRUNCATE bypasses FilePerms::WRITE).
 # wasmtime's defaults minus `cache` (its on-disk compilation cache, which eryx
@@ -130,18 +130,18 @@ wasmtime-wasi-io = "51.0.0"
 # alone leaves a second wasmtime-environ in the tree, sizing with the old
 # layout; process.rs's instance_metadata_estimates_match_wasmtime test, which
 # checks the estimate against wasmtime's own figure, is what catches that.
-wasmtime-environ = "=51.0.0"
+wasmtime-environ = "=51.0.1"
 wasmtime-wizer = { version = "51.0.0", features = ["component-model", "wasmtime"] }
 wat = "1"
 webpki-roots = "1.0.11" # TLS trust roots (>=1.0.11 drops all compromised eMudhra CAs)
-wit-component = "0.263"
+wit-component = "0.264"
 # The wit-component and wit-parser wasmtime itself builds with (its
 # wasmparser/wasm-encoder), so components they encode are ones wasmtime
 # parses: eryx adapts WASI preview 1 modules with wit-component (#993), and
 # its tests probe the child linker with both. Bump with wasmtime.
 wit-component-wasmtime = { package = "wit-component", version = "=0.263.0" }
 wit-parser-wasmtime = { package = "wit-parser", version = "=0.263.0" }
-wit-dylib = "0.263"
+wit-dylib = "0.264"
 # wit-dylib FFI for implementing the interpreter interface (inlined from wasm-tools).
 wit-dylib-ffi = { path = "crates/wit-dylib-ffi" }
 # The wit-dylib value stack shared by the guest runtimes.
@@ -150,7 +150,7 @@ eryx-guest-call = { path = "crates/eryx-guest-call" }
 rquickjs = { version = "0.15", default-features = false, features = ["std", "loader"] }
 # HTTP/1.1 for the JS guest's `fetch` (#825).
 httparse = "1.10"
-wit-parser = "0.263"
+wit-parser = "0.264"
 zip = "9.0"
 zstd = "0.14"
 
