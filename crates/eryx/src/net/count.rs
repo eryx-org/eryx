@@ -66,7 +66,8 @@ pub(crate) enum Denial {
     /// A secret's placeholder where that secret isn't allowed.
     SecretDenied,
     /// A `CONNECT` or `Upgrade` where they can't be checked, would carry a
-    /// credential or would go through an egress proxy.
+    /// credential or would go through an egress proxy, or a TLS upgrade
+    /// through one after a request.
     UpgradeRefused,
     /// The child proxy refused a `CONNECT` tunnel: its host has HTTP rules
     /// or a credential, or the network goes through an egress proxy.

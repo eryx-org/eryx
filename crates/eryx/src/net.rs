@@ -438,7 +438,9 @@ impl NetConfig {
     ///
     /// Only what the proxy can read goes out: HTTP/1.1 requests naming the
     /// host they were sent to. Other protocols, HTTP/2, and `CONNECT` and
-    /// `Upgrade` requests (WebSockets) are refused.
+    /// `Upgrade` requests (WebSockets) are refused, and so is a TLS upgrade
+    /// once a request has gone out on the connection (see
+    /// [`ConnectionManager::tls_upgrade`]).
     ///
     /// The settings that decide what may be reached can't be combined with
     /// it, so that only the proxy decides: [`validate`](Self::validate)
@@ -2214,6 +2216,11 @@ impl ConnectionManager {
     /// `hostname` (the SNI name the certificate is verified against) must be
     /// the host passed to [`tcp_connect`](Self::tcp_connect), ignoring ASCII
     /// case and a trailing dot.
+    ///
+    /// Through an [egress proxy](NetConfig::with_egress_proxy) there's no
+    /// handshake: the connection to the proxy is kept, and its requests go
+    /// as `https://` URLs. So it's refused once a request has been sent,
+    /// which the proxy may still be reading.
     pub async fn tls_upgrade(
         &mut self,
         tcp_handle: u32,
@@ -2234,8 +2241,19 @@ impl ConnectionManager {
             .ok_or(TlsError::InvalidHandle)?;
         let host = self.connection_hosts.remove(&tcp_handle);
         let permit = self.permits.remove(&tcp_handle);
-        self.http_states.remove(&tcp_handle);
+        let framer = self.http_states.remove(&tcp_handle);
         self.read_states.remove(&tcp_handle);
+        // The proxy reads on from where the requests before the upgrade left
+        // off: mid-body, it would take the start of the next request for the
+        // rest of that body, and what follows for a request never framed.
+        if self.policy.is_proxied() && framer.is_some_and(|f| f.has_framed()) {
+            return Err(TlsError::Tcp(count::refuse(
+                count::Denial::UpgradeRefused,
+                "a connection through the egress proxy can only be upgraded to TLS before a \
+                 request is sent on it"
+                    .into(),
+            )));
+        }
 
         let tls = self
             .policy
@@ -5190,6 +5208,56 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains(r#"transport="tls""#), "{rendered}");
+    }
+
+    /// Through an egress proxy a TLS upgrade keeps the connection to the
+    /// proxy, which reads on from where the requests before it left off:
+    /// mid-body, it would take the start of the next request for the rest
+    /// of that body, and what follows for a request the framer never
+    /// checked (a `CONNECT`, with the proxy's `Proxy-Authorization`). So a
+    /// connection is upgraded only before a request has gone out on it.
+    #[tokio::test]
+    async fn proxied_connections_upgrade_only_before_a_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = EgressProxy::new(&format!("http://127.0.0.1:{port}")).unwrap();
+        let config = NetConfig::default().with_egress_proxy(proxy);
+        let mut m = ConnectionManager::new(config, HashMap::new()).unwrap();
+
+        let (connected, proxy) = tokio::join!(m.tcp_connect("api.example.com", 80, 0), async {
+            listener.accept().await.unwrap().0
+        });
+        let handle = connected.unwrap();
+        let head = "POST / HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 64\r\n\r\n";
+        m.tcp_write(handle, head.as_bytes(), 0).await.unwrap();
+        let err = m
+            .tls_upgrade(handle, "api.example.com", 0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, TlsError::Tcp(TcpError::NotPermitted(m)) if m.contains("egress proxy")),
+            "{err}"
+        );
+        // Its handle is gone, and the proxy got the head and then the close.
+        assert_eq!(m.connection_count(), 0);
+        let mut received = String::new();
+        let mut proxy = proxy;
+        proxy.read_to_string(&mut received).await.unwrap();
+        assert_eq!(
+            received,
+            "POST http://api.example.com/ HTTP/1.1\r\nHost: api.example.com\r\n\
+             Content-Length: 64\r\n\r\n"
+        );
+
+        // Reading sends nothing (the proxy says nothing unasked), so one only
+        // read from still upgrades.
+        let (connected, _proxy) = tokio::join!(m.tcp_connect("api.example.com", 443, 0), async {
+            listener.accept().await.unwrap().0
+        });
+        let handle = connected.unwrap();
+        let read = m.tcp_read(handle, 16, 10).await;
+        assert!(matches!(read, Err(TcpError::TimedOut)), "{read:?}");
+        m.tls_upgrade(handle, "api.example.com", 0).await.unwrap();
     }
 
     /// A write reports the guest's own length, all of the (substituted) bytes

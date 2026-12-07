@@ -272,6 +272,44 @@ print('http/2:', send('api.example.com', 80, b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'
     assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());
 }
 
+/// A TLS upgrade keeps the connection to the proxy, so it's refused once a
+/// request has gone out on it, which the proxy would still be reading the
+/// body of. A connection upgraded first is fine.
+#[tokio::test]
+async fn tls_upgrades_come_before_requests() {
+    let (port, seen) = fake_proxy(None).await;
+    let sandbox = Sandbox::embedded()
+        .with_network(proxied(port))
+        .build()
+        .unwrap();
+    let out = run(
+        &sandbox,
+        &format!(
+            r#"{FETCH}
+import socket, ssl
+s = socket.create_connection(('api.example.com', 80))
+s.sendall(b'POST / HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 64\r\n\r\n')
+try:
+    ssl.create_default_context().wrap_socket(s, server_hostname='api.example.com')
+    print('starttls: upgraded')
+except OSError as e:
+    print(f'starttls: refused: {{e}}')
+print('https:', fetch('https://api.example.com/after'))
+"#
+        ),
+    )
+    .await;
+    assert!(
+        out.contains("starttls: refused: ") && out.contains("egress proxy"),
+        "{out}"
+    );
+    assert!(
+        out.contains("https: 200 GET https://api.example.com/after HTTP/1.1"),
+        "{out}"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
 /// A token the proxy doesn't take gets its 407, as the script's response.
 #[tokio::test]
 async fn the_proxys_refusals_are_the_scripts_responses() {

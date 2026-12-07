@@ -965,6 +965,12 @@ impl RequestFramer {
         result
     }
 
+    /// Whether a request has been framed on the connection, so its server
+    /// may still be reading it (its body, say).
+    pub(crate) fn has_framed(&self) -> bool {
+        lock(&self.state).started
+    }
+
     /// The masker for the responses read from this framer's connection.
     /// Only a connection whose requests get real values substituted has its
     /// responses framed and masked, with the secrets that may be sent to its

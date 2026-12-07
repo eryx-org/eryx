@@ -429,7 +429,8 @@ host, say).
 Only what the proxy can read goes out: HTTP/1.1 requests naming the host they
 were sent to. Other protocols (a database's, say), HTTP/2, and `CONNECT` and
 `Upgrade` requests (WebSockets) are refused, and so are a shell command's
-blind tunnels.
+blind tunnels and a TLS upgrade once a request has gone out on the connection
+(which the proxy may still be reading).
 
 The proxy is the whole policy, so nothing that would be a second one goes
 with it: the config refuses allowed or blocked hosts and networks (other than
