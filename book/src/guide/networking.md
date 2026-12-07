@@ -432,6 +432,11 @@ were sent to. Other protocols (a database's, say), HTTP/2, and `CONNECT` and
 blind tunnels and a TLS upgrade once a request has gone out on the connection
 (which the proxy may still be reading).
 
+Responses reach the code as the proxy sends them, so the proxy has to keep
+its `Proxy-Authorization` to itself: it's the proxy's to consume, not to pass
+on. `TRACE` requests, which the proxy may answer with the request as it got
+it, header included, are refused.
+
 The proxy is the whole policy, so nothing that would be a second one goes
 with it: the config refuses allowed or blocked hosts and networks (other than
 the defaults), internal hosts, a resolver, root certificates for the hosts,

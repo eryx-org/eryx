@@ -440,7 +440,9 @@ impl NetConfig {
     /// host they were sent to. Other protocols, HTTP/2, and `CONNECT` and
     /// `Upgrade` requests (WebSockets) are refused, and so is a TLS upgrade
     /// once a request has gone out on the connection (see
-    /// [`ConnectionManager::tls_upgrade`]).
+    /// [`ConnectionManager::tls_upgrade`]). So are `TRACE` requests, which the
+    /// proxy may answer with the request as it got it, `Proxy-Authorization`
+    /// included (RFC 9110 section 9.3.8).
     ///
     /// The settings that decide what may be reached can't be combined with
     /// it, so that only the proxy decides: [`validate`](Self::validate)

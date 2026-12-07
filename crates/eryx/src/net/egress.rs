@@ -95,6 +95,11 @@ impl EgressProxy {
     /// Send `value` as every request's `Proxy-Authorization` (e.g. `Bearer
     /// <token>`). The code never sees it, and any `Proxy-Authorization` it
     /// sends is dropped. It's a credential: [`Debug`] never shows it.
+    ///
+    /// Responses reach the code as the proxy sends them, so the proxy has
+    /// to keep it to itself: it's the proxy's to consume, not to pass on
+    /// (RFC 9110 section 11.7.2). A `TRACE`, which the proxy may answer with
+    /// the request as it got it, is refused.
     #[must_use]
     pub fn with_authorization(mut self, value: impl Into<String>) -> Self {
         self.authorization = Some(value.into());
@@ -324,7 +329,9 @@ impl Forward {
     /// # Errors
     ///
     /// Refuses a target that isn't a path or an absolute URL (`OPTIONS *`),
-    /// which absolute-form can't carry.
+    /// which absolute-form can't carry, and a `TRACE`, which the proxy may
+    /// answer with the request as it got it, its `Proxy-Authorization`
+    /// included (RFC 9110 section 9.3.8).
     pub(super) fn absolute_form(&self, headers: &[u8]) -> Result<Vec<u8>, TcpError> {
         let text = String::from_utf8_lossy(headers);
         let (Some(origin), Some(authority)) = (&self.origin, &self.authority) else {
@@ -335,6 +342,15 @@ impl Forward {
         };
         let malformed = || refuse(Denial::MalformedHttp, "malformed HTTP request line".into());
         let (method, target) = request_line(&text).ok_or_else(malformed)?;
+        // Methods are case-sensitive, but a lenient proxy may take `trace`.
+        if method.eq_ignore_ascii_case("TRACE") {
+            return Err(refuse(
+                Denial::TraceRefused,
+                "TRACE requests can't be sent through the egress proxy, which may echo them back \
+                 with its Proxy-Authorization"
+                    .into(),
+            ));
+        }
         let version = text
             .lines()
             .next()
@@ -609,5 +625,17 @@ mod tests {
         }
         assert!(rewrite(&http, "OPTIONS * HTTP/1.1\r\nHost: api.test\r\n\r\n").is_err());
         assert!(rewrite(&http, "GET relative HTTP/1.1\r\n\r\n").is_err());
+    }
+
+    /// The proxy may answer a `TRACE` with the request as it got it (RFC 9110
+    /// section 9.3.8), its `Proxy-Authorization` included.
+    #[test]
+    fn traces_are_refused() {
+        let https = forward(Some("Bearer t0k3n"), true, 443);
+        for method in ["TRACE", "trace"] {
+            let head = format!("{method} / HTTP/1.1\r\nHost: api.test\r\nMax-Forwards: 0\r\n\r\n");
+            let err = rewrite(&https, &head).unwrap_err();
+            assert!(err.to_string().contains("TRACE"), "{err}");
+        }
     }
 }

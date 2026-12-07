@@ -235,8 +235,10 @@ print('loopback:', fetch('http://127.0.0.1:9/x'))
 }
 
 /// Only HTTP/1.1 requests for the connection's host go out: another
-/// protocol, an `Upgrade` (WebSockets) or a request naming another host is
-/// refused before the proxy sees a byte of it.
+/// protocol, an `Upgrade` (WebSockets), a request naming another host or a
+/// `TRACE` (which the proxy may answer with the request as it got it,
+/// `Proxy-Authorization` included) is refused before the proxy sees a byte
+/// of it.
 #[tokio::test]
 async fn the_proxy_only_gets_requests_it_can_read() {
     let (port, seen) = fake_proxy(None).await;
@@ -263,10 +265,12 @@ print('websocket:', send('api.example.com', 80,
 print('other host:', send('api.example.com', 80,
     b'GET / HTTP/1.1\r\nHost: other.example.com\r\n\r\n'))
 print('http/2:', send('api.example.com', 80, b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'))
+print('trace:', send('api.example.com', 80,
+    b'TRACE / HTTP/1.1\r\nHost: api.example.com\r\nMax-Forwards: 0\r\n\r\n'))
 "#,
     )
     .await;
-    for case in ["postgres", "websocket", "other host", "http/2"] {
+    for case in ["postgres", "websocket", "other host", "http/2", "trace"] {
         assert!(out.contains(&format!("{case}: refused")), "{case}: {out}");
     }
     assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());

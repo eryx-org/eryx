@@ -749,7 +749,8 @@ message NetworkConfig {
   repeated HeaderInjection header_injections = 13;
   // The Proxy-Authorization the server's egress proxy gets with every one of
   // this request's requests, e.g. "Bearer" and a token the proxy accepts.
-  // Never shown to the code or logged.
+  // Never shown to the code or logged; the proxy's responses reach the code
+  // as it sends them, so it has to consume this rather than pass it on.
   //
   // A server started with --egress-proxy sends every request's network
   // through that proxy, whether this is set or not (a proxy that wants it
@@ -759,7 +760,8 @@ message NetworkConfig {
   // HTTP/1.1") instead of to the host, and the proxy decides what it may
   // reach. Hosts aren't resolved or checked on the server, and nothing but
   // HTTP/1.1 requests for the host connected to goes out (no other
-  // protocols, HTTP/2, CONNECT or Upgrade). So such a server takes only
+  // protocols, HTTP/2, CONNECT or Upgrade, and no TRACE, which the proxy
+  // may answer with this header echoed). So such a server takes only
   // max_connections, connect_timeout_ms, io_timeout_ms, child_network
   // (MODE_NONE or MODE_INHERIT) and this: any other field, a request's
   // secrets, and a command's narrowed network are INVALID_ARGUMENT, since
