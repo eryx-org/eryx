@@ -131,8 +131,8 @@ jobs:
               - 'crates/eryx-core/**'
               - 'crates/eryx/**'
               - 'crates/eryx-vfs/**'
-              - 'crates/eryx-volume/**'
-              - 'crates/eryx-volfs/**'
+              - 'crates/eryx-disk/**'
+              - 'crates/eryx-diskfs/**'
               - 'crates/eryx-guest-fs/**'
               - 'crates/eryx-guest-python/**'
               - 'crates/eryx-guest-js/**'
@@ -767,7 +767,7 @@ jobs:
         run: cargo test --locked --lib
 
   # The filesystem guest is its own workspace too. What it runs is
-  # eryx-volfs, which the workspace jobs lint and test natively.
+  # eryx-diskfs, which the workspace jobs lint and test natively.
   fs-guest-lint:
     name: Filesystem guest lint
     runs-on: ubuntu-latest
@@ -1070,8 +1070,8 @@ jobs:
       # (crates/eryx/tests/p3_guest.rs) and a command built for both
       # (crates/eryx/tests/commands.rs, child_network.rs), and for
       # wasm32-wasip1, which eryx adapts into a component (#993). And the
-      # filesystem guest, for wasm32-unknown-unknown
-      # (crates/eryx-vfs/tests/volume.rs).
+      # filesystem guest, for wasm32-unknown-unknown, with that probe for
+      # wasm32-wasip3 and wasm32-wasip2 (crates/eryx-vfs/tests/disk.rs).
       - name: Install the wasm32 targets the tests build for
         id: targets
         run: rustup target add wasm32-wasip1 wasm32-wasip2 wasm32-wasip3 wasm32-unknown-unknown
