@@ -1454,3 +1454,40 @@ async fn the_server_binary_serves_disks() {
     assert_eq!(stats.objects_fetched, 0, "{stats:?}");
     assert!(stats.cache_hits > 0, "{stats:?}");
 }
+
+/// A disk's layers are held to the server's limit on a disk's size, as the
+/// disk itself is: one whose own version is small but whose layer's is not
+/// is refused before its code runs, on the layer's root alone.
+#[tokio::test]
+async fn a_layer_larger_than_the_server_takes_is_refused() {
+    let store = ObjectServer::start().await;
+    let channel = start().await;
+    let make = |prefix: &str, size_bytes: u64| {
+        let mut disk = disk("/mnt/v", &[], store.store(prefix));
+        disk.size_bytes = size_bytes;
+        python("open('/mnt/v/f', 'w').write('x')", vec![disk])
+    };
+    // A small disk of its own, and a large version to make it from.
+    let small = exchange(channel.clone(), make("tenant", 16 << 20)).await;
+    stdout(&small.result);
+    let small = small.result.disks[0].root.clone();
+    let large = exchange(channel.clone(), make("base", 64 << 30)).await;
+    stdout(&large.result);
+    let large = large.result.disks[0].root.clone();
+
+    let limited = start_with(disks_service().with_limits(DiskLimits {
+        max_bytes: 1 << 30,
+        ..DiskLimits::default()
+    }))
+    .await;
+    let mut layered = disk("/mnt/v", &small, store.store("tenant"));
+    layered.layers = vec![store.layer(&large, "base", "")];
+    let run = exchange(limited, python("print('ran')", vec![layered])).await;
+    assert!(!run.result.success);
+    assert!(run.result.stdout.is_empty());
+    assert!(
+        run.result.error.contains("larger than this server takes"),
+        "{}",
+        run.result.error
+    );
+}

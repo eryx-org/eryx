@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use eryx::VolumeMount;
 use eryx::vfs::VfsError;
 use eryx_disk::{
-    Cache, Device as _, DirObjects, DiskOptions, Geometry, Hash, HttpObjects, Layer, ObjectStore,
-    Outcome, S3Config, S3Signer,
+    Cache, Device as _, DirObjects, DiskError, DiskOptions, Geometry, Hash, HttpObjects, Layer,
+    ObjectStore, Outcome, S3Config, S3Signer,
 };
 use eryx_vfs::{GuestFs, GuestFsMount, GuestFsOptions, GuestFsUsage};
 use tokio::sync::Mutex;
@@ -664,24 +664,46 @@ async fn open(
             chunk_max: MAX_CHUNK_BYTES + 1,
             chunk_count: MAX_CHUNKS,
         }),
+        // And every version it opens, its own and each layer's, to the
+        // operator's limit on a disk's size, before more than the version's
+        // root is fetched: a layer's list of chunks is held in memory for
+        // the run, as the disk's own is. eryx-disk counts all of a chunk's
+        // bytes, and the size below doesn't count the one the filesystem
+        // keeps for a chunk's encoding, so allow one a chunk; the disk's
+        // own size is held to the exact limit below.
+        max_bytes: Some(limits.max_bytes.saturating_add(u64::from(MAX_CHUNKS))),
         ..DiskOptions::default()
     };
-    let chunks = match spec.root {
-        Some(root) => Chunks::open(objects, root, options)
-            .await
-            .map_err(|e| e.to_string())?,
-        None => Chunks::create(objects, spec.geometry, options),
+    // The operator's limit on a disk's size, in what a disk's chunks hold
+    // for its files.
+    let bytes = |geometry: Geometry| {
+        u64::from(geometry.chunk_count) * u64::from(geometry.chunk_max.saturating_sub(1))
     };
-    // And to the operator's limit on a disk's size.
-    let geometry = chunks.geometry();
-    let bytes = u64::from(geometry.chunk_count) * u64::from(geometry.chunk_max.saturating_sub(1));
-    if bytes > limits.max_bytes {
-        return Err(format!(
+    let too_large = |geometry: Geometry| {
+        format!(
             "the disk is larger than this server takes: {} chunks of {} bytes \
              (--max-disk-bytes)",
             geometry.chunk_count,
             geometry.chunk_max.saturating_sub(1)
-        ));
+        )
+    };
+    let chunks = match spec.root {
+        Some(root) => Chunks::open(objects, root, options)
+            .await
+            .map_err(|e| match e {
+                // Refused on its root (the disk's, or a layer's), before more
+                // of it was fetched.
+                DiskError::TooLarge(geometry) if bytes(geometry) > limits.max_bytes => {
+                    too_large(geometry)
+                }
+                e => e.to_string(),
+            })?,
+        None => Chunks::create(objects, spec.geometry, options),
+    };
+    // And exactly, on the disk's own size.
+    let geometry = chunks.geometry();
+    if bytes(geometry) > limits.max_bytes {
+        return Err(too_large(geometry));
     }
     let mount = GuestFsOptions {
         read_only: spec.read_only,

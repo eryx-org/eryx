@@ -32,6 +32,31 @@ pub struct Manifest {
     loaded: Vec<Hash>,
 }
 
+/// The largest version a disk opens: [`DiskOptions::max_geometry`] and
+/// [`DiskOptions::max_bytes`], checked on a version's root before anything
+/// else of it is fetched.
+///
+/// [`DiskOptions::max_geometry`]: crate::DiskOptions::max_geometry
+/// [`DiskOptions::max_bytes`]: crate::DiskOptions::max_bytes
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Limit {
+    pub(crate) geometry: Option<Geometry>,
+    pub(crate) bytes: Option<u64>,
+}
+
+impl Limit {
+    /// Whether a version of `geometry` is larger than this allows.
+    fn refuses(&self, geometry: Geometry) -> bool {
+        let too_many = self.geometry.is_some_and(|limit| {
+            geometry.chunk_max > limit.chunk_max || geometry.chunk_count > limit.chunk_count
+        });
+        let too_big = self.bytes.is_some_and(|limit| {
+            u64::from(geometry.chunk_count) * u64::from(geometry.chunk_max) > limit
+        });
+        too_many || too_big
+    }
+}
+
 impl Manifest {
     /// The version of a disk that holds nothing.
     #[must_use]
@@ -52,15 +77,15 @@ impl Manifest {
     /// [`DiskError::Mismatch`] if the store returned bytes that don't hash
     /// to what was asked for, or the store's own error.
     pub async fn load(objects: &dyn ObjectStore, root: &Hash) -> Result<Self, DiskError> {
-        Self::load_within(objects, root, None).await
+        Self::load_within(objects, root, Limit::default()).await
     }
 
-    /// [`load`](Self::load), refusing a version with more chunks than
-    /// `limit` has, or larger ones, before any of its pages is fetched.
+    /// [`load`](Self::load), refusing a version larger than `limit` before
+    /// any of its pages is fetched.
     pub(crate) async fn load_within(
         objects: &dyn ObjectStore,
         root: &Hash,
-        limit: Option<Geometry>,
+        limit: Limit,
     ) -> Result<Self, DiskError> {
         let data = fetch(objects, root).await?;
         if data.len() < ROOT_HEADER || &data[..4] != MAGIC || data[12..16] != [0; 4] {
@@ -70,9 +95,7 @@ impl Manifest {
             chunk_max: le32(&data[4..8]),
             chunk_count: le32(&data[8..12]),
         };
-        if let Some(limit) = limit
-            && (geometry.chunk_max > limit.chunk_max || geometry.chunk_count > limit.chunk_count)
-        {
+        if limit.refuses(geometry) {
             return Err(DiskError::TooLarge(geometry));
         }
         // The length must be exactly what the chunk count calls for. Checked

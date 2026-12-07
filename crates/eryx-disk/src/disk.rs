@@ -37,7 +37,8 @@ pub enum DiskError {
     #[error("an object does not match its hash")]
     Mismatch,
     /// The version has more chunks, or larger ones, than
-    /// [`DiskOptions::max_geometry`] allows.
+    /// [`DiskOptions::max_geometry`] allows, or can hold more bytes than
+    /// [`DiskOptions::max_bytes`] does.
     #[error(
         "the disk is larger than allowed: {} chunks of up to {} bytes",
         .0.chunk_count,
@@ -110,6 +111,13 @@ pub struct DiskOptions {
     /// version's list of chunks is held in memory, 32 bytes a chunk, so
     /// this bounds what opening one can cost. Default: no limit.
     pub max_geometry: Option<Geometry>,
+    /// The most bytes a version may hold, `chunk_count` chunks of
+    /// `chunk_max` bytes: one that can hold more is refused, like one
+    /// larger than [`max_geometry`](Self::max_geometry), on its root's word.
+    /// It holds for every version a disk opens, the disk's and each of its
+    /// layers', so it bounds what opening them can cost together. Default:
+    /// no limit.
+    pub max_bytes: Option<u64>,
     /// Record what the host does, without hashes or contents; see [`Trace`].
     pub trace: bool,
 }
@@ -125,6 +133,7 @@ impl Default for DiskOptions {
             readahead: 32,
             hot: Vec::new(),
             max_geometry: None,
+            max_bytes: None,
             trace: false,
         }
     }
@@ -400,6 +409,15 @@ impl Held {
     }
 }
 
+/// What a disk opened with `options` takes of a version: see
+/// [`DiskOptions::max_geometry`] and [`DiskOptions::max_bytes`].
+fn limit(options: &DiskOptions) -> crate::manifest::Limit {
+    crate::manifest::Limit {
+        geometry: options.max_geometry,
+        bytes: options.max_bytes,
+    }
+}
+
 /// The disk's own store and its layers': an object a layer's version
 /// names is read from that layer, and everything else from the disk's own
 /// store, which is where everything is written.
@@ -438,7 +456,7 @@ impl Store {
                 cache: layer.cache.clone(),
                 counters: Arc::clone(&store.counters),
             };
-            let version = Manifest::load_within(&tier, &layer.root, options.max_geometry).await?;
+            let version = Manifest::load_within(&tier, &layer.root, limit(options)).await?;
             let names = version.objects().collect();
             store.layers.push((tier, names));
         }
@@ -740,7 +758,7 @@ impl Disk {
         options: DiskOptions,
     ) -> Result<Self, DiskError> {
         let store = Store::open(objects, &options).await?;
-        let base = Manifest::load_within(&store, &root, options.max_geometry).await?;
+        let base = Manifest::load_within(&store, &root, limit(&options)).await?;
         let mut disk = Self::new(store, Some(root), base, &options);
         disk.warm(&options.hot).await;
         Ok(disk)
@@ -1223,6 +1241,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(disk.get(2999).await.unwrap().unwrap(), chunk(2, 10));
+    }
+
+    /// The byte limit holds for every version a disk opens, its layers'
+    /// as well as its own: each is refused on its root's word, before any
+    /// page of it is fetched.
+    #[tokio::test]
+    async fn a_version_or_layer_that_can_hold_more_bytes_than_allowed_is_not_opened() {
+        // GEOMETRY can hold 3000 chunks of 64 bytes: 192,000 bytes.
+        let base = Arc::new(MemoryObjects::new());
+        let large = stored(&base, &[(1, chunk(1, 10)), (2999, chunk(2, 10))]).await;
+        let own = Arc::new(MemoryObjects::new());
+        let small = Geometry {
+            chunk_max: 64,
+            chunk_count: 10,
+        };
+        let mut disk = Disk::create(own.clone(), small, options());
+        disk.put(1, chunk(3, 10)).await.unwrap();
+        disk.flush().await.unwrap();
+        let root = disk.finish().await.unwrap().root.unwrap();
+
+        let bytes = |options: DiskOptions, max_bytes| DiskOptions {
+            max_bytes: Some(max_bytes),
+            ..options
+        };
+        let too_large = |opened: Result<Disk, DiskError>| matches!(opened, Err(DiskError::TooLarge(geometry)) if geometry == GEOMETRY);
+
+        // The disk's own version.
+        let gets = base.gets();
+        assert!(too_large(
+            Disk::open(base.clone(), large, bytes(options(), 191_999)).await
+        ));
+        assert_eq!(base.gets() - gets, 1);
+
+        // A layer: the disk's own version is small, but what it is made
+        // from is not.
+        let gets = base.gets();
+        let layer = || layered(&base, large, None);
+        assert!(too_large(
+            Disk::open(own.clone(), root, bytes(layer(), 191_999)).await
+        ));
+        assert_eq!(base.gets() - gets, 1, "only the layer's root was read");
+
+        // At the limit, both open.
+        Disk::open(base.clone(), large, bytes(options(), 192_000))
+            .await
+            .unwrap();
+        Disk::open(own.clone(), root, bytes(layer(), 192_000))
+            .await
+            .unwrap();
     }
 
     /// A run whose changes are not wanted: its chunks may be in the store,
