@@ -222,7 +222,16 @@ mod embedded_runtime {
         fn prepare(&self, out_dir: &std::path::Path) {
             let workspace_path = format!("../eryx-runtime/{}", self.file_name());
             println!("cargo::rerun-if-env-changed={}", self.path_var);
-            println!("cargo::rerun-if-changed={workspace_path}");
+            // Cargo takes a watched file that doesn't exist for one that
+            // changed, and would build eryx again on every run of a checkout
+            // that takes its runtimes from the cache. So until there is one,
+            // watch the directory it will appear in (a few files, which
+            // rarely change), as `find_cached` does with the checksum.
+            if std::path::Path::new(&workspace_path).exists() {
+                println!("cargo::rerun-if-changed={workspace_path}");
+            } else {
+                println!("cargo::rerun-if-changed=../eryx-runtime");
+            }
 
             // docs.rs sandbox: no WASM artifacts available, write empty placeholder
             if std::env::var("DOCS_RS").is_ok() {
