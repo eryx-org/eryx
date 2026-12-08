@@ -1859,14 +1859,14 @@ cd /tmp && FOO=bar tc spawn sh -c 'echo "$FOO $(pwd)"'
 tc spawn sh -c 'echo hi | tc; tc exit 3; echo "inner=$?"'
 tc spawn sh -c '{ sleep 0.1; echo late; } & echo early'
 tc spawn sh -c 'nope'; echo "status=$?"
-tc spawn sh -c 'printf "%d\n" x; echo "rc=$?"' 2>/dev/null
+tc spawn sh -c 'printf "%d\n" x; echo "rc=$?"'
 "#,
     )
     .await;
     assert_eq!(
         out,
         "3\nme a\nstatus=7\na-b\nstatus=4\nfrom stdin\nbar /tmp\nHI\ninner=3\nearly\nlate\nstatus=127\n0\nrc=1\n\
-         bye\nerror: command not found: nope\n"
+         bye\nerror: command not found: nope\nsh: 'x': expected a numeric value\n"
     );
 }
 

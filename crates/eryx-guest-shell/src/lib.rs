@@ -321,8 +321,7 @@ fn take_result(shell: &mut Shell) -> String {
 /// First line of every snapshot: what wrote the serialized `Shell`. Bump the
 /// brush part with the brush pin in Cargo.toml when the pin changes what
 /// brush serializes, and the version when the guest's own state changes.
-/// (85210c63 and ed2d9a0c changed only jobs and file tests, which aren't
-/// serialized.)
+/// (85210c63, ed2d9a0c and 9c6e8981 changed nothing brush serializes.)
 const STATE_FORMAT: &str = "eryx-shell-state/1 brush@25210fd6";
 
 /// Start of a `restore-state` error for a snapshot in another state format,
