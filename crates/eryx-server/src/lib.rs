@@ -13,6 +13,7 @@ pub mod mounts;
 pub mod orca;
 pub mod replay;
 pub mod service;
+pub mod store_plugin;
 pub mod telemetry;
 
 /// Generated protobuf types for the eryx gRPC API.

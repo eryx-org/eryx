@@ -38,6 +38,10 @@ message GetInfoResponse {
   // The protocol features this server honours. Every ExecuteResult lists
   // them too, for the server that ran that execution.
   repeated Capability capabilities = 2;
+  // The store plugins a disk's objects can be reached with
+  // (PluginStore.name), in order of name. Empty on a server that serves
+  // no disks, or reaches none through a plugin.
+  repeated string disk_store_plugins = 3;
 }
 
 // A protocol feature an older server ignores without an error, so a client
@@ -345,19 +349,17 @@ message Disk {
   // what the server reads back is checked against its name before
   // anything uses it, so a store can lose a disk but not alter one.
   oneof store {
-    // In S3, or a store that speaks its protocol, with credentials the
-    // server signs its own requests with.
-    S3Store s3 = 5;
     // In a directory of the server's (its --disk-store-dir), for a server
     // that runs alone or in development.
     ServerStore server = 6;
-    // In Google Cloud Storage, with a token the server sends with its
-    // requests.
-    GcsStore gcs = 12;
-    // In Azure Blob Storage, with a shared access signature the server
-    // sends with its requests.
-    AzureStore azure = 13;
+    // In an object store the server reaches through one of its plugins
+    // (--disk-store-plugin), with a credential the client sends.
+    PluginStore plugin = 14;
   }
+  // S3Store, and the GcsStore and AzureStore that never shipped: the
+  // object stores are plugins' now (PluginStore).
+  reserved 5, 12, 13;
+  reserved "s3", "gcs", "azure";
 
   // For a new disk: the most it can ever hold, in bytes, files and the
   // filesystem's own records together, rounded up to whole chunks. A disk
@@ -413,95 +415,45 @@ message DiskLayer {
   // Where the layer's objects are, as Disk.store. One is required. The
   // server only reads it.
   oneof store {
-    S3Store s3 = 2;
     ServerStore server = 3;
-    GcsStore gcs = 5;
-    AzureStore azure = 6;
+    PluginStore plugin = 7;
   }
+  reserved 2, 5, 6;
+  reserved "s3", "gcs", "azure";
   // As Disk.cache_key, for the layer's objects. A layer every tenant's
   // disk is made from can have one key for all of them: what they read of
   // it is the same.
   string cache_key = 4;
 }
 
-// S3 credentials for the server to sign its requests with: see Disk.s3.
+// An object store the server reaches through one of its store plugins: see
+// Disk.plugin.
 //
-// An object's key is `prefix` followed by its hash in lowercase hex. The
-// credentials are all that keeps the server to this disk's part of the
-// bucket, so make them temporary and scope them to the prefix: with AWS,
-// a role assumed with a session policy that allows s3:GetObject and
-// s3:PutObject on arn:aws:s3:::BUCKET/PREFIX* and nothing else (for a
-// layer, s3:GetObject alone). They're sent in plaintext over the gRPC
-// connection, like SecretConfig.value.
-message S3Store {
-  // The service's URL, without a bucket or a path:
-  // "https://s3.eu-west-1.amazonaws.com", "http://minio:9000".
-  string endpoint = 1;
-  // The region requests are signed for, such as "eu-west-1".
-  string region = 2;
-  string bucket = 3;
-  // What comes before an object's hash in its key, such as
-  // "tenant-12/home/". May be empty.
-  string prefix = 4;
-  string access_key_id = 5;
-  string secret_access_key = 6;
-  // For temporary credentials. Empty: none.
-  string session_token = 7;
-  // Put the bucket in the path (ENDPOINT/BUCKET/KEY) rather than the host
-  // name (BUCKET.ENDPOINT/KEY), as stores other than AWS's usually want.
-  bool path_style = 8;
-}
-
-// A Google Cloud Storage token for the server to send with its requests:
-// see Disk.gcs. The server reaches the bucket through the XML API, at
-// ENDPOINT/BUCKET/NAME.
-//
-// An object's name is `prefix` followed by its hash in lowercase hex. The
-// token is all that keeps the server to this disk's part of the bucket, so
-// downscope it to the prefix with a Credential Access Boundary: one rule,
-// for the resource //storage.googleapis.com/projects/_/buckets/BUCKET, with
-// the permissions inRole:roles/storage.objectUser (for a layer,
-// inRole:roles/storage.objectViewer) and the condition
-// resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX').
-// Cloud Storage counts storing an object again as deleting it, which
-// roles/storage.objectCreator doesn't allow. The token is sent in
-// plaintext over the gRPC connection, like SecretConfig.value.
-message GcsStore {
-  string bucket = 1;
-  // What comes before an object's hash in its name, such as
-  // "tenant-12/home/". May be empty.
-  string prefix = 2;
-  // An OAuth 2.0 access token, sent as "Authorization: Bearer". A
-  // downscoped token lasts as long as the one it was made from, an hour by
-  // default: make one that outlasts the run.
-  string access_token = 3;
-  // The service's URL, such as a regional endpoint's. Empty:
-  // "https://storage.googleapis.com".
-  string endpoint = 4;
-}
-
-// An Azure Blob Storage shared access signature (SAS) for the server to
-// send with its requests: see Disk.azure.
-//
-// An object's blob name is `prefix` followed by its hash in lowercase hex.
-// The SAS is all that keeps the server to this disk's part of the
-// container, so make it short-lived and scope it to the prefix: a user
-// delegation SAS for the prefix (sr=d, with sdd its number of path
-// segments, 2 for "tenant-12/home/") with the permissions rw (for a layer,
-// r). A prefix-scoped SAS covers whole path segments, so end the prefix
-// with "/". It's sent in plaintext over the gRPC connection, like
-// SecretConfig.value.
-message AzureStore {
-  // The account's Blob service URL: "https://ACCOUNT.blob.core.windows.net",
-  // or Azurite's "http://127.0.0.1:10000/devstoreaccount1".
-  string endpoint = 1;
-  string container = 2;
-  // What comes before an object's hash in its name, such as
-  // "tenant-12/home/". May be empty.
-  string prefix = 3;
-  // The SAS: its query string ("sv=...&sr=d&sdd=2&sp=rw&...&sig=..."),
-  // with or without the "?" before it.
-  string sas_token = 4;
+// A plugin is what knows a store's protocol, and what a credential for it
+// looks like: the server knows neither. It is a WebAssembly component the
+// server was started with (--disk-store-plugin NAME=PATH), and it turns
+// each object the server asks for into a request the store will take. The
+// server names every object itself, makes every request, and checks what
+// comes back against its hash. GetInfoResponse.disk_store_plugins lists a
+// server's plugins.
+message PluginStore {
+  // The plugin, by the name the server was started with it under
+  // (FAILED_PRECONDITION if it has none of that name): 1 to 64 of
+  // [A-Za-z0-9_-] (INVALID_ARGUMENT otherwise).
+  string name = 1;
+  // Where the disk's objects are and a credential that reaches them, in
+  // the plugin's own format, which the server passes on unread: at most
+  // 65536 bytes, and a plugin that refuses it fails the request
+  // (INVALID_ARGUMENT either way, with the plugin's reason). The
+  // credential is all that keeps the server to the disk's part of the
+  // store, so make it short-lived and narrow it to the disk's objects; a
+  // layer's needs only to read. It is sent in plaintext over the gRPC
+  // connection, like SecretConfig.value.
+  //
+  // The plugins in eryx's repository (crates/eryx-store-plugins: S3,
+  // Cloud Storage, Azure Blob Storage) take a JSON object, and say in
+  // their README how to narrow each one's credential to a prefix.
+  bytes config = 2;
 }
 
 // A directory on the server: see Disk.server. Only on a server started

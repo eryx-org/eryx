@@ -51,11 +51,9 @@ impl std::fmt::Debug for SignedRequest {
 ///
 /// This is how a caller that keeps its storage credentials to itself lets a
 /// disk reach the store: it signs a URL per object (S3 calls these
-/// presigned), a batch at a time. The signers in this crate are for a
-/// caller that sends credentials instead: [`S3Signer`](crate::S3Signer)
-/// signs with S3 credentials, and [`GcsSigner`](crate::GcsSigner) and
-/// [`AzureSigner`](crate::AzureSigner) sign nothing, and add a Cloud
-/// Storage token or an Azure shared access signature to each request.
+/// presigned), a batch at a time. Or it holds a credential the caller sent
+/// and signs with it here, or adds it to each request as a token: what
+/// eryx-server's store plugins do, each for one store's protocol.
 ///
 /// What a signer signs is all a disk can reach. One that signs only the
 /// names it is asked for, where it keeps this disk's objects, confines the
@@ -252,43 +250,6 @@ fn with_headers(
         request = request.header(name, value);
     }
     request
-}
-
-/// `endpoint` as the start of its objects' URLs: an `http` or `https` URL
-/// with a host, and with no user name, password, query or fragment. Its
-/// path is kept, without a slash at its end: some stores are reached below
-/// one.
-pub(crate) fn service_url(endpoint: &str) -> Option<String> {
-    let url = url::Url::parse(endpoint).ok()?;
-    let plain = url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none();
-    match (plain, url.scheme(), url.host_str()) {
-        (true, "http" | "https", Some(_)) => Some(url.as_str().trim_end_matches('/').to_string()),
-        _ => None,
-    }
-}
-
-/// Whether `name` can be a bucket's or a container's: one part of a URL's
-/// path, which an object's name follows.
-pub(crate) fn plain_name(name: &str) -> bool {
-    !matches!(name, "" | "." | "..") && !name.contains('/')
-}
-
-/// Percent-encode a path as object stores want it in a URL: everything but
-/// letters, digits, `-_.~` and the slashes between its parts.
-pub(crate) fn encode_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for byte in path.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }
 
 #[async_trait::async_trait]

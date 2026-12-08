@@ -680,6 +680,11 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
         Ok(Response::new(GetInfoResponse {
             version: env!("CARGO_PKG_VERSION").to_string(),
             capabilities: self.capabilities(),
+            disk_store_plugins: self
+                .disks
+                .iter()
+                .flat_map(|disks| disks.store_plugins().map(str::to_owned))
+                .collect(),
         }))
     }
 

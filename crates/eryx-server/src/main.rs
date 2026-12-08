@@ -372,6 +372,21 @@ struct Args {
     #[arg(long, env = "ERYX_DISK_STORE_DIR", value_name = "DIR")]
     disk_store_dir: Option<PathBuf>,
 
+    /// A store plugin to reach disks' objects through, `NAME=PATH`; repeat
+    /// for more. A request's disk names one (`Disk.plugin`) and gives it a
+    /// config with a credential for the store. PATH is a component that
+    /// exports `eryx:object-store/signer` and imports nothing, such as one
+    /// of crates/eryx-store-plugins (`mise run build-store-plugins`): S3,
+    /// Cloud Storage and Azure Blob Storage. NAME is 1 to 64 of
+    /// [A-Za-z0-9_-]. In the environment, separate entries with `;`.
+    #[arg(
+        long = "disk-store-plugin",
+        env = "ERYX_DISK_STORE_PLUGINS",
+        value_name = "NAME=PATH",
+        value_delimiter = ';'
+    )]
+    disk_store_plugins: Vec<String>,
+
     /// Let requests set `network_config.allow_plaintext_secrets`, which sends
     /// real secret values over unencrypted connections. Without it, such
     /// requests are rejected and secrets are only substituted over TLS.
@@ -1133,9 +1148,11 @@ async fn disk_service(args: &Args) -> Result<Option<DiskService>, Box<dyn std::e
     let Some(component) = component.filter(|_| args.max_disks > 0) else {
         // A flag that only matters with disks, on a server without them,
         // is a mistake to hear about now.
+        let plugins = args.disk_store_plugins.iter().any(|v| !v.trim().is_empty());
         for (flag, set) in [
             ("--disk-cache-dir", args.disk_cache_dir.is_some()),
             ("--disk-store-dir", args.disk_store_dir.is_some()),
+            ("--disk-store-plugin", plugins),
         ] {
             if set && args.max_disks > 0 {
                 return Err(format!(
@@ -1184,11 +1201,40 @@ async fn disk_service(args: &Args) -> Result<Option<DiskService>, Box<dyn std::e
             .map_err(|e| format!("--disk-store-dir: failed to create {}: {e}", dir.display()))?;
         disks = disks.with_store_dir(dir);
     }
+    // An empty ERYX_DISK_STORE_PLUGINS (or a stray `;`) names none.
+    for value in args
+        .disk_store_plugins
+        .iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        let (name, path) = value
+            .split_once('=')
+            .filter(|(name, path)| eryx_server::disks::is_store_name(name) && !path.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "--disk-store-plugin: expected NAME=PATH, NAME 1 to 64 of [A-Za-z0-9_-], \
+                     got {value:?}"
+                )
+            })?;
+        if disks.store_plugins().any(|known| known == name) {
+            return Err(format!("--disk-store-plugin: two plugins named {name}").into());
+        }
+        let component = std::fs::read(path)
+            .map_err(|e| format!("--disk-store-plugin {name}: failed to read {path}: {e}"))?;
+        let plugin =
+            tokio::task::spawn_blocking(move || eryx_server::disks::StorePlugin::new(&component))
+                .await?
+                .map_err(|e| format!("--disk-store-plugin {name}: {path} can't be used: {e:#}"))?;
+        disks = disks.with_store_plugin(name, plugin);
+    }
+    disks.register_zero();
     tracing::info!(
         ?limits,
         filesystem = source,
         cache_dir = ?args.disk_cache_dir,
         store_dir = ?args.disk_store_dir,
+        store_plugins = ?disks.store_plugins().collect::<Vec<_>>(),
         "serving disks"
     );
     Ok(Some(disks.with_limits(limits)))
@@ -1623,11 +1669,43 @@ mod tests {
             let disks = disk_service(&args).await.unwrap().unwrap();
             assert_eq!(disks.limits().max_disks, 2);
             assert_eq!(disks.limits().timeout, Duration::from_secs(1));
+            assert_eq!(disks.store_plugins().count(), 0);
+            // A store plugin that can't be had is refused at startup, by
+            // name.
+            let not_one = format!("{dir}/not-a-component.wasm");
+            std::fs::write(&not_one, b"\0asm not really").unwrap();
+            for (value, error) in [
+                (
+                    "s3".to_string(),
+                    "--disk-store-plugin: expected NAME=PATH, NAME 1 to 64 of [A-Za-z0-9_-], \
+                     got \"s3\"",
+                ),
+                (
+                    format!("s 3={not_one}"),
+                    "--disk-store-plugin: expected NAME=PATH",
+                ),
+                (
+                    format!("s3={dir}/missing.wasm"),
+                    "--disk-store-plugin s3: failed to read ",
+                ),
+                (format!("s3={not_one}"), "--disk-store-plugin s3: "),
+            ] {
+                let error_text = disk_service(&parse(&["--disk-store-plugin", &value]))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(error_text.starts_with(error), "{value}: {error_text}");
+            }
             return;
         }
         assert!(disk_service(&args).await.unwrap().is_none());
-        for flag in ["--disk-cache-dir", "--disk-store-dir"] {
-            let error = disk_service(&parse(&[flag, dir])).await.unwrap_err();
+        let plugin = format!("s3={dir}/s3.wasm");
+        for (flag, value) in [
+            ("--disk-cache-dir", dir),
+            ("--disk-store-dir", dir),
+            ("--disk-store-plugin", plugin.as_str()),
+        ] {
+            let error = disk_service(&parse(&[flag, value])).await.unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!(
@@ -1636,7 +1714,7 @@ mod tests {
                 )
             );
             // With disks turned off, the flag is only unused.
-            let off = parse(&[flag, dir, "--max-disks", "0"]);
+            let off = parse(&[flag, value, "--max-disks", "0"]);
             assert!(disk_service(&off).await.unwrap().is_none());
         }
         // A file that isn't the filesystem is refused at startup, by name.

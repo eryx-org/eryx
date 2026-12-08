@@ -15,52 +15,35 @@ publish = false
 
 [features]
 default = ["http"]
-## Objects behind signed URLs (`HttpObjects`), and the signers for S3, Cloud
-## Storage and Azure Blob Storage (`S3Signer`, `GcsSigner`, `AzureSigner`).
-http = [
-    "dep:aws-credential-types",
-    "dep:aws-sigv4",
-    "dep:base64",
-    "dep:http",
-    "dep:reqwest",
-    "dep:url",
-]
+## Objects behind URLs that carry their own authorization (`HttpObjects`),
+## from a `UrlSigner`.
+http = ["dep:reqwest"]
 
 # CI checks eryx's feature powerset with `cargo check-all-features -- -p eryx`,
 # which runs once per workspace package with that package's features but
 # always `-p eryx`, so `http` (a feature of this package) would be passed to
 # eryx. Leave it out of the powerset. The workspace's builds have it on;
-# without it the crate is two modules shorter (`cargo clippy -p eryx-disk
+# without it the crate is a module shorter (`cargo clippy -p eryx-disk
 # --no-default-features --all-targets`), which no CI job builds.
 [package.metadata.cargo-all-features]
 denylist = ["http"]
 
 [dependencies]
 async-trait.workspace = true
-# S3Signer signs with the AWS SDK's signer.
-aws-credential-types = { workspace = true, optional = true }
-aws-sigv4 = { workspace = true, optional = true }
-base64 = { workspace = true, optional = true }
 bytes.workspace = true
 # The device trait a disk implements, which eryx-vfs's router serves to the
 # filesystem guest.
 eryx-vfs.workspace = true
 futures.workspace = true
 hex.workspace = true
-http = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
-url = { workspace = true, optional = true }
 
 [dev-dependencies]
-# tests/s3.rs makes requests of its own beside the store's.
-reqwest.workspace = true
 # reqwest makes no client without a TLS provider, even for plain HTTP.
 rustls = { workspace = true, features = ["aws-lc-rs"] }
-# tests/gcs.rs asks Google's Security Token Service for downscoped tokens.
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
 

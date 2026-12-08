@@ -1,7 +1,7 @@
-//! What the disk tests share: a server with the disk filesystem, a
-//! client, and an object store that takes the requests S3 credentials sign,
-//! and those a Cloud Storage token or an Azure shared access signature
-//! authorize.
+//! What the disk tests share: a server with the disk filesystem and the
+//! store plugins, a client, and an object store that takes the requests the
+//! S3 plugin signs, and those the Cloud Storage and Azure plugins authorize
+//! with a token.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use eryx::{PoolConfig, Sandbox, SandboxBuilder, SandboxPool, state};
-use eryx_server::disks::DiskService;
+use eryx_server::disks::{DiskService, StorePlugin};
 use eryx_server::proto::eryx::v1::eryx_client::EryxClient;
 use eryx_server::proto::eryx::v1::{
-    AzureStore, CallbackDeclaration, CallbackOutcome, CallbackResponse, ClientMessage, Disk,
-    DiskLayer, ExecuteRequest, ExecuteResult, GcsStore, Language, S3Store, ServerStore,
-    callback_response, client_message, disk, disk_layer, server_message,
+    CallbackDeclaration, CallbackOutcome, CallbackResponse, ClientMessage, Disk, DiskLayer,
+    ExecuteRequest, ExecuteResult, Language, PluginStore, ServerStore, callback_response,
+    client_message, disk, disk_layer, server_message,
 };
 use eryx_server::service::{EryxService, PoolFactory};
 use eryx_vfs::GuestFs;
@@ -69,6 +69,76 @@ pub fn fs() -> GuestFs {
         .clone()
 }
 
+/// The store plugins of crates/eryx-store-plugins.
+pub const STORE_PLUGINS: [&str; 4] = ["s3", "gcs", "azure", "misbehaving"];
+
+/// The store plugin `name` (one of [`STORE_PLUGINS`]) as a component, built
+/// with the others from crates/eryx-store-plugins and encoded as
+/// `wasm-tools component new` does, once per process: what
+/// `--disk-store-plugin` takes.
+pub fn store_plugin_component(name: &str) -> &'static [u8] {
+    static COMPONENTS: OnceLock<HashMap<&'static str, Vec<u8>>> = OnceLock::new();
+    let components = COMPONENTS.get_or_init(|| {
+        let target = "wasm32-unknown-unknown";
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eryx-store-plugins/Cargo.toml");
+        let target_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("eryx-store-plugins");
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(["build", "--quiet", "--release", "--locked", "--workspace"])
+            .args(["--target", target, "--manifest-path"])
+            .arg(&manifest)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .status()
+            .expect("running cargo");
+        assert!(
+            status.success(),
+            "building the store plugins failed; is the {target} target installed \
+             (`rustup target add {target}`)?"
+        );
+        STORE_PLUGINS
+            .into_iter()
+            .map(|name| {
+                let module = target_dir
+                    .join(target)
+                    .join(format!("release/eryx_store_{name}.wasm"));
+                let component = wit_component::ComponentEncoder::default()
+                    .module(&std::fs::read(module).unwrap())
+                    .unwrap()
+                    .validate(true)
+                    .encode()
+                    .unwrap();
+                (name, component)
+            })
+            .collect()
+    });
+    &components[name]
+}
+
+/// The store plugin `name`, compiled once per process.
+pub fn store_plugin(name: &str) -> StorePlugin {
+    static PLUGINS: OnceLock<Mutex<HashMap<String, StorePlugin>>> = OnceLock::new();
+    let mut plugins = PLUGINS.get_or_init(Mutex::default).lock().unwrap();
+    plugins
+        .entry(name.to_string())
+        .or_insert_with(|| StorePlugin::new(store_plugin_component(name)).unwrap())
+        .clone()
+}
+
+/// Write the store plugin `name` into `dir`, for `--disk-store-plugin`.
+pub fn store_plugin_file(dir: &std::path::Path, name: &str) -> PathBuf {
+    let path = dir.join(format!("{name}.wasm"));
+    std::fs::write(&path, store_plugin_component(name)).unwrap();
+    path
+}
+
+/// A store a plugin reaches, with `config`.
+pub fn plugin_store(name: &str, config: &serde_json::Value) -> PluginStore {
+    PluginStore {
+        name: name.to_string(),
+        config: config.to_string().into_bytes(),
+    }
+}
+
 /// The production server binary, started with `args` on a port of its own.
 /// It stops when this is dropped.
 pub struct ServerProcess {
@@ -84,12 +154,24 @@ impl ServerProcess {
     /// `ERYX_TEST_EMBEDDED_DISK_FS` is set: then the server under test was
     /// built with one (`ERYX_DISK_FS_WASM`), and serves disks with that.
     pub async fn start(args: &[&str]) -> Self {
+        Self::start_with_plugins(args, &[]).await
+    }
+
+    /// Start the server as [`start`](Self::start) does, with the store
+    /// plugins `plugins` (of [`STORE_PLUGINS`]) as `--disk-store-plugin`s
+    /// under their own names.
+    pub async fn start_with_plugins(args: &[&str], plugins: &[&str]) -> Self {
         let files = tempfile::tempdir().unwrap();
         let mut disk_fs = Vec::new();
         if std::env::var_os("ERYX_TEST_EMBEDDED_DISK_FS").is_none() {
             let path = files.path().join("disk-fs.wasm");
             std::fs::write(&path, fs_component()).unwrap();
             disk_fs = vec!["--disk-fs".into(), path.into_os_string()];
+        }
+        for name in plugins {
+            let path = store_plugin_file(files.path(), name);
+            disk_fs.push("--disk-store-plugin".into());
+            disk_fs.push(format!("{name}={}", path.display()).into());
         }
         let addr = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -134,10 +216,14 @@ impl ServerProcess {
     }
 }
 
-/// What serves disks, with the default limits, no cache and no store of
-/// its own.
+/// What serves disks, with the default limits, the S3, Cloud Storage and
+/// Azure store plugins, no cache and no store of its own.
 pub fn disks_service() -> DiskService {
-    DiskService::new(fs()).unwrap()
+    ["s3", "gcs", "azure"]
+        .into_iter()
+        .fold(DiskService::new(fs()).unwrap(), |disks, name| {
+            disks.with_store_plugin(name, store_plugin(name))
+        })
 }
 
 /// A server that serves disks.
@@ -474,55 +560,71 @@ impl ObjectServer {
         Self { base, state }
     }
 
-    /// The store, with credentials for the objects under `prefix/` (which
-    /// it takes without checking them).
-    pub fn s3(&self, prefix: &str) -> S3Store {
-        S3Store {
-            endpoint: self.base.clone(),
-            region: "eu-west-1".to_string(),
-            bucket: BUCKET.to_string(),
-            prefix: format!("{prefix}/"),
-            access_key_id: "AKIDEXAMPLE".to_string(),
-            secret_access_key: "not-a-real-secret".to_string(),
-            session_token: "a-session-token".to_string(),
-            path_style: true,
-        }
+    /// The store, through the S3 plugin, with credentials for the objects
+    /// under `prefix/` (which it takes without checking them).
+    pub fn s3(&self, prefix: &str) -> PluginStore {
+        plugin_store(
+            "s3",
+            &serde_json::json!({
+                "endpoint": self.base,
+                "region": "eu-west-1",
+                "bucket": BUCKET,
+                "prefix": format!("{prefix}/"),
+                "access_key_id": "AKIDEXAMPLE",
+                "secret_access_key": "not-a-real-secret",
+                "session_token": "a-session-token",
+                "path_style": true,
+            }),
+        )
     }
 
     /// A disk's store: the objects under `prefix/`.
     pub fn store(&self, prefix: &str) -> Option<disk::Store> {
-        Some(disk::Store::S3(self.s3(prefix)))
+        Some(disk::Store::Plugin(self.s3(prefix)))
     }
 
     /// The version `root`, with its objects under `prefix/`, as a layer.
     pub fn layer(&self, root: &[u8], prefix: &str, cache_key: &str) -> DiskLayer {
         DiskLayer {
             root: root.to_vec(),
-            store: Some(disk_layer::Store::S3(self.s3(prefix))),
+            store: Some(disk_layer::Store::Plugin(self.s3(prefix))),
             cache_key: cache_key.to_string(),
         }
     }
 
-    /// The store as Cloud Storage, with a token for the objects under
-    /// `prefix/` (which it takes without checking what it allows).
-    pub fn gcs(&self, prefix: &str) -> GcsStore {
-        GcsStore {
-            endpoint: self.base.clone(),
-            bucket: BUCKET.to_string(),
-            prefix: format!("{prefix}/"),
-            access_token: GCS_TOKEN.to_string(),
-        }
+    /// The store through the Cloud Storage plugin, with `token` for the
+    /// objects under `prefix/`.
+    pub fn gcs_with(&self, prefix: &str, token: &str) -> PluginStore {
+        plugin_store(
+            "gcs",
+            &serde_json::json!({
+                "endpoint": self.base,
+                "bucket": BUCKET,
+                "prefix": format!("{prefix}/"),
+                "access_token": token,
+            }),
+        )
     }
 
-    /// The store as Azure Blob Storage, with a shared access signature for
-    /// the blobs under `prefix/`, written with the `?` before it.
-    pub fn azure(&self, prefix: &str) -> AzureStore {
-        AzureStore {
-            endpoint: self.base.clone(),
-            container: BUCKET.to_string(),
-            prefix: format!("{prefix}/"),
-            sas_token: format!("?{AZURE_SAS}"),
-        }
+    /// The store through the Cloud Storage plugin, with a token for the
+    /// objects under `prefix/` (which it takes without checking what it
+    /// allows).
+    pub fn gcs(&self, prefix: &str) -> PluginStore {
+        self.gcs_with(prefix, GCS_TOKEN)
+    }
+
+    /// The store through the Azure plugin, with a shared access signature
+    /// for the blobs under `prefix/`, written with the `?` before it.
+    pub fn azure(&self, prefix: &str) -> PluginStore {
+        plugin_store(
+            "azure",
+            &serde_json::json!({
+                "endpoint": self.base,
+                "container": BUCKET,
+                "prefix": format!("{prefix}/"),
+                "sas_token": format!("?{AZURE_SAS}"),
+            }),
+        )
     }
 
     /// Every object, by path: `/disks/PREFIX/HASH`.

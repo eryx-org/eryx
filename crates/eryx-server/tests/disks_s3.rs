@@ -1,6 +1,7 @@
 //! The whole of it, as a client of the shipped server has it: over gRPC, the
 //! shell's `git` clones a repository into a disk whose objects are in a
-//! real S3 service, and a later run greps the clone.
+//! real S3 service, reached through the S3 store plugin, and a later run
+//! greps the clone.
 //!
 //! Not run by default. It needs an S3 service with a bucket (one that checks
 //! signatures, such as LocalStack with `S3_SKIP_SIGNATURE_VALIDATION=0`),
@@ -26,10 +27,10 @@ mod common;
 
 use std::time::Instant;
 
-use common::{ServerProcess, disk, exchange};
+use common::{ServerProcess, disk, exchange, plugin_store};
 use eryx_server::proto::eryx::v1::{
-    ChildNetwork, Disk, ExecuteRequest, ExecuteResult, Language, NetworkConfig, ResourceLimits,
-    S3Store, child_network, disk as store,
+    ChildNetwork, Disk, ExecuteRequest, ExecuteResult, Language, NetworkConfig, PluginStore,
+    ResourceLimits, child_network, disk as store,
 };
 
 fn var(name: &str) -> String {
@@ -38,17 +39,20 @@ fn var(name: &str) -> String {
 
 /// Credentials for the store, and where one disk's objects go in the
 /// bucket: under a prefix for this run of the test, then `disk`.
-fn s3(run: u128, disk: &str) -> S3Store {
-    S3Store {
-        endpoint: var("ERYX_DISK_TEST_S3_ENDPOINT"),
-        region: std::env::var("ERYX_DISK_TEST_S3_REGION").unwrap_or("us-east-1".to_string()),
-        bucket: var("ERYX_DISK_TEST_S3_BUCKET"),
-        prefix: format!("tests/grpc-{run}/{disk}/"),
-        access_key_id: var("ERYX_DISK_TEST_S3_ACCESS_KEY_ID"),
-        secret_access_key: var("ERYX_DISK_TEST_S3_SECRET_ACCESS_KEY"),
-        session_token: std::env::var("ERYX_DISK_TEST_S3_SESSION_TOKEN").unwrap_or_default(),
-        path_style: true,
-    }
+fn s3(run: u128, disk: &str) -> PluginStore {
+    plugin_store(
+        "s3",
+        &serde_json::json!({
+            "endpoint": var("ERYX_DISK_TEST_S3_ENDPOINT"),
+            "region": std::env::var("ERYX_DISK_TEST_S3_REGION").unwrap_or("us-east-1".to_string()),
+            "bucket": var("ERYX_DISK_TEST_S3_BUCKET"),
+            "prefix": format!("tests/grpc-{run}/{disk}/"),
+            "access_key_id": var("ERYX_DISK_TEST_S3_ACCESS_KEY_ID"),
+            "secret_access_key": var("ERYX_DISK_TEST_S3_SECRET_ACCESS_KEY"),
+            "session_token": std::env::var("ERYX_DISK_TEST_S3_SESSION_TOKEN").ok(),
+            "path_style": true,
+        }),
+    )
 }
 
 fn run_id() -> u128 {
@@ -58,22 +62,25 @@ fn run_id() -> u128 {
         .as_nanos()
 }
 
-/// The server as shipped, with git as a shell command that may run its
-/// helpers, and room for a clone that takes a while.
+/// The server as shipped, with the S3 store plugin, git as a shell command
+/// that may run its helpers, and room for a clone that takes a while.
 async fn server(cache: &std::path::Path) -> ServerProcess {
     let git = format!("git={}", var("ERYX_TEST_GIT_WASM"));
-    ServerProcess::start(&[
-        "--shell-command",
-        &git,
-        "--shell-command-spawn",
-        "git",
-        "--max-execution-timeout-ms",
-        "900000",
-        "--disk-timeout-ms",
-        "900000",
-        "--disk-cache-dir",
-        cache.to_str().unwrap(),
-    ])
+    ServerProcess::start_with_plugins(
+        &[
+            "--shell-command",
+            &git,
+            "--shell-command-spawn",
+            "git",
+            "--max-execution-timeout-ms",
+            "900000",
+            "--disk-timeout-ms",
+            "900000",
+            "--disk-cache-dir",
+            cache.to_str().unwrap(),
+        ],
+        &["s3"],
+    )
     .await
 }
 
@@ -224,10 +231,14 @@ async fn clone_then_grep(store: impl Fn() -> Option<store::Store>, cache_key: &s
 }
 
 /// The client sends credentials for the disk's part of the bucket, and
-/// the server signs its own requests.
+/// the server's S3 plugin signs its requests with them.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs an S3 service, ERYX_TEST_GIT_WASM and the network: see the top of this file"]
 async fn git_clones_into_a_disk_with_s3_credentials() {
     let config = s3(run_id(), "tenant-c/work");
-    clone_then_grep(|| Some(store::Store::S3(config.clone())), "tenant-c/work").await;
+    clone_then_grep(
+        || Some(store::Store::Plugin(config.clone())),
+        "tenant-c/work",
+    )
+    .await;
 }

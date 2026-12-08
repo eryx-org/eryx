@@ -22,11 +22,9 @@
 //! - [`Cache`] is a local, bounded copy of objects that can be deleted at any
 //!   time.
 //! - [`HttpObjects`] reaches a store over URLs that carry their own
-//!   authorization: ones a [`UrlSigner`] of the caller's hands out, or ones
-//!   made from credentials the caller sent, each narrowed to a prefix the
-//!   way its store does it. [`S3Signer`] signs with S3 credentials,
-//!   [`GcsSigner`] sends a Cloud Storage token, and [`AzureSigner`] adds an
-//!   Azure shared access signature.
+//!   authorization, which a [`UrlSigner`] hands out for the objects the
+//!   disk names. What a store's protocol is, and what its credentials look
+//!   like, is the signer's business: eryx-server's are store plugins.
 //!
 //! # Manifest format
 //!
@@ -51,30 +49,18 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "http")]
-mod azure;
 mod cache;
 mod device;
 mod disk;
 #[cfg(feature = "http")]
-mod gcs;
-#[cfg(feature = "http")]
 mod http;
 mod manifest;
 mod objects;
-#[cfg(feature = "http")]
-mod s3;
 
-#[cfg(feature = "http")]
-pub use azure::{AzureConfig, AzureSigner};
 pub use cache::Cache;
 pub use device::{Device, DeviceError, Geometry, MemoryDevice};
 pub use disk::{Disk, DiskError, DiskOptions, Layer, Outcome, Stats, Trace};
 #[cfg(feature = "http")]
-pub use gcs::{GCS_ENDPOINT, GcsConfig, GcsSigner};
-#[cfg(feature = "http")]
 pub use http::{HttpObjects, SignedRequest, UrlSigner};
 pub use manifest::Manifest;
 pub use objects::{Access, DirObjects, Hash, MemoryObjects, ObjectError, ObjectRef, ObjectStore};
-#[cfg(feature = "http")]
-pub use s3::{S3Config, S3Signer};

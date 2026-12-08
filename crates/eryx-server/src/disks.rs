@@ -8,12 +8,12 @@
 //! *client* sent (where to mount, which version, where the objects are) and
 //! hashes the server computed itself.
 //!
-//! A disk's objects are reached one of these ways, the client's choice:
+//! A disk's objects are reached one of two ways, the client's choice:
 //!
-//! - Credentials the client sent, narrowed to the disk's prefix the way
-//!   each store does it: S3 credentials the server signs with, a Cloud
-//!   Storage token or an Azure shared access signature the server sends
-//!   with each request.
+//! - Through a store plugin of the server's (`--disk-store-plugin`,
+//!   [`StorePlugin`]): what knows an object store's protocol, and turns a
+//!   credential the client sent into requests for the objects the server
+//!   names. Nothing here knows any store's.
 //! - A directory of the server's own (`--disk-store-dir`).
 //!
 //! A disk can be made from layers: versions in stores of their own, read
@@ -24,6 +24,7 @@
 //! and gives each disk's new root, which the client keeps for the next
 //! run.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,9 +32,8 @@ use std::time::{Duration, Instant};
 use eryx::VolumeMount;
 use eryx::vfs::VfsError;
 use eryx_disk::{
-    AzureConfig, AzureSigner, Cache, Device as _, DirObjects, DiskError, DiskOptions, GCS_ENDPOINT,
-    GcsConfig, GcsSigner, Geometry, Hash, HttpObjects, Layer, ObjectError, ObjectStore, Outcome,
-    S3Config, S3Signer, UrlSigner,
+    Cache, Device as _, DirObjects, DiskError, DiskOptions, Geometry, Hash, HttpObjects, Layer,
+    ObjectStore, Outcome, UrlSigner,
 };
 use eryx_vfs::{GuestFs, GuestFsMount, GuestFsOptions, GuestFsUsage};
 use tokio::sync::Mutex;
@@ -41,6 +41,7 @@ use tonic::Status;
 
 use crate::mounts::{MountRoots, inside};
 use crate::proto::eryx::v1::{self as proto, DiskResult, DiskStats, Mount, disk, disk_layer};
+pub use crate::store_plugin::StorePlugin;
 
 /// One run's view of a disk: the chunks, as `eryx_disk` keeps them.
 type Chunks = eryx_disk::Disk;
@@ -72,8 +73,8 @@ const MAX_CACHE_KEY: usize = 256;
 /// Layers one disk may have. Each one's list of objects is read as the
 /// disk opens and held while it is mounted.
 const MAX_LAYERS: usize = 4;
-/// How long the server's own S3 signatures stay valid: each is used at once.
-const S3_EXPIRES: Duration = Duration::from_secs(15 * 60);
+/// Bytes a store plugin's config may have.
+const MAX_PLUGIN_CONFIG: usize = 64 << 10;
 /// The longest one request to a store may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// What one call into a disk's filesystem may take beyond
@@ -124,6 +125,7 @@ pub struct DiskService {
     client: reqwest::Client,
     cache: Option<Cache>,
     store_dir: Option<PathBuf>,
+    plugins: BTreeMap<String, Arc<StorePlugin>>,
     limits: DiskLimits,
 }
 
@@ -155,6 +157,7 @@ impl DiskService {
             client,
             cache: None,
             store_dir: None,
+            plugins: BTreeMap::new(),
             limits: DiskLimits::default(),
         })
     }
@@ -181,6 +184,29 @@ impl DiskService {
         self
     }
 
+    /// Reach the objects of disks whose store is `Disk.plugin` with this
+    /// name through `plugin`. The name is the `store` label of their
+    /// metrics too.
+    #[must_use]
+    pub fn with_store_plugin(mut self, name: impl Into<String>, plugin: StorePlugin) -> Self {
+        self.plugins.insert(name.into(), Arc::new(plugin));
+        self
+    }
+
+    /// The names of the store plugins, in order.
+    pub fn store_plugins(&self) -> impl Iterator<Item = &str> {
+        self.plugins.keys().map(String::as_str)
+    }
+
+    /// Register the disks' counters at zero for each store plugin (see
+    /// [`crate::metrics::register_zero`]), once the metrics recorder is
+    /// installed.
+    pub fn register_zero(&self) {
+        for name in self.store_plugins() {
+            register_zero_store(name);
+        }
+    }
+
     /// The limits on each request's disks.
     #[must_use]
     pub fn limits(&self) -> &DiskLimits {
@@ -190,25 +216,23 @@ impl DiskService {
 
 /// Where a disk's objects are, or a layer's.
 enum Store {
-    /// Behind URLs authorized here, in S3, Cloud Storage or Azure: the
-    /// metrics' `store` label says which.
-    Http(&'static str, Arc<dyn UrlSigner>),
+    /// Behind URLs the store plugin of this name signs, opened for the
+    /// disk.
+    Plugin(String, Arc<dyn UrlSigner>),
     /// In the server's directory of this name.
     Server(String),
 }
 
 impl Store {
-    /// The `store` label of the disks' metrics.
-    fn label(&self) -> &'static str {
+    /// The `store` label of the disks' metrics: the plugin's name, or
+    /// `server`.
+    fn label(&self) -> String {
         match self {
-            Self::Http(label, _) => label,
-            Self::Server(_) => "server",
+            Self::Plugin(name, _) => name.clone(),
+            Self::Server(_) => "server".to_string(),
         }
     }
 }
-
-/// The `store` label values of the disks' metrics.
-const STORES: [&str; 4] = ["s3", "gcs", "azure", "server"];
 
 /// A disk's layer, checked.
 struct LayerSpec {
@@ -331,9 +355,9 @@ pub fn check(
         };
         let store = match &disk.store {
             None => return Err(invalid("it needs a store")),
-            Some(disk::Store::S3(s3)) => s3_store(s3).map_err(|e| invalid(&e))?,
-            Some(disk::Store::Gcs(gcs)) => gcs_store(gcs).map_err(|e| invalid(&e))?,
-            Some(disk::Store::Azure(azure)) => azure_store(azure).map_err(|e| invalid(&e))?,
+            Some(disk::Store::Plugin(plugin)) => {
+                plugin_store(service, plugin, &format!("disk {path:?}"))?
+            }
             Some(disk::Store::Server(_)) if service.store_dir.is_none() => {
                 return Err(no_store_dir());
             }
@@ -353,10 +377,8 @@ pub fn check(
             }
             let store = match &layer.store {
                 None => return Err(invalid("it needs a store")),
-                Some(disk_layer::Store::S3(s3)) => s3_store(s3).map_err(|e| invalid(&e))?,
-                Some(disk_layer::Store::Gcs(gcs)) => gcs_store(gcs).map_err(|e| invalid(&e))?,
-                Some(disk_layer::Store::Azure(azure)) => {
-                    azure_store(azure).map_err(|e| invalid(&e))?
+                Some(disk_layer::Store::Plugin(plugin)) => {
+                    plugin_store(service, plugin, &format!("disk {path:?}: layer {i}"))?
                 }
                 Some(disk_layer::Store::Server(_)) if service.store_dir.is_none() => {
                     return Err(no_store_dir());
@@ -385,31 +407,54 @@ pub fn check(
     Ok(specs)
 }
 
-/// A request's S3 store.
-fn s3_store(s3: &proto::S3Store) -> Result<Store, String> {
-    Ok(Store::Http("s3", Arc::new(s3_signer(s3)?)))
-}
-
-/// A request's Cloud Storage store.
-fn gcs_store(gcs: &proto::GcsStore) -> Result<Store, String> {
-    Ok(Store::Http("gcs", Arc::new(gcs_signer(gcs)?)))
-}
-
-/// A request's Azure Blob Storage store.
-fn azure_store(azure: &proto::AzureStore) -> Result<Store, String> {
-    Ok(Store::Http("azure", Arc::new(azure_signer(azure)?)))
+/// A request's store reached through the plugin it names, opened now: a
+/// config the plugin refuses fails the request before anything runs.
+/// `context` says which disk (or layer) it is, as the status says it.
+fn plugin_store(
+    service: &DiskService,
+    plugin: &proto::PluginStore,
+    context: &str,
+) -> Result<Store, Status> {
+    let invalid =
+        |message: String| Status::invalid_argument(format!("disks: {context}: {message}"));
+    if !is_store_name(&plugin.name) {
+        return Err(invalid(
+            "plugin.name must be 1 to 64 of [A-Za-z0-9_-]".to_string(),
+        ));
+    }
+    let Some(opener) = service.plugins.get(&plugin.name) else {
+        return Err(Status::failed_precondition(format!(
+            "disks: {context}: this server has no store plugin {:?} (see --disk-store-plugin)",
+            plugin.name
+        )));
+    };
+    if plugin.config.len() > MAX_PLUGIN_CONFIG {
+        return Err(invalid(format!(
+            "plugin.config can have at most {MAX_PLUGIN_CONFIG} bytes"
+        )));
+    }
+    let opened = opener
+        .open(&plugin.config)
+        .map_err(|why| invalid(format!("store plugin {:?}: {why}", plugin.name)))?;
+    Ok(Store::Plugin(plugin.name.clone(), Arc::new(opened)))
 }
 
 /// A request's store on the server, by its name.
 fn server_store(name: &str) -> Result<Store, String> {
-    let plain = (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if !plain {
+    if !is_store_name(name) {
         return Err("the server store's name must be 1 to 64 of [A-Za-z0-9_-]".to_string());
     }
     Ok(Store::Server(name.to_string()))
+}
+
+/// Whether `name` can name a store, on the server or a plugin: 1 to 64 of
+/// `[A-Za-z0-9_-]`.
+#[must_use]
+pub fn is_store_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// The geometry of the new disk a request asks for.
@@ -452,92 +497,6 @@ fn new_geometry(disk: &proto::Disk, limits: &DiskLimits) -> Result<Geometry, Str
         chunk_max: chunk_bytes + 1,
         chunk_count,
     })
-}
-
-/// Refuse a request's store (`s3`, `gcs`, `azure`) that leaves one of these
-/// fields empty.
-fn required(store: &str, fields: &[(&str, &String)]) -> Result<(), String> {
-    match fields.iter().find(|(_, value)| value.is_empty()) {
-        Some((field, _)) => Err(format!("{store}.{field} is required")),
-        None => Ok(()),
-    }
-}
-
-/// The signer for a request's S3 store.
-fn s3_signer(s3: &proto::S3Store) -> Result<S3Signer, String> {
-    required(
-        "s3",
-        &[
-            ("endpoint", &s3.endpoint),
-            ("region", &s3.region),
-            ("bucket", &s3.bucket),
-            ("access_key_id", &s3.access_key_id),
-            ("secret_access_key", &s3.secret_access_key),
-        ],
-    )?;
-    S3Signer::new(S3Config {
-        endpoint: s3.endpoint.clone(),
-        region: s3.region.clone(),
-        bucket: s3.bucket.clone(),
-        prefix: s3.prefix.clone(),
-        access_key_id: s3.access_key_id.clone(),
-        secret_access_key: s3.secret_access_key.clone(),
-        session_token: (!s3.session_token.is_empty()).then(|| s3.session_token.clone()),
-        path_style: s3.path_style,
-        expires: S3_EXPIRES,
-        // Not every store that speaks S3 knows the checksum header, and
-        // signing for it protects nothing from whoever holds the
-        // credentials, as the server does here.
-        bind_content: false,
-    })
-    .map_err(|_| "s3.endpoint must be the service's URL, http or https, without a path".to_string())
-}
-
-/// The signer for a request's Cloud Storage store.
-fn gcs_signer(gcs: &proto::GcsStore) -> Result<GcsSigner, String> {
-    required(
-        "gcs",
-        &[("bucket", &gcs.bucket), ("access_token", &gcs.access_token)],
-    )?;
-    let endpoint = match gcs.endpoint.as_str() {
-        "" => GCS_ENDPOINT,
-        endpoint => endpoint,
-    };
-    GcsSigner::new(GcsConfig {
-        endpoint: endpoint.to_string(),
-        bucket: gcs.bucket.clone(),
-        prefix: gcs.prefix.clone(),
-        access_token: gcs.access_token.clone(),
-    })
-    .map_err(refused)
-}
-
-/// The signer for a request's Azure Blob Storage store.
-fn azure_signer(azure: &proto::AzureStore) -> Result<AzureSigner, String> {
-    required(
-        "azure",
-        &[
-            ("endpoint", &azure.endpoint),
-            ("container", &azure.container),
-            ("sas_token", &azure.sas_token),
-        ],
-    )?;
-    AzureSigner::new(AzureConfig {
-        endpoint: azure.endpoint.clone(),
-        container: azure.container.clone(),
-        prefix: azure.prefix.clone(),
-        sas_token: azure.sas_token.clone(),
-    })
-    .map_err(refused)
-}
-
-/// Why a store's signer refused what it was given, as it says it: which
-/// part, and never the credential.
-fn refused(error: ObjectError) -> String {
-    match error {
-        ObjectError::Failed(reason) => reason,
-        other => other.to_string(),
-    }
 }
 
 // ============================================================================
@@ -687,7 +646,7 @@ impl Disks {
 /// The objects in `store`.
 fn objects_in(service: &DiskService, store: &Store) -> Result<Arc<dyn ObjectStore>, String> {
     match store {
-        Store::Http(_, signer) => Ok(Arc::new(
+        Store::Plugin(_, signer) => Ok(Arc::new(
             HttpObjects::new(service.client.clone(), Arc::clone(signer))
                 .with_max_object_bytes(MAX_OBJECT_BYTES),
         )),
@@ -871,7 +830,7 @@ async fn finish(service: &DiskService, spec: DiskSpec, state: State, store: bool
     .unwrap_or_else(|_| (None, None, Some("they took too long to store".to_string())));
     match stored {
         (Some(outcome), usage, None) => {
-            record(label, &outcome);
+            record(&label, &outcome);
             if let Some(failure) = &outcome.failure {
                 // The code was told (its read failed); the operator wasn't.
                 tracing::warn!(
@@ -898,9 +857,10 @@ async fn finish(service: &DiskService, spec: DiskSpec, state: State, store: bool
         (outcome, usage, reason) => {
             let reason = reason.unwrap_or_else(|| "the disk was lost".to_string());
             tracing::warn!(disk = %path, %reason, "a disk's changes could not be stored");
-            metrics::counter!("eryx_disk_store_failures_total", "store" => label).increment(1);
+            metrics::counter!("eryx_disk_store_failures_total", "store" => label.clone())
+                .increment(1);
             if let Some(outcome) = &outcome {
-                record(label, outcome);
+                record(&label, outcome);
             }
             unchanged(
                 format!("the disk's changes could not be stored: {reason}"),
@@ -928,34 +888,39 @@ fn stats(outcome: &Outcome, usage: Option<GuestFsUsage>) -> DiskStats {
 }
 
 /// Count what a run asked of a disk's store.
-fn record(store: &'static str, outcome: &Outcome) {
+fn record(store: &str, outcome: &Outcome) {
     let stats = &outcome.stats;
     for (op, objects, bytes) in [
         ("get", stats.object_gets, stats.object_get_bytes),
         ("put", stats.object_puts, stats.object_put_bytes),
     ] {
-        metrics::counter!("eryx_disk_objects_total", "store" => store, "op" => op)
+        metrics::counter!("eryx_disk_objects_total", "store" => store.to_owned(), "op" => op)
             .increment(objects);
-        metrics::counter!("eryx_disk_object_bytes_total", "store" => store, "op" => op)
+        metrics::counter!("eryx_disk_object_bytes_total", "store" => store.to_owned(), "op" => op)
             .increment(bytes);
     }
     metrics::counter!("eryx_disk_cache_hits_total").increment(stats.cache_hits);
 }
 
-/// Register the disks' counters at zero (see
-/// [`crate::metrics::register_zero`]).
+/// Register the disks' counters at zero for the server's own store (see
+/// [`crate::metrics::register_zero`]); each store plugin's are registered
+/// with [`DiskService::register_zero`].
 pub(crate) fn register_zero() {
-    for store in STORES {
-        for result in ["ok", "error"] {
-            metrics::counter!("eryx_disk_opens_total", "store" => store, "result" => result)
-                .increment(0);
-        }
-        for op in ["get", "put"] {
-            metrics::counter!("eryx_disk_objects_total", "store" => store, "op" => op).increment(0);
-            metrics::counter!("eryx_disk_object_bytes_total", "store" => store, "op" => op)
-                .increment(0);
-        }
-        metrics::counter!("eryx_disk_store_failures_total", "store" => store).increment(0);
-    }
+    register_zero_store("server");
     metrics::counter!("eryx_disk_cache_hits_total").increment(0);
+}
+
+/// Register the disks' counters for the store labelled `store` at zero.
+fn register_zero_store(store: &str) {
+    for result in ["ok", "error"] {
+        metrics::counter!("eryx_disk_opens_total", "store" => store.to_owned(), "result" => result)
+            .increment(0);
+    }
+    for op in ["get", "put"] {
+        metrics::counter!("eryx_disk_objects_total", "store" => store.to_owned(), "op" => op)
+            .increment(0);
+        metrics::counter!("eryx_disk_object_bytes_total", "store" => store.to_owned(), "op" => op)
+            .increment(0);
+    }
+    metrics::counter!("eryx_disk_store_failures_total", "store" => store.to_owned()).increment(0);
 }
