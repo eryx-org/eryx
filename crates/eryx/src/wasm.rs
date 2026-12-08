@@ -1075,6 +1075,9 @@ pub struct MemoryTracker {
     /// For an execution, its children's memory pool, whose peak (with this
     /// guest's memory) is the execution's.
     children: Option<std::sync::Arc<crate::process::MemoryPool>>,
+    /// Its store's share of the process's [`MemoryBudget`](crate::MemoryBudget):
+    /// a guest command's is its share of the child memory pool instead.
+    pub(crate) budget: crate::budget::Share,
 }
 
 impl MemoryTracker {
@@ -1087,6 +1090,7 @@ impl MemoryTracker {
             #[cfg(any(feature = "unstable-vfs", feature = "shell"))]
             child: None,
             children: None,
+            budget: crate::budget::Share::default(),
         }
     }
 
@@ -1168,8 +1172,9 @@ impl ResourceLimiter for MemoryTracker {
         if let Some(child) = &mut self.child {
             return child.memory_growing(current, desired, maximum);
         }
-        #[cfg(not(any(feature = "unstable-vfs", feature = "shell")))]
-        let _ = current;
+        if !self.budget.grow(desired.saturating_sub(current) as u64) {
+            return Ok(false);
+        }
         if let Some(children) = &self.children {
             children.guest_grew(desired_u64);
         }
@@ -1190,9 +1195,11 @@ impl ResourceLimiter for MemoryTracker {
         if let Some(child) = &mut self.child {
             return child.table_growing(current, desired, maximum);
         }
-        #[cfg(not(any(feature = "unstable-vfs", feature = "shell")))]
-        let _ = current;
-        Ok(true)
+        // Table elements are host memory: a pointer each.
+        let elements = desired.saturating_sub(current) as u64;
+        Ok(self
+            .budget
+            .grow(elements.saturating_mul(std::mem::size_of::<usize>() as u64)))
     }
 }
 
@@ -1798,6 +1805,19 @@ impl ExecutorState {
     }
 }
 
+/// Reserve `store`'s start in the process's
+/// [`MemoryBudget`](crate::MemoryBudget), if there is one, before it's
+/// instantiated: waiting for room, and failing if none comes in time.
+pub(crate) async fn reserve_budget(store: &mut Store<ExecutorState>) -> Result<(), Error> {
+    if store.data_mut().memory_tracker.budget.reserve_start().await {
+        return Ok(());
+    }
+    Err(ErrorKind::ResourceLimit(
+        "no room in the process's memory budget to start a sandbox".to_owned(),
+    )
+    .into())
+}
+
 /// Create a store around `state` and instantiate `pre` into it, leaving
 /// `initial_fuel` in the tank for user code.
 ///
@@ -1819,6 +1839,7 @@ pub(crate) async fn instantiate_store(
     };
 
     let mut store = Store::new(pre.engine(), state);
+    reserve_budget(&mut store).await?;
     store.limiter(|state| &mut state.memory_tracker);
     store.set_epoch_deadline(u64::MAX / 2);
     set_fuel(&mut store, u64::MAX)?;
@@ -1828,6 +1849,7 @@ pub(crate) async fn instantiate_store(
         .instantiate_async(&mut store)
         .await
         .map_err(ErrorKind::wasm_component)?;
+    store.data_mut().memory_tracker.budget.started();
 
     set_fuel(&mut store, initial_fuel)?;
     Ok((store, bindings))
@@ -4612,7 +4634,7 @@ impl Executor {
     /// per-execution `state` replaces it here, before any export is called.
     async fn acquire_store(
         &self,
-        state: ExecutorState,
+        mut state: ExecutorState,
         memory_limit: Option<u64>,
         initial_fuel: u64,
     ) -> std::result::Result<(Store<ExecutorState>, Sandbox), Error> {
@@ -4625,6 +4647,10 @@ impl Executor {
             // carry that into this execution's peak.
             let baseline = store.data().memory_tracker.peak_memory_bytes();
             state.memory_tracker.observe(baseline);
+            // And its share of the memory budget, which holds what the
+            // store does.
+            state.memory_tracker.budget =
+                std::mem::take(&mut store.data_mut().memory_tracker.budget);
             *store.data_mut() = state;
             store
                 .set_fuel(initial_fuel)

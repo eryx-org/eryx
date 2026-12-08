@@ -359,6 +359,29 @@ use eryx::ResourceLimits;
 let limits = ResourceLimits::default().with_max_child_memory_bytes(512 * 1024 * 1024);
 ```
 
+## A Memory Budget for the Process
+
+Every limit above is per execution, so what a process's sandboxes hold together
+is bounded only by how many executions run at once. `MemoryBudget::install`
+caps that total, once per process. It counts every execution's store from
+instantiation (warm ones included), as a fixed 5 MiB for its stack and instance
+metadata plus its linear memory and tables, and every command its child memory
+pool charges. A new execution waits up to the given time for room to start in,
+reserving what stores have started with. A command waits up to
+`max_child_spawn_wait`, as it does for room in its own pool, and reserves what
+its earlier runs grew to. A running guest or command whose growth doesn't fit
+fails at once, as above. Sessions count too. The gRPC server sets it with
+`--max-total-memory-bytes`.
+
+```rust,no_run
+# extern crate eryx;
+use std::time::Duration;
+use eryx::MemoryBudget;
+
+let budget = MemoryBudget::install(4 << 30, Duration::from_secs(30)).unwrap();
+println!("{} of {} bytes in use", budget.used(), budget.limit());
+```
+
 ## Callback Invocation Limits
 
 Limit the total number of callback invocations to prevent abuse:

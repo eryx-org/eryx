@@ -67,6 +67,7 @@ macro_rules! unstable_pub {
     };
 }
 
+pub mod budget;
 #[cfg(feature = "preinit")]
 pub mod bundle;
 pub mod cache;
@@ -133,6 +134,7 @@ pub mod preinit {
     }
 }
 
+pub use budget::{AlreadyInstalled, MemoryBudget};
 pub use callback::{
     Callback, CallbackError, DynamicCallback, DynamicCallbackBuilder, NamespacedCallback,
     POSITIONAL_ARGS_KEY, PrefixCallback, PrefixHandler, TypedCallback, empty_schema,

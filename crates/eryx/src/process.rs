@@ -629,8 +629,16 @@ impl ChildBudget {
         let used = self.memory.used.load(Ordering::Relaxed) as u64;
         // Not counting the one refused.
         let others = self.live.load(Ordering::Relaxed).saturating_sub(1);
+        // Its own pool may have had room the server's budget didn't.
+        let server = crate::MemoryBudget::global().map_or_else(String::new, |budget| {
+            format!(
+                "; server memory: {} of {} MiB in use",
+                mib(budget.used()),
+                mib(budget.limit())
+            )
+        });
         format!(
-            "eryx: not enough memory for {cmd} (child memory pool full: {} of {} MiB in use; {others} commands running)\n",
+            "eryx: not enough memory for {cmd} (child memory pool full: {} of {} MiB in use; {others} commands running{server})\n",
             mib(used),
             mib(self.memory_limit as u64),
         )
@@ -2461,7 +2469,8 @@ pub(crate) struct MemoryPool {
 }
 
 impl MemoryPool {
-    /// Take `bytes` of the pool if they fit within `limit`.
+    /// Take `bytes` of the pool if they fit within `limit`, and within the
+    /// process's [`MemoryBudget`](crate::MemoryBudget) if one is installed.
     fn try_take(&self, limit: usize, bytes: usize) -> bool {
         let taken = self
             .used
@@ -2469,10 +2478,15 @@ impl MemoryPool {
                 used.checked_add(bytes).filter(|&u| u <= limit)
             })
             .is_ok();
-        if taken {
-            self.record();
+        if !taken {
+            return false;
         }
-        taken
+        if !crate::budget::take(bytes as u64) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            return false;
+        }
+        self.record();
+        true
     }
 
     /// Wake every spawn waiting for room.
@@ -2481,9 +2495,10 @@ impl MemoryPool {
     }
 
     /// Wait until `ready` gives something, retrying it each time memory or
-    /// a live slot is given back, or `None` once `until` passes.
+    /// a live slot is given back, here or to the process's memory budget,
+    /// or `None` once `until` passes.
     ///
-    /// The wake-up is registered before each try, so a release between a
+    /// The wake-ups are registered before each try, so a release between a
     /// failed try and the wait still wakes it.
     async fn wait_until<R>(
         &self,
@@ -2493,10 +2508,19 @@ impl MemoryPool {
         loop {
             let mut released = std::pin::pin!(self.released.notified());
             released.as_mut().enable();
+            let mut budget = std::pin::pin!(crate::budget::released());
+            // Polled once, so it's registered before the try below.
+            let _ = futures::poll!(budget.as_mut());
             if let Some(got) = ready() {
                 return Some(got);
             }
-            if tokio::time::timeout_at(until, released).await.is_err() {
+            let either = async {
+                tokio::select! {
+                    () = released => {}
+                    () = budget => {}
+                }
+            };
+            if tokio::time::timeout_at(until, either).await.is_err() {
                 return ready();
             }
         }
@@ -2632,8 +2656,8 @@ impl ChildMemory {
         if self.try_hold(bytes) {
             return true;
         }
-        // More than the whole pool: no release makes room for it.
-        if self.used.saturating_add(bytes) > self.limit {
+        // More than the whole pool or server budget: no release makes room.
+        if self.used.saturating_add(bytes) > self.limit || crate::budget::never_fits(bytes as u64) {
             self.refused = true;
             return false;
         }
@@ -2714,6 +2738,7 @@ impl Drop for ChildMemory {
     fn drop(&mut self) {
         self.pool.used.fetch_sub(self.held, Ordering::Relaxed);
         self.pool.in_use.fetch_sub(self.used, Ordering::Relaxed);
+        crate::budget::give(self.held as u64);
         self.pool.wake();
         // Only a run that was instantiated: one refused its initial memory
         // would teach its command a start it can't start with.
