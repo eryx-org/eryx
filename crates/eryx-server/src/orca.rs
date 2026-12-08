@@ -98,9 +98,6 @@ pub const STREAMS: &str = "eryx_orca_streams";
 /// Gauge of the last report's `application_utilization`.
 pub const APPLICATION_UTILIZATION: &str = "eryx_orca_application_utilization";
 
-/// Gauge of the last report's `rps_fractional`.
-pub const RPS: &str = "eryx_orca_rps";
-
 /// Gauge of the last report's `eps`.
 pub const EPS: &str = "eryx_orca_eps";
 
@@ -111,7 +108,6 @@ pub const UTILIZATION: &str = "eryx_orca_utilization";
 /// last one to write wins.
 fn record(report: &OrcaLoadReport) {
     metrics::gauge!(APPLICATION_UTILIZATION).set(report.application_utilization);
-    metrics::gauge!(RPS).set(report.rps_fractional);
     metrics::gauge!(EPS).set(report.eps);
     for (name, value) in &report.utilization {
         metrics::gauge!(UTILIZATION, "name" => name.clone()).set(*value);
@@ -371,7 +367,6 @@ mod tests {
         let rendered = handle.render();
         for series in [
             "eryx_orca_application_utilization 0.75",
-            "eryx_orca_rps 1",
             "eryx_orca_eps 0.5",
             r#"eryx_orca_utilization{name="python"} 0.5"#,
         ] {

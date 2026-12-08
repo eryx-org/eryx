@@ -601,8 +601,7 @@ Such a server takes no other network policy: a request's `network_config` may se
   | `eryx_execution_fuel_consumed` | histogram | | An execution's fuel (`ExecuteStats.fuel_consumed`). |
   | `eryx_executions_in_flight` | gauge | | Executions running now. |
   | `eryx_orca_streams` | gauge | | Open [ORCA load-report](#load-reports-for-client-balancing) streams: client connections balancing on this server's load. 0 means its clients balance without it. |
-  | `eryx_orca_application_utilization` | gauge | | The `application_utilization` of the last ORCA report built, from any stream. grpc-go's `weighted_round_robin` weights a server by `eryx_orca_rps / (eryx_orca_application_utilization + eryx_orca_eps / eryx_orca_rps * errorUtilizationPenalty)`. Absent until a stream opens. |
-  | `eryx_orca_rps` | gauge | | The last report's `rps_fractional` (always 1). |
+  | `eryx_orca_application_utilization` | gauge | | The `application_utilization` of the last ORCA report built, from any stream. grpc-go's `weighted_round_robin` weights a server by `1 / (eryx_orca_application_utilization + eryx_orca_eps * errorUtilizationPenalty)`, as the report's `rps_fractional` is always 1. Absent until a stream opens. |
   | `eryx_orca_eps` | gauge | | The last report's `eps`: the share of recent `Execute` calls that got no sandbox. |
   | `eryx_orca_utilization` | gauge | `name`: a pool (`python`, `javascript`, `shell`, `env:<name>`) or `memory` | The last report's `utilization` entries. A pool's series appears once a report includes it. |
   | `eryx_shell_executions_total` | counter | `exit_class`: `0`, `1`, `2`, `126`, `127`, `signal` (128+n), `other`, `none` (no exit status: it timed out, ran out of fuel, ...) | Finished shell scripts by exit status. |
