@@ -345,13 +345,16 @@ message Disk {
   // what the server reads back is checked against its name before
   // anything uses it, so a store can lose a disk but not alter one.
   oneof store {
-    // In S3, or a store that speaks its protocol, with credentials the
-    // server signs its own requests with.
-    S3Store s3 = 5;
     // In a directory of the server's (its --disk-store-dir), for a server
     // that runs alone or in development.
     ServerStore server = 6;
+    // In a store one of the server's plugins reaches (--disk-store-plugin),
+    // such as S3.
+    PluginStore plugin = 12;
   }
+  // Disk.s3 (S3Store), until S3 became a store plugin.
+  reserved 5;
+  reserved "s3";
 
   // For a new disk: the most it can ever hold, in bytes, files and the
   // filesystem's own records together, rounded up to whole chunks. A disk
@@ -407,41 +410,44 @@ message DiskLayer {
   // Where the layer's objects are, as Disk.store. One is required. The
   // server only reads it.
   oneof store {
-    S3Store s3 = 2;
     ServerStore server = 3;
+    PluginStore plugin = 5;
   }
+  // DiskLayer.s3, as Disk.s3.
+  reserved 2;
+  reserved "s3";
   // As Disk.cache_key, for the layer's objects. A layer every tenant's
   // disk is made from can have one key for all of them: what they read of
   // it is the same.
   string cache_key = 4;
 }
 
-// S3 credentials for the server to sign its requests with: see Disk.s3.
+// A store one of the server's store plugins reaches: see Disk.plugin.
 //
-// An object's key is `prefix` followed by its hash in lowercase hex. The
-// credentials are all that keeps the server to this disk's part of the
-// bucket, so make them temporary and scope them to the prefix: with AWS,
-// a role assumed with a session policy that allows s3:GetObject and
-// s3:PutObject on arn:aws:s3:::BUCKET/PREFIX* and nothing else (for a
-// layer, s3:GetObject alone). They're sent in plaintext over the gRPC
+// The plugin is a WebAssembly component the operator chose; it only moves
+// objects to and from its store, and the server checks every one it
+// fetches. Its config usually carries credentials, and they are all that
+// keeps the plugin to this disk's part of the store, so make them
+// temporary and scope them to it. With eryx-store-s3 and AWS: a role
+// assumed with a session policy that allows s3:GetObject and s3:PutObject
+// on arn:aws:s3:::BUCKET/PREFIX* and nothing else (for a layer,
+// s3:GetObject alone). The config is sent in plaintext over the gRPC
 // connection, like SecretConfig.value.
-message S3Store {
-  // The service's URL, without a bucket or a path:
-  // "https://s3.eu-west-1.amazonaws.com", "http://minio:9000".
-  string endpoint = 1;
-  // The region requests are signed for, such as "eu-west-1".
-  string region = 2;
-  string bucket = 3;
-  // What comes before an object's hash in its key, such as
-  // "tenant-12/home/". May be empty.
-  string prefix = 4;
-  string access_key_id = 5;
-  string secret_access_key = 6;
-  // For temporary credentials. Empty: none.
-  string session_token = 7;
-  // Put the bucket in the path (ENDPOINT/BUCKET/KEY) rather than the host
-  // name (BUCKET.ENDPOINT/KEY), as stores other than AWS's usually want.
-  bool path_style = 8;
+message PluginStore {
+  // Which plugin: a KIND the server was started with
+  // (--disk-store-plugin KIND=PATH; the server image has eryx-store-s3 as
+  // "s3"). One it doesn't have is INVALID_ARGUMENT.
+  string kind = 1;
+  // The plugin's config, in the form that plugin takes. Opaque to the
+  // server, and never logged. For eryx-store-s3, JSON:
+  // {"endpoint": "https://s3.eu-west-1.amazonaws.com", "region":
+  // "eu-west-1", "bucket": "...", "prefix": "tenant-12/home/",
+  // "access_key_id": "...", "secret_access_key": "...", "session_token":
+  // "...", "path_style": false}. An object's key is the prefix followed by
+  // its hash in lowercase hex. A config the plugin refuses fails the run
+  // before its code starts (FAILURE_KIND_SANDBOX_ERROR, with
+  // DiskResult.error).
+  bytes config = 2;
 }
 
 // A directory on the server: see Disk.server. Only on a server started

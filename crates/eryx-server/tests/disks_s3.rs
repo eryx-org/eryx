@@ -26,29 +26,30 @@ mod common;
 
 use std::time::Instant;
 
-use common::{ServerProcess, disk, exchange};
+use common::{ServerProcess, disk, exchange, s3_plugin_component, s3_plugin_store};
 use eryx_server::proto::eryx::v1::{
     ChildNetwork, Disk, ExecuteRequest, ExecuteResult, Language, NetworkConfig, ResourceLimits,
-    S3Store, child_network, disk as store,
+    child_network, disk as store,
 };
 
 fn var(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: see the top of this file"))
 }
 
-/// Credentials for the store, and where one disk's objects go in the
-/// bucket: under a prefix for this run of the test, then `disk`.
-fn s3(run: u128, disk: &str) -> S3Store {
-    S3Store {
-        endpoint: var("ERYX_DISK_TEST_S3_ENDPOINT"),
-        region: std::env::var("ERYX_DISK_TEST_S3_REGION").unwrap_or("us-east-1".to_string()),
-        bucket: var("ERYX_DISK_TEST_S3_BUCKET"),
-        prefix: format!("tests/grpc-{run}/{disk}/"),
-        access_key_id: var("ERYX_DISK_TEST_S3_ACCESS_KEY_ID"),
-        secret_access_key: var("ERYX_DISK_TEST_S3_SECRET_ACCESS_KEY"),
-        session_token: std::env::var("ERYX_DISK_TEST_S3_SESSION_TOKEN").unwrap_or_default(),
-        path_style: true,
-    }
+/// The S3 plugin's config: credentials for the store, and where one disk's
+/// objects go in the bucket, under a prefix for this run of the test, then
+/// `disk`.
+fn s3(run: u128, disk: &str) -> serde_json::Value {
+    serde_json::json!({
+        "endpoint": var("ERYX_DISK_TEST_S3_ENDPOINT"),
+        "region": std::env::var("ERYX_DISK_TEST_S3_REGION").unwrap_or("us-east-1".to_string()),
+        "bucket": var("ERYX_DISK_TEST_S3_BUCKET"),
+        "prefix": format!("tests/grpc-{run}/{disk}/"),
+        "access_key_id": var("ERYX_DISK_TEST_S3_ACCESS_KEY_ID"),
+        "secret_access_key": var("ERYX_DISK_TEST_S3_SECRET_ACCESS_KEY"),
+        "session_token": std::env::var("ERYX_DISK_TEST_S3_SESSION_TOKEN").ok(),
+        "path_style": true,
+    })
 }
 
 fn run_id() -> u128 {
@@ -59,10 +60,16 @@ fn run_id() -> u128 {
 }
 
 /// The server as shipped, with git as a shell command that may run its
-/// helpers, and room for a clone that takes a while.
+/// helpers, the S3 plugin, and room for a clone that takes a while.
 async fn server(cache: &std::path::Path) -> ServerProcess {
     let git = format!("git={}", var("ERYX_TEST_GIT_WASM"));
+    // Not in the cache's directory, which holds only the cache's files.
+    let plugin = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("eryx-store-s3.wasm");
+    std::fs::write(&plugin, s3_plugin_component()).unwrap();
+    let plugin = format!("s3={}", plugin.display());
     ServerProcess::start(&[
+        "--disk-store-plugin",
+        &plugin,
         "--shell-command",
         &git,
         "--shell-command-spawn",
@@ -223,11 +230,15 @@ async fn clone_then_grep(store: impl Fn() -> Option<store::Store>, cache_key: &s
     after.root
 }
 
-/// The client sends credentials for the disk's part of the bucket, and
-/// the server signs its own requests.
+/// The client sends credentials for the disk's part of the bucket, and the
+/// S3 plugin signs the server's requests with them.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs an S3 service, ERYX_TEST_GIT_WASM and the network: see the top of this file"]
 async fn git_clones_into_a_disk_with_s3_credentials() {
     let config = s3(run_id(), "tenant-c/work");
-    clone_then_grep(|| Some(store::Store::S3(config.clone())), "tenant-c/work").await;
+    clone_then_grep(
+        || Some(store::Store::Plugin(s3_plugin_store(&config))),
+        "tenant-c/work",
+    )
+    .await;
 }

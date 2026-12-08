@@ -12,15 +12,20 @@ files in one (`eryx-vfs`'s `GuestFsMount`), through the `Device` trait:
 This crate is the host's side, and holds to one rule: bytes a sandbox can
 influence are payload. They are copied, measured, hashed and stored, and
 never decoded, used as a name or branched on. There are no paths, file
-names or file metadata here, and no Wasmtime.
+names or file metadata here.
 
 - `Disk` is a device over an `ObjectStore`. It stages writes, uploads them
   in the background, reads ahead, and checks what it reads against its
   hash.
-- An `ObjectStore` is `MemoryObjects`, `DirObjects` (a directory), or
-  `HttpObjects` (feature `http`, on by default): URLs that carry their own
-  authorization, from a `UrlSigner` such as `S3Signer`, which signs them
-  from credentials.
+- An `ObjectStore` is `MemoryObjects`, `DirObjects` (a directory), or a
+  store a plugin reaches (`StorePlugin`, feature `plugin`, on by default):
+  a WebAssembly component that exports `eryx:object-store/objects`
+  ([`wit/object-store.wit`](wit/object-store.wit)) and moves objects to and
+  from its store over `wasi:http`, such as `eryx-store-s3` for S3. The
+  host decides which objects, checks each one fetched against its hash, and
+  decides which hosts a plugin may reach. A plugin runs in a Wasmtime of
+  its own, apart from the sandbox and its filesystem: it sees hashes and
+  bytes, never a path or a chunk's index.
 - A `Layer` is a version in another store that a disk was made from: what
   it names is read from there, and never stored again.
 - `Cache` is a bounded local copy of objects, scoped by a key.

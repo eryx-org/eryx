@@ -10,7 +10,9 @@
 //!
 //! A disk's objects are reached one of two ways, the client's choice:
 //!
-//! - S3 credentials the client sent, which the server signs with.
+//! - A store plugin of the operator's (`--disk-store-plugin`), with the
+//!   config the client sent: a WebAssembly component that moves objects to
+//!   and from its store, such as eryx-store-s3 for S3 ([`StorePlugin`]).
 //! - A directory of the server's own (`--disk-store-dir`).
 //!
 //! A disk can be made from layers: versions in stores of their own, read
@@ -21,6 +23,7 @@
 //! and gives each disk's new root, which the client keeps for the next
 //! run.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,8 +31,8 @@ use std::time::{Duration, Instant};
 use eryx::VolumeMount;
 use eryx::vfs::VfsError;
 use eryx_disk::{
-    Cache, Device as _, DirObjects, DiskError, DiskOptions, Geometry, Hash, HttpObjects, Layer,
-    ObjectStore, Outcome, S3Config, S3Signer,
+    Cache, Device as _, DirObjects, DiskError, DiskOptions, Geometry, Hash, Layer, ObjectStore,
+    Outcome, StorePlugin,
 };
 use eryx_vfs::{GuestFs, GuestFsMount, GuestFsOptions, GuestFsUsage};
 use tokio::sync::Mutex;
@@ -59,8 +62,9 @@ const MIN_CHUNKS: u64 = 16;
 pub const MAX_CHUNKS: u32 = 1 << 20;
 /// The largest object the server reads: a chunk and the byte naming its
 /// encoding, which is more than any manifest object a disk within
-/// [`DiskLimits::max_bytes`] has.
-const MAX_OBJECT_BYTES: usize = MAX_CHUNK_BYTES as usize + 1;
+/// [`DiskLimits::max_bytes`] has. Give it to a [`StorePlugin`]'s
+/// [`PluginPolicy`](eryx_disk::PluginPolicy) as its response limit.
+pub const MAX_OBJECT_BYTES: usize = MAX_CHUNK_BYTES as usize + 1;
 /// Chunk indexes a request may name as `hot`.
 const MAX_HOT: usize = 1024;
 /// Bytes a `cache_key` may have.
@@ -68,8 +72,6 @@ const MAX_CACHE_KEY: usize = 256;
 /// Layers one disk may have. Each one's list of objects is read as the
 /// disk opens and held while it is mounted.
 const MAX_LAYERS: usize = 4;
-/// How long the server's own S3 signatures stay valid: each is used at once.
-const S3_EXPIRES: Duration = Duration::from_secs(15 * 60);
 /// The longest one request to a store may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// What one call into a disk's filesystem may take beyond
@@ -120,6 +122,8 @@ pub struct DiskService {
     client: reqwest::Client,
     cache: Option<Cache>,
     store_dir: Option<PathBuf>,
+    /// The store plugins, by kind, with the kind as a metrics label.
+    plugins: HashMap<String, (&'static str, StorePlugin)>,
     limits: DiskLimits,
 }
 
@@ -151,6 +155,7 @@ impl DiskService {
             client,
             cache: None,
             store_dir: None,
+            plugins: HashMap::new(),
             limits: DiskLimits::default(),
         })
     }
@@ -177,6 +182,24 @@ impl DiskService {
         self
     }
 
+    /// Serve `Disk.plugin` stores of `kind` with `plugin`.
+    #[must_use]
+    pub fn with_store_plugin(mut self, kind: &str, plugin: StorePlugin) -> Self {
+        // ponytail: leaked so it can be a metrics label like the built-in
+        // stores'; the operator names a few kinds once, at startup.
+        let label: &'static str = kind.to_string().leak();
+        register_store_zero(label);
+        self.plugins.insert(kind.to_string(), (label, plugin));
+        self
+    }
+
+    /// The HTTP client stores are reached with: give it to a
+    /// [`StorePlugin`] too.
+    #[must_use]
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
     /// The limits on each request's disks.
     #[must_use]
     pub fn limits(&self) -> &DiskLimits {
@@ -186,24 +209,21 @@ impl DiskService {
 
 /// Where a disk's objects are, or a layer's.
 enum Store {
-    /// In S3, signed for here.
-    S3(Arc<S3Signer>),
     /// In the server's directory of this name.
     Server(String),
+    /// Where a plugin reaches, with the request's config for it.
+    Plugin(&'static str, StorePlugin, Vec<u8>),
 }
 
 impl Store {
     /// The `store` label of the disks' metrics.
     fn label(&self) -> &'static str {
         match self {
-            Self::S3(_) => "s3",
             Self::Server(_) => "server",
+            Self::Plugin(label, ..) => label,
         }
     }
 }
-
-/// The `store` label values of the disks' metrics.
-const STORES: [&str; 2] = ["s3", "server"];
 
 /// A disk's layer, checked.
 struct LayerSpec {
@@ -326,12 +346,14 @@ pub fn check(
         };
         let store = match &disk.store {
             None => return Err(invalid("it needs a store")),
-            Some(disk::Store::S3(s3)) => s3_store(s3).map_err(|e| invalid(&e))?,
             Some(disk::Store::Server(_)) if service.store_dir.is_none() => {
                 return Err(no_store_dir());
             }
             Some(disk::Store::Server(server)) => {
                 server_store(&server.name).map_err(|e| invalid(&e))?
+            }
+            Some(disk::Store::Plugin(plugin)) => {
+                plugin_store(service, plugin).map_err(|e| invalid(&e))?
             }
         };
         let mut layers = Vec::with_capacity(disk.layers.len());
@@ -346,12 +368,14 @@ pub fn check(
             }
             let store = match &layer.store {
                 None => return Err(invalid("it needs a store")),
-                Some(disk_layer::Store::S3(s3)) => s3_store(s3).map_err(|e| invalid(&e))?,
                 Some(disk_layer::Store::Server(_)) if service.store_dir.is_none() => {
                     return Err(no_store_dir());
                 }
                 Some(disk_layer::Store::Server(server)) => {
                     server_store(&server.name).map_err(|e| invalid(&e))?
+                }
+                Some(disk_layer::Store::Plugin(plugin)) => {
+                    plugin_store(service, plugin).map_err(|e| invalid(&e))?
                 }
             };
             layers.push(LayerSpec {
@@ -374,9 +398,15 @@ pub fn check(
     Ok(specs)
 }
 
-/// A request's S3 store.
-fn s3_store(s3: &proto::S3Store) -> Result<Store, String> {
-    Ok(Store::S3(Arc::new(s3_signer(s3)?)))
+/// A request's store that a plugin of the server's reaches.
+fn plugin_store(service: &DiskService, store: &proto::PluginStore) -> Result<Store, String> {
+    let Some((label, plugin)) = service.plugins.get(&store.kind) else {
+        return Err(format!(
+            "plugin.kind {:?} isn't a store plugin this server has (--disk-store-plugin)",
+            store.kind
+        ));
+    };
+    Ok(Store::Plugin(label, plugin.clone(), store.config.clone()))
 }
 
 /// A request's store on the server, by its name.
@@ -431,37 +461,6 @@ fn new_geometry(disk: &proto::Disk, limits: &DiskLimits) -> Result<Geometry, Str
         chunk_max: chunk_bytes + 1,
         chunk_count,
     })
-}
-
-/// The signer for a request's S3 store.
-fn s3_signer(s3: &proto::S3Store) -> Result<S3Signer, String> {
-    for (field, value) in [
-        ("endpoint", &s3.endpoint),
-        ("region", &s3.region),
-        ("bucket", &s3.bucket),
-        ("access_key_id", &s3.access_key_id),
-        ("secret_access_key", &s3.secret_access_key),
-    ] {
-        if value.is_empty() {
-            return Err(format!("s3.{field} is required"));
-        }
-    }
-    S3Signer::new(S3Config {
-        endpoint: s3.endpoint.clone(),
-        region: s3.region.clone(),
-        bucket: s3.bucket.clone(),
-        prefix: s3.prefix.clone(),
-        access_key_id: s3.access_key_id.clone(),
-        secret_access_key: s3.secret_access_key.clone(),
-        session_token: (!s3.session_token.is_empty()).then(|| s3.session_token.clone()),
-        path_style: s3.path_style,
-        expires: S3_EXPIRES,
-        // Not every store that speaks S3 knows the checksum header, and
-        // signing for it protects nothing from whoever holds the
-        // credentials, as the server does here.
-        bind_content: false,
-    })
-    .map_err(|_| "s3.endpoint must be the service's URL, http or https, without a path".to_string())
 }
 
 // ============================================================================
@@ -609,11 +608,13 @@ impl Disks {
 }
 
 /// The objects in `store`.
-fn objects_in(service: &DiskService, store: &Store) -> Result<Arc<dyn ObjectStore>, String> {
+async fn objects_in(service: &DiskService, store: &Store) -> Result<Arc<dyn ObjectStore>, String> {
     match store {
-        Store::S3(signer) => Ok(Arc::new(
-            HttpObjects::new(service.client.clone(), Arc::clone(signer) as _)
-                .with_max_object_bytes(MAX_OBJECT_BYTES),
+        Store::Plugin(_, plugin, config) => Ok(Arc::new(
+            plugin
+                .open(config.clone())
+                .await
+                .map_err(|e| e.to_string())?,
         )),
         Store::Server(name) => {
             // `check` refuses a server store on a server without the
@@ -643,11 +644,11 @@ async fn open(
     spec: &DiskSpec,
 ) -> Result<(GuestFsMount, Arc<Mutex<Chunks>>), String> {
     let limits = &service.limits;
-    let objects = objects_in(service, &spec.store)?;
+    let objects = objects_in(service, &spec.store).await?;
     let mut layers = Vec::with_capacity(spec.layers.len());
     for layer in &spec.layers {
         layers.push(Layer {
-            objects: objects_in(service, &layer.store)?,
+            objects: objects_in(service, &layer.store).await?,
             root: layer.root,
             cache: cache(service, &layer.cache_key),
         });
@@ -869,17 +870,21 @@ fn record(store: &'static str, outcome: &Outcome) {
 /// Register the disks' counters at zero (see
 /// [`crate::metrics::register_zero`]).
 pub(crate) fn register_zero() {
-    for store in STORES {
-        for result in ["ok", "error"] {
-            metrics::counter!("eryx_disk_opens_total", "store" => store, "result" => result)
-                .increment(0);
-        }
-        for op in ["get", "put"] {
-            metrics::counter!("eryx_disk_objects_total", "store" => store, "op" => op).increment(0);
-            metrics::counter!("eryx_disk_object_bytes_total", "store" => store, "op" => op)
-                .increment(0);
-        }
-        metrics::counter!("eryx_disk_store_failures_total", "store" => store).increment(0);
-    }
+    register_store_zero("server");
     metrics::counter!("eryx_disk_cache_hits_total").increment(0);
+}
+
+/// Register one `store` label's counters at zero: the server's own, and each
+/// store plugin's kind as it is added.
+fn register_store_zero(store: &'static str) {
+    for result in ["ok", "error"] {
+        metrics::counter!("eryx_disk_opens_total", "store" => store, "result" => result)
+            .increment(0);
+    }
+    for op in ["get", "put"] {
+        metrics::counter!("eryx_disk_objects_total", "store" => store, "op" => op).increment(0);
+        metrics::counter!("eryx_disk_object_bytes_total", "store" => store, "op" => op)
+            .increment(0);
+    }
+    metrics::counter!("eryx_disk_store_failures_total", "store" => store).increment(0);
 }

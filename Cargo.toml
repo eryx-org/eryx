@@ -5,7 +5,12 @@ members = ["crates/*"]
 # the bundler (wasm32-wasip2) build only for wasm and pin their dependencies
 # (brush, rolldown) with their own locks. The filesystem guest
 # (wasm32-unknown-unknown) builds only for wasm too.
-exclude = ["crates/eryx-guest-shell", "crates/eryx-bundler", "crates/eryx-guest-fs"]
+exclude = [
+    "crates/eryx-guest-shell",
+    "crates/eryx-bundler",
+    "crates/eryx-guest-fs",
+    "crates/eryx-store-s3",
+]
 
 # Dev tools (install via cargo or mise):
 # - cargo-nextest: Fast test runner (`cargo nextest run`)
@@ -25,9 +30,6 @@ authors = ["Ben Sully <ben.sully88@gmail.com>"]
 # Self-explanatory crates are left unannotated.
 anyhow = "1.0"
 async-trait = "0.1"
-# S3 request signing for disks (eryx-disk): the AWS SDK's own signer.
-aws-credential-types = "1.2"
-aws-sigv4 = { version = "1.6", default-features = false, features = ["sign-http", "http1"] }
 base64 = "0.23"
 bytes = "1"
 blake3 = "1.8"
@@ -135,6 +137,9 @@ wasmtime = { version = "51.0.0", default-features = false, features = [
 ] }
 wasmtime-wasi = "51.0.0"
 wasmtime-wasi-io = "51.0.0"
+# Store plugins' wasi:http (eryx-disk, feature `plugin`). The host sends
+# their requests itself, so not `default-send-request`.
+wasmtime-wasi-http = { version = "51.0.0", default-features = false, features = ["p3", "component-model-async"] }
 # Only for `VMOffsets`, to size children's instance metadata (#942). It
 # must be exactly the version wasmtime itself uses: move this pin with every
 # wasmtime bump (Renovate groups it with wasmtime). A hand bump of wasmtime

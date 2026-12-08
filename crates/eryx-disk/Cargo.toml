@@ -14,32 +14,30 @@ readme = "README.md"
 publish = false
 
 [features]
-default = ["http"]
-## Objects behind signed URLs (`HttpObjects`) and an S3 signer (`S3Signer`).
-http = [
-    "dep:aws-credential-types",
-    "dep:aws-sigv4",
-    "dep:base64",
+default = ["plugin"]
+## Object stores that are WebAssembly components (`StorePlugin`), which reach
+## their stores over `wasi:http` (`wit/object-store.wit`).
+plugin = [
     "dep:http",
+    "dep:http-body",
+    "dep:http-body-util",
     "dep:reqwest",
-    "dep:url",
+    "dep:wasmtime",
+    "dep:wasmtime-wasi",
+    "dep:wasmtime-wasi-http",
 ]
 
 # CI checks eryx's feature powerset with `cargo check-all-features -- -p eryx`,
 # which runs once per workspace package with that package's features but
-# always `-p eryx`, so `http` (a feature of this package) would be passed to
+# always `-p eryx`, so `plugin` (a feature of this package) would be passed to
 # eryx. Leave it out of the powerset. The workspace's builds have it on;
-# without it the crate is two modules shorter (`cargo clippy -p eryx-disk
+# without it the crate has no plugin module (`cargo clippy -p eryx-disk
 # --no-default-features --all-targets`), which no CI job builds.
 [package.metadata.cargo-all-features]
-denylist = ["http"]
+denylist = ["plugin"]
 
 [dependencies]
 async-trait.workspace = true
-# S3Signer signs with the AWS SDK's signer.
-aws-credential-types = { workspace = true, optional = true }
-aws-sigv4 = { workspace = true, optional = true }
-base64 = { workspace = true, optional = true }
 bytes.workspace = true
 # The device trait a disk implements, which eryx-vfs's router serves to the
 # filesystem guest.
@@ -47,17 +45,22 @@ eryx-vfs.workspace = true
 futures.workspace = true
 hex.workspace = true
 http = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
+http-body = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+# A plugin's requests are sent with the caller's client.
+reqwest = { workspace = true, optional = true, features = ["stream"] }
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
-url = { workspace = true, optional = true }
+wasmtime = { workspace = true, optional = true }
+wasmtime-wasi = { workspace = true, optional = true }
+wasmtime-wasi-http = { workspace = true, optional = true }
 
 [dev-dependencies]
-# tests/s3.rs makes requests of its own beside the store's.
 reqwest.workspace = true
 # reqwest makes no client without a TLS provider, even for plain HTTP.
 rustls = { workspace = true, features = ["aws-lc-rs"] }
+serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
 

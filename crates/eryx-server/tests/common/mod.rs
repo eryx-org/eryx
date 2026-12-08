@@ -13,7 +13,7 @@ use eryx_server::disks::DiskService;
 use eryx_server::proto::eryx::v1::eryx_client::EryxClient;
 use eryx_server::proto::eryx::v1::{
     CallbackDeclaration, CallbackOutcome, CallbackResponse, ClientMessage, Disk, DiskLayer,
-    ExecuteRequest, ExecuteResult, Language, S3Store, ServerStore, callback_response,
+    ExecuteRequest, ExecuteResult, Language, PluginStore, ServerStore, callback_response,
     client_message, disk, disk_layer, server_message,
 };
 use eryx_server::service::{EryxService, PoolFactory};
@@ -58,6 +58,46 @@ pub fn fs_component() -> &'static [u8] {
             .encode()
             .unwrap()
     })
+}
+
+/// The S3 store plugin (crates/eryx-store-s3), built once per process:
+/// what `--disk-store-plugin` takes.
+pub fn s3_plugin_component() -> &'static [u8] {
+    static COMPONENT: OnceLock<Vec<u8>> = OnceLock::new();
+    COMPONENT.get_or_init(|| {
+        let target = "wasm32-wasip3";
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eryx-store-s3/Cargo.toml");
+        let target_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("eryx-store-s3");
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(["build", "--quiet", "--release", "--locked"])
+            .args(["--target", target, "--manifest-path"])
+            .arg(&manifest)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .status()
+            .expect("running cargo");
+        assert!(
+            status.success(),
+            "building the S3 store plugin failed; is the {target} target installed?"
+        );
+        std::fs::read(target_dir.join(target).join("release/eryx_store_s3.wasm")).unwrap()
+    })
+}
+
+/// What serves disks, with the S3 plugin as store kind "s3" under `policy`.
+pub fn disks_service_with_s3_plugin(policy: eryx_disk::PluginPolicy) -> DiskService {
+    let disks = DiskService::new(fs()).unwrap();
+    let plugin =
+        eryx_disk::StorePlugin::new(s3_plugin_component(), disks.client().clone(), policy).unwrap();
+    disks.with_store_plugin("s3", plugin)
+}
+
+/// A store the S3 plugin (kind "s3") reaches with `config`.
+pub fn s3_plugin_store(config: &serde_json::Value) -> PluginStore {
+    PluginStore {
+        kind: "s3".to_string(),
+        config: config.to_string().into_bytes(),
+    }
 }
 
 /// The disk filesystem guest, compiled once per process.
@@ -133,9 +173,9 @@ impl ServerProcess {
 }
 
 /// What serves disks, with the default limits, no cache and no store of
-/// its own.
+/// its own, and the S3 plugin as store kind "s3".
 pub fn disks_service() -> DiskService {
-    DiskService::new(fs()).unwrap()
+    disks_service_with_s3_plugin(eryx_disk::PluginPolicy::default())
 }
 
 /// A server that serves disks.
@@ -403,7 +443,7 @@ pub struct StoreState {
 /// An object store that speaks enough of S3 for a disk, with its bucket
 /// in the path: a `PUT` stores its body under its path and a `GET` serves
 /// it, if the request is signed the S3 way. The signature isn't checked: a
-/// real S3 does that (`tests/disks_s3.rs`, and eryx-disk's own tests).
+/// real S3 does that (`tests/disks_s3.rs`).
 pub struct ObjectServer {
     /// `http://127.0.0.1:PORT`.
     pub base: String,
@@ -449,31 +489,31 @@ impl ObjectServer {
         Self { base, state }
     }
 
-    /// The store, with credentials for the objects under `prefix/` (which
-    /// it takes without checking them).
-    pub fn s3(&self, prefix: &str) -> S3Store {
-        S3Store {
-            endpoint: self.base.clone(),
-            region: "eu-west-1".to_string(),
-            bucket: BUCKET.to_string(),
-            prefix: format!("{prefix}/"),
-            access_key_id: "AKIDEXAMPLE".to_string(),
-            secret_access_key: "not-a-real-secret".to_string(),
-            session_token: "a-session-token".to_string(),
-            path_style: true,
-        }
+    /// The S3 plugin's config for this store, with credentials for the
+    /// objects under `prefix/` (which it takes without checking them).
+    pub fn s3(&self, prefix: &str) -> serde_json::Value {
+        serde_json::json!({
+            "endpoint": self.base,
+            "region": "eu-west-1",
+            "bucket": BUCKET,
+            "prefix": format!("{prefix}/"),
+            "access_key_id": "AKIDEXAMPLE",
+            "secret_access_key": "not-a-real-secret", // pragma: allowlist secret
+            "session_token": "a-session-token",
+            "path_style": true,
+        })
     }
 
-    /// A disk's store: the objects under `prefix/`.
+    /// A disk's store: the objects under `prefix/`, through the S3 plugin.
     pub fn store(&self, prefix: &str) -> Option<disk::Store> {
-        Some(disk::Store::S3(self.s3(prefix)))
+        Some(disk::Store::Plugin(s3_plugin_store(&self.s3(prefix))))
     }
 
     /// The version `root`, with its objects under `prefix/`, as a layer.
     pub fn layer(&self, root: &[u8], prefix: &str, cache_key: &str) -> DiskLayer {
         DiskLayer {
             root: root.to_vec(),
-            store: Some(disk_layer::Store::S3(self.s3(prefix))),
+            store: Some(disk_layer::Store::Plugin(s3_plugin_store(&self.s3(prefix)))),
             cache_key: cache_key.to_string(),
         }
     }

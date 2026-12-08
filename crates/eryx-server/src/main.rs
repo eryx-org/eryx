@@ -372,6 +372,26 @@ struct Args {
     #[arg(long, env = "ERYX_DISK_STORE_DIR", value_name = "DIR")]
     disk_store_dir: Option<PathBuf>,
 
+    /// A store plugin, as KIND=PATH: a component that exports
+    /// `eryx:object-store/objects` (crates/eryx-disk/wit/object-store.wit),
+    /// such as crates/eryx-store-s3. Requests keep disks in its store with
+    /// `Disk.plugin.kind` KIND. Repeat for more kinds (in the environment,
+    /// separate them with commas). The server image has eryx-store-s3 as
+    /// `s3`.
+    #[arg(
+        long,
+        env = "ERYX_DISK_STORE_PLUGIN",
+        value_name = "KIND=PATH",
+        value_delimiter = ','
+    )]
+    disk_store_plugin: Vec<String>,
+
+    /// The hosts a store plugin may make requests of, as
+    /// KIND=HOST[,HOST...]: a name, or `*.` and a suffix
+    /// (`s3=*.amazonaws.com`). Without it, a plugin may reach any host.
+    #[arg(long, value_name = "KIND=HOSTS")]
+    disk_store_plugin_hosts: Vec<String>,
+
     /// Let requests set `network_config.allow_plaintext_secrets`, which sends
     /// real secret values over unencrypted connections. Without it, such
     /// requests are rejected and secrets are only substituted over TLS.
@@ -1183,6 +1203,38 @@ async fn disk_service(args: &Args) -> Result<Option<DiskService>, Box<dyn std::e
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("--disk-store-dir: failed to create {}: {e}", dir.display()))?;
         disks = disks.with_store_dir(dir);
+    }
+    let mut hosts: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
+    for flag in &args.disk_store_plugin_hosts {
+        let (kind, list) = flag
+            .split_once('=')
+            .ok_or_else(|| format!("--disk-store-plugin-hosts {flag:?}: not KIND=HOSTS"))?;
+        hosts.insert(kind, list.split(',').map(str::to_string).collect());
+    }
+    for flag in &args.disk_store_plugin {
+        let (kind, path) = flag
+            .split_once('=')
+            .ok_or_else(|| format!("--disk-store-plugin {flag:?}: not KIND=PATH"))?;
+        let component = std::fs::read(path)
+            .map_err(|e| format!("--disk-store-plugin: failed to read {path}: {e}"))?;
+        let policy = eryx_disk::PluginPolicy {
+            allowed_hosts: hosts.remove(kind).unwrap_or_default(),
+            max_response_bytes: eryx_server::disks::MAX_OBJECT_BYTES,
+            ..eryx_disk::PluginPolicy::default()
+        };
+        let client = disks.client().clone();
+        let plugin = tokio::task::spawn_blocking(move || {
+            eryx_disk::StorePlugin::new(&component, client, policy)
+        })
+        .await?
+        .map_err(|e| format!("--disk-store-plugin {kind}: can't be used: {e:#}"))?;
+        tracing::info!(kind, path, "store plugin");
+        disks = disks.with_store_plugin(kind, plugin);
+    }
+    if let Some(kind) = hosts.keys().next() {
+        return Err(
+            format!("--disk-store-plugin-hosts {kind}: no such --disk-store-plugin").into(),
+        );
     }
     tracing::info!(
         ?limits,
