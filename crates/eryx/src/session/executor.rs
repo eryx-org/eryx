@@ -1401,6 +1401,7 @@ impl SessionExecutor {
         // Create store
         let mut store = Store::new(executor.engine(), state);
 
+        crate::wasm::reserve_budget(&mut store).await?;
         // Register the memory tracker as a resource limiter
         store.limiter(|state| &mut state.memory_tracker);
 
@@ -1494,6 +1495,7 @@ impl SessionExecutor {
         // Create store
         let mut store = Store::new(executor.engine(), state);
 
+        crate::wasm::reserve_budget(&mut store).await?;
         // Register the memory tracker as a resource limiter
         store.limiter(|state| &mut state.memory_tracker);
 
@@ -2120,6 +2122,7 @@ impl SessionExecutor {
         // Create new store
         let mut store = Store::new(self.executor.engine(), state);
 
+        crate::wasm::reserve_budget(&mut store).await?;
         // Register the memory tracker as a resource limiter
         store.limiter(|state| &mut state.memory_tracker);
 

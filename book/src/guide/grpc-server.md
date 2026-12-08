@@ -36,6 +36,7 @@ Every flag also has an environment variable, so the server is easy to configure 
 | `--pool-min-idle` | `ERYX_POOL_MIN_IDLE` | `1` | Idle sandboxes kept warm for low-latency acquisition. |
 | `--pool-acquire-timeout-secs` | `ERYX_POOL_ACQUIRE_TIMEOUT_SECS` | `30` | How long a request waits for a free sandbox before failing with `UNAVAILABLE`. |
 | `--pool-idle-timeout-secs` | `ERYX_POOL_IDLE_TIMEOUT_SECS` | `300` | How long a sandbox beyond `--pool-min-idle` may sit idle before it is evicted. |
+| `--max-total-memory-bytes` | `ERYX_MAX_TOTAL_MEMORY_BYTES` | unset | The most memory every sandbox in the server may hold together. See [Memory budget](#memory-budget). |
 | `--max-message-size` | `ERYX_MAX_MESSAGE_SIZE` | `33554432` (32 MiB) | Largest gRPC message accepted or sent, in bytes. Clients must raise their own limits to match. |
 | `--max-concurrent-streams` | `ERYX_MAX_CONCURRENT_STREAMS` | `200` | Concurrent RPCs per client connection. Further RPCs on that connection wait for a free stream. |
 | `--http2-keepalive-interval-secs` | `ERYX_HTTP2_KEEPALIVE_INTERVAL_SECS` | `60` | Interval between HTTP/2 keepalive pings to each client; `0` disables them. |
@@ -170,6 +171,19 @@ readinessProbe:
 
 During shutdown the listener closes, so new probes fail to connect.
 
+### Memory budget
+
+Without `--max-total-memory-bytes`, the only bound on a server's memory is `--pool-max-size` times what one execution may hold: `--max-memory-bytes` for its guest, plus `--max-child-memory-bytes` for a shell execution's commands. A pool sized for that worst case is small. Most of the time almost all of it sits unused, and an execution waiting on a `sleep` or a socket still holds one of the few slots.
+
+With a budget set, the server counts what its sandboxes actually hold, and `--pool-max-size` only bounds how many executions run at once:
+
+- **What's counted:** each execution's store from the moment it's instantiated (warm ones included), as a fixed 5 MiB for its stack and instance metadata plus its linear memory and tables, and each command a shell execution runs, as its own child memory pool charges it. Memory is given back when the store or command ends, because linear memory never shrinks.
+- **Waiting for room:** a new execution reserves what an execution's store has started with, and waits up to `--pool-acquire-timeout-secs` for room. If none comes, it fails with `FAILURE_KIND_SANDBOX_ERROR`. A command a script spawns reserves what that command's recent runs peaked at (see [Resource limits](resource-limits.md)) and waits up to `--max-child-spawn-wait-secs`, as it does for room in its own pool. A refused command's stderr says how much of the server's memory is in use.
+- **No waiting once running:** a guest or command that's already running and can't grow gets an ordinary out-of-memory error at once. It could otherwise wait on memory only its own exit gives back.
+- **Limits:** a command's first run after the server starts has no history, so it reserves only what it needs to start. If memory runs short, its growth is refused rather than waited for.
+
+The `eryx_memory_budget_used_bytes`, `eryx_memory_budget_limit_bytes` and `eryx_memory_budget_store_start_bytes` gauges show it, and [load reports](#load-reports-for-client-balancing) include it.
+
 ### Load reports for client balancing
 
 Clients that spread calls over several servers with gRPC's `round_robin` can't see how busy each one is. A call that lands on a server whose pool is full waits `--pool-acquire-timeout-secs`, then fails with `UNAVAILABLE`, even while other servers sit idle. To avoid that, the server reports its load over [ORCA](https://github.com/grpc/proposal/blob/master/A51-custom-backend-metrics.md): the out-of-band `xds.service.orca.v3.OpenRcaService/StreamCoreMetrics` stream, on the gRPC port. gRPC's `weighted_round_robin` balancer reads these reports.
@@ -178,8 +192,8 @@ Each report carries:
 
 | Field | Value |
 |-------|-------|
-| `application_utilization` | The busiest pool, as `(in_use + 1) / (max_size + 1)`. `1.0` means a new call to that pool waits for a sandbox. It doesn't go above 1.0 however many calls are already waiting. The `+ 1` keeps an idle server above 0, because grpc-go ignores reports with a utilization of 0: an idle server would otherwise get the average weight, not the highest. |
-| `utilization` | Each pool created so far, as `in_use / max_size`, keyed `python`, `javascript`, `shell` or `env:<name>` for an [environment](#environments)'s pool. A pool for a language or environment nobody has asked for yet isn't listed. |
+| `application_utilization` | The busiest pool, as `(in_use + 1) / (max_size + 1)`. `1.0` means a new call to that pool waits for a sandbox. It doesn't go above 1.0 however many calls are already waiting. The `+ 1` keeps an idle server above 0, because grpc-go ignores reports with a utilization of 0: an idle server would otherwise get the average weight, not the highest. With a [memory budget](#memory-budget), the budget counts as a pool too, as `(used + store_start) / limit`, where `store_start` is what a new execution reserves. `1.0` then means a new call waits for memory, and this can go above 1.0. |
+| `utilization` | Each pool created so far, as `in_use / max_size`, keyed `python`, `javascript`, `shell` or `env:<name>` for an [environment](#environments)'s pool, and `memory`, the share of the [memory budget](#memory-budget) in use, if there is one. A pool for a language or environment nobody has asked for yet isn't listed. |
 | `rps_fractional` | Always `1`, so a server's weight depends only on its free capacity (see below). |
 | `eps` | The share of `Execute` calls, over the last 30 s of the stream, that got no sandbox (`UNAVAILABLE`) because the pool timed out or couldn't be created. |
 | `named_metrics` | `rps` and `eps`: `Execute` calls per second that asked for a sandbox, and those that got none, over the same window. Requests refused as invalid aren't counted. |
@@ -584,6 +598,9 @@ Such a server takes no other network policy: a request's `network_config` may se
   | `eryx_sandbox_pool_acquire_failures_total` | counter | `language`, `environment` | Calls that got no sandbox before `--pool-acquire-timeout-secs` and failed with `UNAVAILABLE`. |
   | `eryx_sandbox_pool_min_idle` | gauge | `language`, `environment` | The pool's `--pool-min-idle`. |
   | `eryx_sandbox_pool_evictions_total` | counter | `language`, `environment` | Idle sandboxes evicted after `--pool-idle-timeout-secs`. |
+  | `eryx_memory_budget_used_bytes` | gauge | | What the server's sandboxes hold of the [memory budget](#memory-budget). Only with `--max-total-memory-bytes`, as are the next two. |
+  | `eryx_memory_budget_limit_bytes` | gauge | | `--max-total-memory-bytes`. |
+  | `eryx_memory_budget_store_start_bytes` | gauge | | What a new execution reserves to start: the most an execution's store has held once instantiated. |
   | `eryx_build_info` | gauge | `version` | Always 1; the server's version. |
 
   For [mounts](#mounts):

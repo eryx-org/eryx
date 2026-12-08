@@ -45,6 +45,20 @@ struct Args {
     #[arg(long, default_value_t = 300, env = "ERYX_POOL_IDLE_TIMEOUT_SECS")]
     pool_idle_timeout_secs: u64,
 
+    /// The most memory, in bytes, every sandbox in the server may hold
+    /// together: each execution's guest (from instantiation, warm ones
+    /// included) and child commands. Unset, the only bound is the pool size
+    /// times each execution's `--max-memory-bytes` and
+    /// `--max-child-memory-bytes`.
+    ///
+    /// A new execution waits up to `--pool-acquire-timeout-secs` for room to
+    /// start in, and a command it spawns up to `--max-child-spawn-wait-secs`;
+    /// a running guest or command whose memory can't grow gets an ordinary
+    /// out-of-memory error. With it set, `--pool-max-size` only has to bound
+    /// how many executions run, not their memory.
+    #[arg(long, env = "ERYX_MAX_TOTAL_MEMORY_BYTES")]
+    max_total_memory_bytes: Option<u64>,
+
     /// Largest gRPC message, in bytes, the server accepts or sends.
     ///
     /// Clients must raise their own limits to match (e.g. grpc-go's
@@ -1042,6 +1056,20 @@ fn spawn_pool_maintenance(
     });
 }
 
+/// Record the memory budget's gauges every few seconds.
+fn spawn_budget_gauges(budget: &'static eryx::MemoryBudget) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            metrics::gauge!("eryx_memory_budget_limit_bytes").set(budget.limit() as f64);
+            metrics::gauge!("eryx_memory_budget_used_bytes").set(budget.used() as f64);
+            metrics::gauge!("eryx_memory_budget_store_start_bytes")
+                .set(budget.store_start() as f64);
+        }
+    });
+}
+
 /// Wait for the next SIGINT (Ctrl-C) or, on Unix, SIGTERM.
 async fn next_signal(#[cfg(unix)] terminate: &mut tokio::signal::unix::Signal) {
     #[cfg(unix)]
@@ -1196,6 +1224,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("--max-child-host-bytes", args.max_child_host_bytes),
         ("--max-child-memory-bytes", args.max_child_memory_bytes),
         (
+            "--max-total-memory-bytes",
+            args.max_total_memory_bytes.unwrap_or(1),
+        ),
+        (
             "--max-open-host-files-total",
             args.max_open_host_files_total.unwrap_or(1) as u64,
         ),
@@ -1219,6 +1251,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let addr = args.listen_addr.parse()?;
     let egress_proxy = egress_proxy(&args)?;
+    if let Some(limit) = args.max_total_memory_bytes {
+        let budget = eryx::MemoryBudget::install(
+            limit,
+            Duration::from_secs(args.pool_acquire_timeout_secs),
+        )?;
+        spawn_budget_gauges(budget);
+    }
 
     let pool_config = PoolConfig::default()
         .with_max_size(args.pool_max_size)
