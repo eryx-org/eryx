@@ -1992,6 +1992,26 @@ pushd /nope 2>/dev/null; echo "missing=$? $PWD"
     assert_eq!(stderr, "error: popd: directory stack is empty\n");
 }
 
+/// `umask` reports and keeps a mask, octal or symbolic, though nothing in
+/// the sandbox applies it (WASI has no permission bits).
+#[tokio::test]
+async fn umask_keeps_a_mask() {
+    let (stdout, stderr) = run_shell(
+        r#"
+umask; umask -S
+umask 077; umask; umask -p
+umask g+rx,o=r; umask -S; umask
+umask 8; echo "bad=$?"
+"#,
+    )
+    .await;
+    assert_eq!(
+        stdout, "0022\nu=rwx,g=rx,o=rx\n0077\numask 0077\nu=rwx,g=rx,o=r\n0023\nbad=1\n",
+        "{stderr}"
+    );
+    assert_eq!(stderr, "umask: 8: octal number out of range\n");
+}
+
 /// The less common builtins: `builtin`, `enable`, `caller`, `hash`, `times`
 /// and `help`.
 #[tokio::test]
