@@ -116,6 +116,49 @@ result='{"sum": 3}'
     assert_eq!(out.result.as_deref(), Some("{\"sum\": 3}"));
 }
 
+/// `$$` and `BASHPID` are a fixed 1 (std's process ID panics on wasm), so
+/// temp names built from them work.
+#[tokio::test]
+async fn pid_variables_expand() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+
+    let out = sandbox
+        .execute("f=/tmp/out.$$; echo hi > \"$f\"; read -r l < \"$f\"; echo \"$l $$ $BASHPID $f\"")
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), "hi 1 1 /tmp/out.1\n");
+}
+
+/// printf formats an argument that isn't a number as far as it can (0, or
+/// 3 for 3.5), says so on stderr and returns 1, as bash does, instead of
+/// panicking for want of an argv[0] to name itself by.
+#[tokio::test]
+async fn printf_invalid_number_fails_and_continues() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+
+    let out = sandbox
+        .execute(
+            "printf '%d\\n' abc; echo \"rc=$?\"; printf '%d\\n' ''; echo \"rc=$?\"; \
+             printf '%d\\n' 3.5; echo \"rc=$?\"; printf '%.2f\\n' abc; echo \"rc=$?\"; \
+             printf '%d\\n' 7; echo \"rc=$?\"; sh -c \"printf '%d\\n' x\"; echo \"rc=$?\"",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "0\nrc=1\n0\nrc=1\n3\nrc=1\n0.00\nrc=1\n7\nrc=0\n0\nrc=1\n"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("'abc'"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 5, "{stderr}");
+}
+
 /// `cd` says which directory it couldn't change to and why, as bash does,
 /// and still changes to one that's there.
 #[tokio::test]

@@ -2736,11 +2736,14 @@ pub(crate) const SHELL_ENV: [(&str, &str); 8] = [
     ("TMPDIR", "/tmp"),
 ];
 
-/// Set [`SHELL_ENV`] on a shell guest's WASI context.
+/// Set [`SHELL_ENV`] on a shell guest's WASI context, and an argv of `sh`:
+/// printf's number errors (uucore's) name the program from `argv[0]`, and
+/// panic without one.
 pub(crate) fn add_shell_env(builder: &mut WasiCtxBuilder) {
     for (key, value) in SHELL_ENV {
         builder.env(key, value);
     }
+    builder.arg("sh");
 }
 
 /// Frame `code` for the guest's `execute` export, with `preamble` to run first.

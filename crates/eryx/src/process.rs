@@ -3209,6 +3209,10 @@ impl ChildRun {
             .stderr(self.stderr)
             .allow_ip_name_lookup(false)
             .allow_udp(false);
+        // A shell needs an argv[0] (see `add_shell_env`).
+        if executor.language() == crate::Language::Shell {
+            wasi.args(&self.argv);
+        }
         let vfs = match crate::session::executor::command_vfs_context(executor, self.vfs) {
             Ok(vfs) => vfs,
             Err(e) => {
