@@ -145,6 +145,10 @@ COPY --from=runtime /build/crates/eryx-runtime/*.cwasm crates/eryx-runtime/
 # ExecuteRequest.disks) is built first, from source: it is plain Rust for
 # wasm32-unknown-unknown, with a lock of its own. The server's build script
 # embeds what ERYX_DISK_FS_WASM names, and fails if it isn't there.
+#
+# eryx-precompile is built last, on its own as its releases are (cargo-dist's
+# precise builds: the server's features mustn't leak into it), so that it is
+# the same eryx and wasmtime as the server.
 ARG ERYX_LANGUAGES
 ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -160,7 +164,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
   && ERYX_DISK_FS_WASM=/build/target/disk-fs/wasm32-unknown-unknown/release/eryx_guest_fs.wasm \
   cargo build --release -p eryx-server --no-default-features \
   --features "eryx/embedded,eryx/preinit$features" \
-  && cp target/release/eryx-server /usr/local/bin/eryx-server
+  && cp target/release/eryx-server /usr/local/bin/eryx-server \
+  && cargo build --release --locked -p eryx-precompile \
+  && cp target/release/eryx-precompile /usr/local/bin/eryx-precompile
 
 # ---------- Stage 3: Runtime image ----------
 FROM debian:bookworm-slim
@@ -177,6 +183,11 @@ RUN groupadd --system --gid 10001 eryx \
   && useradd --system --uid 10001 --gid eryx --no-create-home --shell /usr/sbin/nologin eryx
 
 COPY --from=builder /usr/local/bin/eryx-server /usr/local/bin/eryx-server
+# The eryx-precompile of the same build, for images built FROM this one: a
+# .cwasm only loads in the eryx and wasmtime that compiled it, so they
+# precompile their runtime and commands with this rather than a release's
+# download, and a build from main has one too.
+COPY --from=builder /usr/local/bin/eryx-precompile /usr/local/bin/eryx-precompile
 
 ENV ERYX_LISTEN_ADDR="[::]:50051"
 
