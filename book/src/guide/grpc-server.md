@@ -377,7 +377,7 @@ Each path comes once, with its strongest use (`path` is relative to `mount`, as 
 
 ### Disks
 
-A mount is a view of the client's files for one run. A disk is a directory of the code's own, which the next run finds as this one left it: a home for an agent, a checkout that stays cloned. `disks: [{path: "/mnt/work", s3: {...}}]` makes one; the result's `disks[0].root` names what the run left, and `disks: [{path: "/mnt/work", root: <that root>, s3: {...}}]` opens it again.
+A mount is a view of the client's files for one run. A disk is a directory of the code's own, which the next run finds as this one left it: a home for an agent, a checkout that stays cloned. `disks: [{path: "/mnt/work", s3: {...}}]` makes one (or `gcs`, or `azure`); the result's `disks[0].root` names what the run left, and `disks: [{path: "/mnt/work", root: <that root>, s3: {...}}]` opens it again.
 
 The server keeps a disk as numbered chunks of bytes (1 MiB by default), each an object in a store, named by the SHA-256 of its bytes. It fetches and stores chunks without reading them. The filesystem that makes files of them runs in the sandbox, as a guest of its own beside the code's, and the code's descriptors on a disk are routed to the filesystem's own, so no path or file name from a disk ever reaches the server: everything the server handles is the client's (a mount path, a root, where the objects are) or a hash it computed itself. A version of a disk is the list of its chunks' hashes, stored as objects too, and its `root` is the 32-byte hash that names that list. [`docs/disks.md`](https://github.com/eryx-org/eryx/blob/main/docs/disks.md) has the design.
 
@@ -407,13 +407,19 @@ Which root is a disk's current one is the client's to record. Two runs that open
 - Like mounts, disks work for every language, aren't saved with `persist_state`, and aren't recorded in a [callback journal](#callback-replay).
 - With a `cache_key`, a server started with `--disk-cache-dir` keeps the disk's chunks in that directory, and a later run with the same key reads them there. Runs with different keys share nothing in the cache, so use one per tenant or per disk. Without a key, or without the directory, every run fetches what it reads from the store.
 
-A disk's objects are in one of two places, set by the `store` each `Disk` names.
+A disk's objects are in an object store or on the server, set by the `store` each `Disk` names.
 
-#### S3 credentials
+#### Credentials for an object store
 
-With `s3`, the client sends credentials (`endpoint`, `region`, `bucket`, `prefix`, `access_key_id`, `secret_access_key`, an optional `session_token`, and `path_style` for stores other than AWS's), and the server signs its own requests: nothing is asked of the client during the run. An object's key is `prefix` followed by its hash in hex. There is no presigned URL for a prefix, only for one object, so credentials are how a part of a bucket is handed over.
+With `s3`, `gcs` or `azure`, the client sends credentials for a store, and the server makes its own requests with them: nothing is asked of the client during the run. An object's name is the store's `prefix` followed by its hash in hex. There is no presigned URL for a prefix, only for one object, so credentials are how a part of a bucket is handed over.
 
-The credentials are then all that keeps the server to the disk's part of the bucket, so make them temporary and scope them to the prefix. With AWS, assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else. Credentials minted for a tenant can serve each of its runs while they last. They travel in the request like [secrets](./secrets.md) do, in plaintext unless the connection has [TLS](#transport-security-tls--mtls).
+The credentials are then all that keeps the server to the disk's part of the bucket, so make them short-lived and narrow them to the prefix. Each cloud does that in its own way:
+
+- **`s3`** (`endpoint`, `region`, `bucket`, `prefix`, `access_key_id`, `secret_access_key`, an optional `session_token`, and `path_style` for stores other than AWS's): the server signs each request. With AWS, assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else.
+- **`gcs`** (`bucket`, `prefix`, `access_token`, and an `endpoint` other than `https://storage.googleapis.com` if there is one): the server sends the token with each request, to the XML API. Downscope it with a [Credential Access Boundary](https://cloud.google.com/iam/docs/downscoping-short-lived-credentials) that makes `inRole:roles/storage.objectUser` available on the bucket on the condition `resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX')`. `roles/storage.objectCreator` isn't enough: Cloud Storage counts storing an object again as deleting it. A downscoped token lasts as long as the token it was made from. Cloud Storage takes `s3` too, with HMAC keys, but an HMAC key can't be narrowed to a tenant.
+- **`azure`** (`endpoint`, the account's Blob service URL such as `https://ACCOUNT.blob.core.windows.net`; `container`; `prefix`; `sas_token`): the server adds the shared access signature to each blob's URL. Make it a [user delegation SAS](https://learn.microsoft.com/en-us/rest/api/storageservices/create-user-delegation-sas) for the prefix (`sr=d`, with `sdd` its number of path segments: 3 for `tenants/12/home/`) with the permissions `rw`. A SAS for a container (`sr=c`) reaches every disk in it.
+
+End a prefix with `/` on every store: Azure's covers whole path segments, and on S3 and Cloud Storage `tenants/1` would also reach `tenants/10/`. Credentials minted for a tenant can serve each of its runs while they last, and make the run fail if they run out during it. They travel in the request like [secrets](./secrets.md) do, in plaintext unless the connection has [TLS](#transport-security-tls--mtls).
 
 #### Layers
 
@@ -431,7 +437,7 @@ disks: [{
 
 The result's `root` is a version of the disk's own, which holds only what changed; open it next time with the same `layers`. A version made from a layer needs it: opened without it, what the version has of the layer is missing, and reading it fails as a store that lost it does.
 
-- A layer is only read. Its credentials need `s3:GetObject` and nothing more.
+- A layer is only read. Its credentials need to read its prefix and nothing more: `s3:GetObject`, `roles/storage.objectViewer`, or a SAS with `sp=r`. Its store can be of another kind than the disk's.
 - Its `cache_key` keeps its chunks in the server's cache apart from the disk's. Disks of many tenants made from one layer can share one key for it: what they read of it is the same, and what each of them writes is under its own key.
 - A disk can have up to four layers. An object is read from the first one whose version names it, so a layer that was itself made from another comes after it.
 - A new disk (no `root`) can't have layers: open the layer's own root, as above.
@@ -619,7 +625,7 @@ Such a server takes no other network policy: a request's `network_config` may se
 
   | Metric | Type | Labels | What |
   |--------|------|--------|------|
-  | `eryx_disk_opens_total` | counter | `store`: `s3`, `server`; `result`: `ok`, `error` | Disks opened before a run's code started, and those that couldn't be. |
+  | `eryx_disk_opens_total` | counter | `store`: `s3`, `gcs`, `azure`, `server`; `result`: `ok`, `error` | Disks opened before a run's code started, and those that couldn't be. |
   | `eryx_disk_open_duration_seconds` | histogram | | How long a request's disks took to open and mount, all together. |
   | `eryx_disk_store_duration_seconds` | histogram | | How long a request's disks took to store their changes after the code finished. |
   | `eryx_disk_store_failures_total` | counter | `store` | Disks whose changes couldn't be stored, which fails their run. |

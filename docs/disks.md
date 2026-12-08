@@ -58,11 +58,11 @@ and an edit uploads a few chunks.
 
 | Crate | Where it runs | What it is |
 | --- | --- | --- |
-| `eryx-disk` | host | A disk: chunks by index, kept in an object store under their hash. Versions, versions made from another store's (layers), a local cache, read-ahead, S3 access. No Wasmtime, no paths. |
+| `eryx-disk` | host | A disk: chunks by index, kept in an object store under their hash. Versions, versions made from another store's (layers), a local cache, read-ahead, access to S3, Cloud Storage and Azure Blob Storage. No Wasmtime, no paths. |
 | `eryx-diskfs` | sandbox | The filesystem kept on a disk. Plain Rust, no `unsafe`; tested natively. |
 | `eryx-guest-fs` | sandbox | `eryx-diskfs` as a component that imports a disk and a clock and exports `wasi:filesystem`. |
 | `eryx-vfs` | host | `GuestFsMount`: runs a filesystem guest under Wasmtime on a `Device`, and has the hybrid VFS route a mount's descriptors to the guest's. It passes the sandbox's paths on unread, and knows nothing of chunks. |
-| `eryx-server` (`disks.rs`) | host | Disks for a request: opened before its code runs, stored after, with their objects in S3 or in a directory of the server's, and layers in stores of their own. |
+| `eryx-server` (`disks.rs`) | host | Disks for a request: opened before its code runs, stored after, with their objects in S3, Cloud Storage, Azure Blob Storage or a directory of the server's, and layers in stores of their own. |
 
 ```text
  the sandbox's program          the filesystem guest            the host
@@ -98,16 +98,34 @@ hands the server for that:
 
 | | What the server holds | What it can reach | What it costs |
 | --- | --- | --- | --- |
-| **Scoped credentials** (`s3`) | Temporary credentials | Whatever their policy allows: the disk's prefix, if the client scoped them | A call to the store's token service for each tenant, reused while they last, and a role to assume |
+| **Scoped credentials** (`s3`, `gcs`, `azure`) | A short-lived credential | What the store lets that credential reach: the disk's prefix, if the client narrowed it | One credential for each tenant, from the cloud's own service, reused while it lasts |
 | **The server's directory** (`server`) | The objects | Its own directory | Storage that outlives the server |
 
-**One URL can't do it.** An S3 presigned URL is a signature over one method
-and one key: there is no presigned prefix, and a URL signed for `tenant-1/`
-opens nothing under it. (A POST policy can cover a prefix, but only for
-uploads.) Access to a part of a bucket is delegated object by object, which
-costs a round trip to the client for every batch of objects a run fetches
-or stores, or with credentials whose policy names the prefix. The server
-takes credentials: a run costs the client nothing while it goes.
+Each cloud narrows a credential to a prefix in its own way, and the server
+takes each credential in the form its store issues it:
+
+| Store | What the client sends | How it is narrowed to the prefix | What the server does with it |
+| --- | --- | --- | --- |
+| `s3`: AWS, and stores that speak S3 | Temporary credentials (STS) | A session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` | Signs each request (Signature Version 4) |
+| `gcs`: Google Cloud Storage | An OAuth 2.0 token, downscoped | A Credential Access Boundary: `roles/storage.objectUser` on the bucket, on the condition `resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX')` | Sends it as `Authorization: Bearer` |
+| `azure`: Azure Blob Storage | A user delegation SAS | Its scope: the prefix (`sr=d`, with `sdd` its number of path segments) and the permissions `rw` | Adds it to each blob's URL |
+
+Shorter ways don't keep a tenant to its prefix. Cloud Storage takes S3's
+signatures too, made with HMAC keys, but an HMAC key belongs to an account,
+lives until it is deleted, and can't be narrowed per tenant. Azure has no
+S3 API at all. End a prefix with `/` everywhere: Azure's covers whole path
+segments, and on S3 and Cloud Storage `tenant-1` would reach `tenant-10/`
+too.
+
+**One URL can't do it.** A presigned URL, S3's or a Cloud Storage signed
+URL, is a signature over one method and one key: there is no presigned
+prefix, and a URL signed for `tenant-1/` opens nothing under it. (A POST
+policy can cover a prefix, but only for uploads.) Access to a part of a
+bucket is delegated object by object, which costs a round trip to the
+client for every batch of objects a run fetches or stores, or with a
+credential that names the prefix. An Azure SAS is the second kind, for all
+that it is written as a query string. The server takes credentials: a run
+costs the client nothing while it goes.
 
 **The store enforces the prefix.** The server holds the credentials for as
 long as they live, and the store can't check that an object is what its
@@ -133,9 +151,11 @@ stores only what its runs changed.
   with the layer. Open every later version with the same layers: what it
   has of them is nowhere else. An object is read from the first layer whose
   version names it, so a layer made from another comes after it.
-- A layer is only read. Credentials for one need `s3:GetObject` on its
-  prefix and nothing else, and every tenant can be given the same ones, and
-  the same `cache_key`: what they read of it is the same.
+- A layer is only read. Credentials for one need to read its prefix and
+  nothing else (`s3:GetObject`, `roles/storage.objectViewer`, a SAS with
+  `sp=r`), and every tenant can be given the same ones, and the same
+  `cache_key`: what they read of it is the same. A layer can be in another
+  store than the disk, in another cloud.
 
 ## Using it from Rust
 
@@ -219,9 +239,12 @@ from](#a-disk-made-from-another).
 
 Objects are reached as `MemoryObjects`, `DirObjects` (a directory), or
 `HttpObjects`: plain `GET` and `PUT` of URLs that carry their own
-authorization, from a `UrlSigner`. `S3Signer` is one: it signs each request
-here (AWS Signature Version 4) from credentials the caller sent. Scope
-those to the disk's prefix.
+authorization, from a `UrlSigner`. There is one for each cloud, taking the
+credential that cloud narrows to a prefix: `S3Signer` signs each request
+here (AWS Signature Version 4) from S3 credentials, `GcsSigner` sends a
+Cloud Storage token as `Authorization: Bearer` (the XML API), and
+`AzureSigner` adds a shared access signature to each blob's URL. Narrow
+them to the disk's prefix.
 
 A disk asks for a batch's URLs once (`ObjectStore::prepare`), before it
 fetches or stores the batch, and not at all for what its cache holds. An
@@ -236,9 +259,18 @@ once more.
 signer of the AWS SDK for Rust. What is ours is where an object is (the
 URL its key makes) and which headers a request for it carries.
 
-The store is ours, and not `object_store` or an S3 client: fetching,
-retrying and checking an object against its hash is the same whoever signs,
-and a caller with a signer of its own brings it as a `UrlSigner`.
+The store is ours, and not `object_store` or a cloud's client. All a disk
+asks of a store is a `GET` or a `PUT` of one object by name, and each cloud
+authorizes that with the credential it narrows to a prefix: a signature, a
+bearer token, a query string. Each is a few lines of signer. Fetching,
+retrying, bounding and checking an object is then the same for every store,
+and so is what an error says, which is never a URL, a credential or the
+store's own answer. `object_store` would add listing, multipart uploads and
+credential chains that a disk doesn't use. It puts the URL (an Azure SAS is
+in it) and the store's answer in its errors. And with no credentials
+configured it falls back to the host's own cloud identity, from the
+instance's metadata service. A caller with a signer of its own brings it as
+a `UrlSigner`, and one with another kind of store as an `ObjectStore`.
 
 `Cache` is a directory of objects with a bound, least recently used first
 out. `Cache::scope(key)` is a view of it that finds only what the same key
@@ -421,11 +453,15 @@ next run installs again from that store, downloading nothing
 
 - `eryx-disk`: the disk against a store that counts, fails or lies; layers,
   each with its own store and cache; the manifest format byte for byte; S3
-  signing against AWS's published example; the HTTP store against a server
-  in the test. `tests/s3.rs` (ignored by default) runs against an S3
-  service that checks signatures. One test makes the same calls with the
-  same lengths and different bytes twice, and requires the host to do
-  exactly the same both times.
+  signing against AWS's published example; the requests Cloud Storage and
+  Azure take; the HTTP store against a server in the test. Ignored by
+  default: `tests/s3.rs` runs against an S3 service that checks signatures,
+  `tests/gcs.rs` against Cloud Storage with tokens it has downscoped to a
+  prefix, and `tests/azure.rs` against Azure Blob Storage or Azurite; the
+  last two check that the credential reaches nothing beside what it was
+  made for. One test makes the same calls with the same lengths and
+  different bytes twice, and requires the host to do exactly the same both
+  times.
 - `eryx-diskfs`: each operation, open files outliving their names, and the
   filesystem against a model of one under random operations, with syncs,
   remounts and runs cut off at their last flush in between
@@ -439,8 +475,10 @@ next run installs again from that store, downloading nothing
   on a disk, links included, across runs; git cloning into one and pnpm
   installing into one (ignored by default).
 - `eryx-server` (`tests/disks.rs`): over gRPC, with the test as the client
-  and as an object store that takes only requests signed for it. Each store,
-  across runs; a disk made from a layer; links across runs and mounts; a
+  and as an object store that takes only requests signed for it, or that
+  carry its Cloud Storage token or Azure SAS. Each store, across runs; a
+  disk made from a layer, and one in Azure made from a layer in Cloud
+  Storage; links across runs and mounts; a
   store that fails or hands out other bytes; failed, suspended and timed-out
   runs; the cache and the hot list; the shipped binary with its flags.
   `tests/disks_s3.rs` (ignored by default) clones a repository into a disk
