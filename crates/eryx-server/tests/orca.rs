@@ -100,7 +100,8 @@ async fn utilization_follows_the_pool() {
 
     let full = report_until(&mut reports, |r| r.application_utilization == 1.0).await;
     assert_eq!(full.utilization["python"], 1.0);
-    assert!(full.rps_fractional > 0.0, "the call was counted");
+    assert_eq!(full.rps_fractional, 1.0);
+    assert!(full.named_metrics["rps"] > 0.0, "the call was counted");
     assert_eq!(full.eps, 0.0);
 
     tx.send(ClientMessage {
