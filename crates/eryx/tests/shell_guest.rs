@@ -1148,6 +1148,7 @@ async fn a_process_substitution_past_the_vfs_quota_fails_alone() {
         .execute(
             r#"
 head -1 <(seq 1 1000000); echo "seq rc=$?"
+n=$(cat <(seq 1 1000000) | wc -c); [ "$n" -lt 6888896 ] && echo truncated
 head -c 3 <(printf '%*s' 200000 x | tr ' ' y); echo " printf rc=$?"
 ls -A /tmp; echo after
 "#,
@@ -1156,7 +1157,27 @@ ls -A /tmp; echo after
         .unwrap();
     assert_eq!(
         out.stdout_utf8().unwrap(),
-        "1\nseq rc=0\nyyy printf rc=0\nafter\n",
+        "1\nseq rc=0\ntruncated\nyyy printf rc=0\nafter\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A `<(...)` whose command then fails to start, here on a redirection,
+/// still has its temporary file removed.
+#[tokio::test]
+async fn a_process_substitution_is_removed_when_its_command_fails_to_start() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+    let out = sandbox
+        .execute("cat <(echo data) < /missing; ls -A /tmp; echo after")
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "after\n",
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
