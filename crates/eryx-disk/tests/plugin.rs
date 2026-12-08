@@ -1,20 +1,16 @@
-//! `StorePlugin` with the S3 plugin (crates/eryx-store-s3), against a store
-//! that speaks enough of S3 for a disk.
+//! `StorePlugin` with the S3 plugin (crates/eryx-store-plugins/s3), against
+//! a store that speaks enough of S3 for a disk.
 //!
-//! Needs the plugin built first:
-//!
-//! ```text
-//! (cd crates/eryx-store-s3 && cargo build --target wasm32-wasip3 --release)
-//! cargo test -p eryx-disk --features plugin --test plugin
-//! ```
-//!
-//! or `ERYX_STORE_S3_WASM` naming one built elsewhere.
+//! The plugins are built on first use, which needs
+//! `rustup target add wasm32-wasip3`; `ERYX_STORE_PLUGINS_DIR` names a
+//! directory of them built elsewhere (`eryx_store_s3.wasm`, ...).
 
 #![cfg(feature = "plugin")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -24,20 +20,32 @@ use eryx_disk::{
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// The S3 plugin, built once per process.
 fn component() -> Vec<u8> {
-    let path = std::env::var("ERYX_STORE_S3_WASM").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../eryx-store-s3/target/wasm32-wasip3/release/eryx_store_s3.wasm"
-        )
-        .to_string()
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        if let Some(dir) = std::env::var_os("ERYX_STORE_PLUGINS_DIR") {
+            return dir.into();
+        }
+        let target = "wasm32-wasip3";
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eryx-store-plugins/Cargo.toml");
+        let target_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("eryx-store-plugins");
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(["build", "--quiet", "--release", "--locked"])
+            .args(["--target", target, "--manifest-path"])
+            .arg(&manifest)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .status()
+            .expect("running cargo");
+        assert!(
+            status.success(),
+            "building the store plugins failed; is the {target} target installed?"
+        );
+        target_dir.join(target).join("release")
     });
-    std::fs::read(&path).unwrap_or_else(|e| {
-        panic!(
-            "{path}: {e}: build it with `cargo build --target wasm32-wasip3 --release` \
-             in crates/eryx-store-s3"
-        )
-    })
+    let path = dir.join("eryx_store_s3.wasm");
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 fn client() -> reqwest::Client {

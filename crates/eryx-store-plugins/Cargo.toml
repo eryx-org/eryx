@@ -1,0 +1,40 @@
+# The store plugins: WebAssembly components (wasm32-wasip3) that export
+# eryx:object-store/objects (crates/eryx-disk/wit/object-store.wit) and move
+# a disk's objects to and from one kind of store over the host's wasi:http.
+# eryx-server takes one with `--disk-store-plugin KIND=PATH`.
+#
+# - http: what the plugins for stores reached over HTTP share, which is all
+#   but where an object is and what authorizes a request for it
+# - s3: S3, and stores that speak its protocol
+#
+# A standalone workspace, like eryx-guest-fs: the plugins only build for
+# wasm. `cargo build --target wasm32-wasip3 --release` builds each one, to
+# target/wasm32-wasip3/release/eryx_store_<kind>.wasm. Nothing in
+# them calls WASI until a request is made, so `cargo test` tests them
+# natively.
+[workspace]
+resolver = "3"
+members = ["http", "s3"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+eryx-store-http = { path = "http" }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+wasip3 = "0.9"
+wit-bindgen = "0.63"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -60,15 +60,15 @@ pub fn fs_component() -> &'static [u8] {
     })
 }
 
-/// The S3 store plugin (crates/eryx-store-s3), built once per process:
-/// what `--disk-store-plugin` takes.
+/// The S3 store plugin (crates/eryx-store-plugins/s3), built once per
+/// process: what `--disk-store-plugin` takes.
 pub fn s3_plugin_component() -> &'static [u8] {
     static COMPONENT: OnceLock<Vec<u8>> = OnceLock::new();
     COMPONENT.get_or_init(|| {
         let target = "wasm32-wasip3";
         let manifest =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eryx-store-s3/Cargo.toml");
-        let target_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("eryx-store-s3");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eryx-store-plugins/Cargo.toml");
+        let target_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("eryx-store-plugins");
         let status = std::process::Command::new(env!("CARGO"))
             .args(["build", "--quiet", "--release", "--locked"])
             .args(["--target", target, "--manifest-path"])
@@ -78,7 +78,7 @@ pub fn s3_plugin_component() -> &'static [u8] {
             .expect("running cargo");
         assert!(
             status.success(),
-            "building the S3 store plugin failed; is the {target} target installed?"
+            "building the store plugins failed; is the {target} target installed?"
         );
         std::fs::read(target_dir.join(target).join("release/eryx_store_s3.wasm")).unwrap()
     })

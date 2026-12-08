@@ -134,7 +134,7 @@ jobs:
               - 'crates/eryx-disk/**'
               - 'crates/eryx-diskfs/**'
               - 'crates/eryx-guest-fs/**'
-              - 'crates/eryx-store-s3/**'
+              - 'crates/eryx-store-plugins/**'
               - 'crates/eryx-guest-python/**'
               - 'crates/eryx-guest-js/**'
               - 'crates/eryx-guest-call/**'
@@ -793,8 +793,9 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
 
-  # The S3 store plugin: its own workspace, built for wasm32-wasip3, like the
-  # filesystem guest. The tests that run it as a plugin are in Test.
+  # The store plugins (crates/eryx-store-plugins): their own workspace,
+  # built for wasm32-wasip3, like the filesystem guest. The tests that run
+  # them as plugins are in Test.
   store-plugin-lint:
     name: Store plugin lint
     runs-on: ubuntu-latest
@@ -810,18 +811,19 @@ jobs:
       - uses: ./.github/actions/setup-rust
 
       - name: Check formatting
-        working-directory: crates/eryx-store-s3
+        working-directory: crates/eryx-store-plugins
         run: cargo fmt --check
 
       - name: Clippy
-        working-directory: crates/eryx-store-s3
+        working-directory: crates/eryx-store-plugins
         run: |
           rustup target add wasm32-wasip3
-          cargo clippy --locked --target wasm32-wasip3 -- -D warnings
+          cargo clippy --locked --target wasm32-wasip3 --all-targets -- -D warnings
 
-      # Its signing, natively: nothing in it calls WASI.
+      # Their requests and configs, natively: nothing in them calls WASI
+      # until a request is sent.
       - name: Test
-        working-directory: crates/eryx-store-s3
+        working-directory: crates/eryx-store-plugins
         run: cargo test --locked
 
   # The JavaScript bundler (rolldown as a WASI command), its own workspace,
@@ -1104,7 +1106,7 @@ jobs:
       # wasm32-wasip1, which eryx adapts into a component (#993). And the
       # filesystem guest, for wasm32-unknown-unknown, with that probe for
       # wasm32-wasip3 and wasm32-wasip2 (crates/eryx-vfs/tests/disk.rs),
-      # and the S3 store plugin for wasm32-wasip3 (eryx-disk's
+      # and the store plugins for wasm32-wasip3 (eryx-disk's
       # tests/plugin.rs, eryx-server's tests/disks.rs).
       - name: Install the wasm32 targets the tests build for
         id: targets

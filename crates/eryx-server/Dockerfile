@@ -144,10 +144,10 @@ COPY --from=runtime /build/crates/eryx-runtime/*.cwasm crates/eryx-runtime/
 # The disk filesystem guest (crates/eryx-guest-fs, which serves
 # ExecuteRequest.disks) is built first, from source: it is plain Rust for
 # wasm32-unknown-unknown, with a lock of its own. The server's build script
-# embeds what ERYX_DISK_FS_WASM names, and fails if it isn't there. So is
-# the S3 store plugin (crates/eryx-store-s3, wasm32-wasip3, a lock of its
-# own), which the image ships beside the server and names as store kind
-# "s3" (ERYX_DISK_STORE_PLUGIN below).
+# embeds what ERYX_DISK_FS_WASM names, and fails if it isn't there. So are
+# the store plugins (crates/eryx-store-plugins, wasm32-wasip3, a workspace
+# and lock of their own), which the image ships beside the server: S3's as
+# store kind "s3" (ERYX_DISK_STORE_PLUGIN below).
 #
 # eryx-precompile is built last, on its own as its releases are (cargo-dist's
 # precise builds: the server's features mustn't leak into it), so that it is
@@ -162,9 +162,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
   && cargo build --release --locked --target wasm32-unknown-unknown \
   --manifest-path crates/eryx-guest-fs/Cargo.toml --target-dir target/disk-fs \
   && cargo build --release --locked --target wasm32-wasip3 \
-  --manifest-path crates/eryx-store-s3/Cargo.toml --target-dir target/store-s3 \
+  --manifest-path crates/eryx-store-plugins/Cargo.toml --target-dir target/store-plugins \
   && mkdir -p /usr/local/lib/eryx/store-plugins \
-  && cp target/store-s3/wasm32-wasip3/release/eryx_store_s3.wasm \
+  && cp target/store-plugins/wasm32-wasip3/release/eryx_store_s3.wasm \
   /usr/local/lib/eryx/store-plugins/s3.wasm \
   && features= && for lang in ${ERYX_LANGUAGES//,/ }; do \
   [ "$lang" = python ] || features+=",eryx-server/$lang"; \
