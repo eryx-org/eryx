@@ -43,7 +43,6 @@ for
 function
 getopts
 grep
-hash
 help
 if
 in

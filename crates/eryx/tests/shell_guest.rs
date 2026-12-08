@@ -2012,8 +2012,8 @@ umask 8; echo "bad=$?"
     assert_eq!(stderr, "umask: 8: octal number out of range\n");
 }
 
-/// The less common builtins: `builtin`, `enable`, `caller`, `hash`, `times`
-/// and `help`.
+/// The less common builtins: `builtin`, `enable`, `caller`, `times` and
+/// `help`. Not `hash`, whose `-r` would forget the host commands.
 #[tokio::test]
 async fn introspection_builtins_are_available() {
     let (stdout, stderr) = run_shell(
@@ -2021,7 +2021,8 @@ async fn introspection_builtins_are_available() {
 echo() { builtin echo "fn:$*"; }; echo hi; unset -f echo
 enable -n test; test 1 2>/dev/null; echo "disabled=$?"; enable test; test 1; echo "enabled=$?"
 inner() { caller 0 | { read -r line name _; echo "$name"; }; }; outer() { inner; }; outer
-hash -r; echo "hash=$?"
+# No `hash`: `hash -r` would forget the host commands, like `cat`.
+hash -r 2>/dev/null; echo "hash=$?"; echo still | cat
 times | { read -r shell _; echo "${shell%%m*}m"; }
 help mapfile | { read -r first; echo "$first"; }
 "#,
@@ -2029,7 +2030,7 @@ help mapfile | { read -r first; echo "$first"; }
     .await;
     assert_eq!(
         stdout,
-        "fn:hi\ndisabled=127\nenabled=0\nouter\nhash=0\n0m\nRead lines from standard input into an indexed array variable.\n",
+        "fn:hi\ndisabled=127\nenabled=0\nouter\nhash=127\nstill\n0m\nRead lines from standard input into an indexed array variable.\n",
         "{stderr}"
     );
 }

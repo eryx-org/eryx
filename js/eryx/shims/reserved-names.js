@@ -321,7 +321,6 @@ export const RESERVED_CALLBACK_NAMES = Object.freeze({
     "function",
     "getopts",
     "grep",
-    "hash",
     "help",
     "if",
     "in",
