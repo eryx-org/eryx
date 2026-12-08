@@ -707,6 +707,9 @@ fn spawn_child(
         Err(e) => return Err(std::io::Error::other(format!("{name}: {}", e.name()))),
     };
     let mut files = request.open_files;
+    // Our own messages about the child go where its stderr does, so that
+    // `2>/dev/null` or `2>&1` applies to them too.
+    let stderr_file = files.try_fd(OpenFiles::STDERR_FD).cloned();
     // The pumps and the wait run as tasks of their own, concurrently with
     // each other and the rest of the pipeline.
     // In the job's task tree, so that `kill` stops them, and cancelling the
@@ -716,21 +719,46 @@ fn spawn_child(
     let (_, err) = jobs::spawn_local(drain(stderr, files.remove_fd(OpenFiles::STDERR_FD)));
     let (_, wait) = jobs::spawn_local(async move { child.wait().await });
     Ok(ChildProcess::from_future(async move {
+        // A local, not a capture, so it's dropped (closing a pipe it may
+        // be) when this returns, not whenever the future is.
+        let mut stderr_file = stderr_file;
         let code = match wait.await.map_err(std::io::Error::other)? {
             Ok(code) => u8::try_from(code & 0xff).unwrap_or(1),
             // It crashed (e.g. trapped, or failed to grow its memory):
             // a failed command, as a process killed by SIGABRT would be.
             Err(e) => {
-                eprintln!("{name}: {}", e.name());
+                complain(&mut stderr_file, format_args!("{name}: {}", e.name()));
                 134
             }
         };
         // Its stdin is no use once it has exited.
         feed.abort();
-        out.await.map_err(std::io::Error::other)??;
-        err.await.map_err(std::io::Error::other)??;
+        let out = out.await.map_err(std::io::Error::other)?;
+        let err = err.await.map_err(std::io::Error::other)?;
+        // Its output couldn't be written (a redirect to a full disk): the
+        // command fails, as a process whose own write failed would, rather
+        // than the error ending the script. The pump has dropped the
+        // stream, so the child saw its writes fail and stopped.
+        if let Err(e) = out.and(err) {
+            complain(&mut stderr_file, format_args!("{name}: write error: {e}"));
+            return Ok(ExecutionResult::new(code.max(1)));
+        }
         Ok(ExecutionResult::new(code))
     }))
+}
+
+/// Write the shell's own message about a child to the child's stderr.
+fn complain(
+    stderr: &mut Option<brush_core::openfiles::OpenFile>,
+    message: std::fmt::Arguments<'_>,
+) {
+    use std::io::Write as _;
+    match stderr {
+        Some(file) => {
+            let _ = writeln!(file, "{message}");
+        }
+        None => eprintln!("{message}"),
+    }
 }
 
 /// Copy `file` into a child's stdin until either ends.
@@ -798,6 +826,8 @@ async fn drain(
                 // A reader that went away (`| head`) is not this command's
                 // failure: drop the stream, so the child sees a broken pipe.
                 Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+                // Anything else (ENOSPC) is the command's failure; see
+                // `spawn_child`.
                 Err(e) => return Err(e),
             }
             // Let the reader catch up before reading more from the child. A
