@@ -693,7 +693,6 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             propagator.extract(&MetadataExtractor(request.metadata()))
         });
 
-        self.orca_counters.started();
         let mut inbound = request.into_inner();
 
         // 1. Read the first message — must be ExecuteRequest.
@@ -736,6 +735,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                 .get()
                 .await
                 .map_err(|e| {
+                    self.orca_counters.no_pool();
                     Status::unavailable(format!("failed to create the {language} pool: {e}"))
                 })?
         } else {
@@ -752,6 +752,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             }
             environment_hash.clone_from(&served.hash);
             served.pool.get().await.map_err(|e| {
+                self.orca_counters.no_pool();
                 Status::unavailable(format!(
                     "failed to create the pool for environment {environment:?}: {e}"
                 ))
@@ -1042,6 +1043,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
         };
 
         // 5. Acquire sandbox from pool and configure for this request.
+        self.orca_counters.started();
         let acquire_start = Instant::now();
         let acquired = pool.acquire().await;
         metrics::histogram!(

@@ -178,12 +178,12 @@ Each report carries:
 
 | Field | Value |
 |-------|-------|
-| `application_utilization` | The busiest pool, as `(in_use + 1) / (max_size + 1)`. `1.0` means a new call to that pool waits for a sandbox. The `+ 1` keeps an idle server above 0, because grpc-go ignores reports with a utilization of 0: an idle server would otherwise get the average weight, not the highest. |
+| `application_utilization` | The busiest pool, as `(in_use + 1) / (max_size + 1)`. `1.0` means a new call to that pool waits for a sandbox. It doesn't go above 1.0 however many calls are already waiting. The `+ 1` keeps an idle server above 0, because grpc-go ignores reports with a utilization of 0: an idle server would otherwise get the average weight, not the highest. |
 | `utilization` | Each pool created so far, as `in_use / max_size`, keyed `python`, `javascript`, `shell` or `env:<name>` for an [environment](#environments)'s pool. A pool for a language or environment nobody has asked for yet isn't listed. |
-| `rps_fractional` | `Execute` calls started per second, over the last 30 s of the stream. |
-| `eps` | `Execute` calls per second, over the same window, that failed to get a sandbox (`UNAVAILABLE`). |
+| `rps_fractional` | `Execute` calls per second that asked for a sandbox, over the last 30 s of the stream. Requests refused as invalid aren't counted. |
+| `eps` | `Execute` calls per second, over the same window, that got no sandbox (`UNAVAILABLE`), because the pool timed out or couldn't be created. |
 
-Reports come at the `report_interval` the client asks for, but at most once a second. A stream ends with `UNAVAILABLE` when the server starts draining, so the drain doesn't wait on it, and after `--max-connection-age-secs`, so it doesn't keep open a connection the server asked the client to leave. grpc-go opens a new stream right away.
+Reports come at the `report_interval` the client asks for, but at most once a second. A stream ends with `UNAVAILABLE` when the server starts draining, so the drain doesn't wait on it, and after `--max-connection-age-secs`. grpc-go opens a new stream right away. The age counts from when the stream opened, so a connection the server has asked the client to leave can stay open for up to one more age while it drains the stream. New calls already go to the new connection.
 
 `weighted_round_robin` weights a server by one number, `application_utilization`, which is why that number is the busiest pool rather than a particular one. `python3` and `node` in a shell script run inside the shell's sandbox, so a shell call only holds a slot in the shell pool. The balancer picks a server before it sees the request, so it can't route by pool. A server whose JavaScript pool is full gets fewer calls of every kind, even for the Python pool. To route by pool, a client needs its own balancer that reads `utilization` (grpc-go: `orca.RegisterOOBListener`), and must say in the call's metadata which pool the call needs.
 
@@ -194,12 +194,12 @@ A grpc-go client turns this on with a service config such as:
   "enableOobLoadReport": true,
   "oobReportingPeriod": "2s",
   "blackoutPeriod": "5s",
-  "weightExpirationPeriod": "1m",
+  "weightExpirationPeriod": "60s",
   "errorUtilizationPenalty": 1.0
 }}]}
 ```
 
-The client must also register the balancer, with a blank import of `google.golang.org/grpc/balancer/weightedroundrobin`. `weighted_round_robin` weights a server by `rps_fractional / utilization`, and keeps the last weight while reports show no calls, for up to `weightExpirationPeriod`. A server that sends no reports, because it is older or runs with `--orca=false`, gets the average weight, so mixing versions works.
+Durations are protobuf JSON, in seconds: grpc-go rejects `"1m"`. The client must also register the balancer, with a blank import of `google.golang.org/grpc/balancer/weightedroundrobin`. `weighted_round_robin` weights a server by `rps_fractional / utilization`, and keeps the last weight while reports show no calls, for up to `weightExpirationPeriod`. A server that sends no reports, because it is older or runs with `--orca=false`, gets the average weight, so mixing versions works.
 
 Reports lag by up to the reporting period, so a call can still land on a full pool. Pair this with a short `--pool-acquire-timeout-secs` for interactive pools. A client can also retry an `Execute` that failed with `UNAVAILABLE` before the server sent anything, since nothing ran.
 

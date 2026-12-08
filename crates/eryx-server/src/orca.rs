@@ -13,15 +13,17 @@
 //!   keeps an idle server above 0, because grpc-go ignores reports with a
 //!   utilization of 0, which would leave an idle server at the mean weight
 //!   rather than the highest one.
-//! - `rps_fractional` and `eps`: `Execute` calls started, and calls that
-//!   failed to get a sandbox (`UNAVAILABLE`), per second over the last
-//!   [`RATE_WINDOW`] of the stream.
+//! - `rps_fractional` and `eps`: `Execute` calls that asked for a sandbox
+//!   (valid requests), and those that got none (`UNAVAILABLE`: the pool timed
+//!   out or couldn't be created), per second over the last [`RATE_WINDOW`]
+//!   of the stream.
 //!
 //! A stream ends with `UNAVAILABLE`, which grpc-go answers by opening a new
 //! one at once, when the server starts draining (so the drain doesn't wait on
-//! it) and after [`OrcaService::with_max_stream_age`] (so a connection the
-//! server asked the client to leave, `--max-connection-age-secs`, isn't kept
-//! open by it).
+//! it) and after [`OrcaService::with_max_stream_age`]. The age counts from
+//! when the stream opened, so a connection the server asked the client to
+//! leave (`--max-connection-age-secs`) can stay open for up to one more age,
+//! draining the stream; new calls already go to the new connection.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -88,7 +90,7 @@ pub(crate) struct Counters {
 }
 
 impl Counters {
-    /// Count an `Execute` call.
+    /// Count an `Execute` call that is about to wait for a sandbox.
     pub(crate) fn started(&self) {
         self.started.fetch_add(1, Ordering::Relaxed);
     }
@@ -96,6 +98,13 @@ impl Counters {
     /// Count an `Execute` call that got no sandbox.
     pub(crate) fn failed(&self) {
         self.failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count an `Execute` call whose pool couldn't be created, as started
+    /// and failed.
+    pub(crate) fn no_pool(&self) {
+        self.started();
+        self.failed();
     }
 
     fn get(&self) -> (u64, u64) {

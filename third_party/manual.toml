@@ -645,3 +645,14 @@ url = "https://github.com/cncf/xds/tree/dba9d589def2cd10099a3a64887d859188c2f57a
 # eryx-server is built with the code generated from them (src/orca.rs).
 files = ["third_party/licenses/cncf-xds-LICENSE"]
 artifacts = ["host"]
+
+[[component]]
+name = "Protocol Buffers duration.proto"
+version = "36.2"
+license = "BSD-3-Clause"
+url = "https://github.com/protocolbuffers/protobuf/blob/v36.2/src/google/protobuf/duration.proto"
+# Vendored in crates/eryx-server/proto/google/protobuf/ so the ORCA protos
+# build with a protoc that has no well-known types; the Rust type is
+# prost-types' (nothing is generated from it).
+files = ["third_party/licenses/protobuf-LICENSE"]
+artifacts = ["host"]
