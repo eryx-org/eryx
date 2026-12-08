@@ -134,6 +134,7 @@ STD = {
     "runtime-shell": (STABLE, ["wasm32-wasip3", "wasm32-wasip2"]),
     "eryx-bundler": (STABLE, ["wasm32-wasip2"]),
     "disk-fs": (STABLE, ["wasm32-unknown-unknown"]),
+    "store-plugins": (STABLE, ["wasm32-wasip3"]),
     # eryx-build's Rust lane.
     "coreutils": (STABLE, ["wasm32-wasip2"]),
 }

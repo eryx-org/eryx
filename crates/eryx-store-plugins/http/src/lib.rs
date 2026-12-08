@@ -121,7 +121,9 @@ impl<T: Target> Store<T> {
             let prepared = self.0.request(put, hash)?;
             let (message, again) = match send(put, prepared, body.clone()).await {
                 Ok((status, data)) if (200..300).contains(&status) => return Ok(data),
-                Ok((404, _)) => return Err(Error::NotFound),
+                // Only a GET finds nothing: a store that answers a PUT
+                // with 404 lacks the bucket or container.
+                Ok((404, _)) if !put => return Err(Error::NotFound),
                 // Not the body: it is the store's to word, and may quote
                 // the request.
                 Ok((status, _)) => (
@@ -228,10 +230,27 @@ fn transport(e: &ErrorCode) -> String {
 ///
 /// # Errors
 ///
-/// In serde's classification only: its words can quote the config.
+/// If it isn't one. The refusal names a missing field (the plugin's name
+/// for it, not the config's) and quotes nothing of the config: serde's own
+/// words can, and the config holds credentials. After Tom's in #1326.
 pub fn config<C: serde::de::DeserializeOwned>(name: &str, config: &[u8]) -> Result<C, String> {
-    serde_json::from_slice(config)
-        .map_err(|e| format!("{name}: the config is not valid ({:?})", e.classify()))
+    serde_json::from_slice(config).map_err(|e| {
+        let (line, column) = (e.line(), e.column());
+        let message = e.to_string();
+        if let Some((field, _)) = message
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.split_once('`'))
+        {
+            return format!("{name}: the config has no {field}");
+        }
+        match e.classify() {
+            serde_json::error::Category::Data => format!(
+                "{name}: the config has a field of the wrong type, or one this kind of store \
+                 doesn't take (line {line}, column {column})"
+            ),
+            _ => format!("{name}: the config is not JSON (line {line}, column {column})"),
+        }
+    })
 }
 
 /// Where a store's service is: what each request goes to.
@@ -342,6 +361,37 @@ mod tests {
             assert!(Endpoint::parse("t", endpoint, true).is_err(), "{endpoint}");
         }
         assert!(Endpoint::parse("t", "https://s3.amazonaws.com/bucket", false).is_err());
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Config {
+        endpoint: String,
+        #[serde(default)]
+        prefix: String,
+    }
+
+    #[test]
+    fn a_bad_config_is_named_without_quoting_it() {
+        let taken = config::<Config>("t", br#"{"endpoint": "e"}"#).unwrap();
+        assert_eq!((taken.endpoint.as_str(), taken.prefix.as_str()), ("e", ""));
+        let refusal = |json: &str| config::<Config>("t", json.as_bytes()).unwrap_err();
+        assert_eq!(
+            refusal(r#"{"prefix": "hunter2"}"#),
+            "t: the config has no endpoint"
+        );
+        let unknown = refusal(r#"{"endpoint": "e", "hunter2": 1}"#);
+        assert!(
+            unknown.starts_with("t: the config has a field of the wrong type"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("hunter2"), "{unknown}");
+        let wrong = refusal(r#"{"endpoint": "hunter2", "prefix": 7}"#);
+        assert!(!wrong.contains("hunter2"), "{wrong}");
+        assert_eq!(
+            refusal("{hunter2"),
+            "t: the config is not JSON (line 1, column 2)"
+        );
     }
 
     #[test]

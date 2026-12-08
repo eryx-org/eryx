@@ -77,11 +77,16 @@ impl Gcs {
         if !plain_name(&config.bucket) {
             return Err("gcs: bucket is not a bucket's name".to_string());
         }
+        // One a header can't carry would fail every request.
+        let token = &config.access_token;
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("gcs: access_token is not an access token".to_string());
+        }
         endpoint.path = format!("{}/{}", endpoint.path, encode_path(&config.bucket));
         Ok(Self {
             endpoint,
             prefix: config.prefix,
-            authorization: format!("Bearer {}", config.access_token),
+            authorization: format!("Bearer {token}"),
         })
     }
 }
@@ -157,6 +162,15 @@ mod tests {
                 ..config()
             });
             assert!(result.is_err(), "{bucket}");
+        }
+        for token in ["", "a token", "a\nline"] {
+            let Err(refusal) = Gcs::new(Config {
+                access_token: token.to_string(),
+                ..config()
+            }) else {
+                panic!("{token:?} was taken");
+            };
+            assert_eq!(refusal, "gcs: access_token is not an access token");
         }
     }
 }

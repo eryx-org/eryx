@@ -81,7 +81,11 @@ impl Azure {
             .strip_prefix('?')
             .unwrap_or(&config.sas_token);
         if !is_sas(sas) {
-            return Err("azure: sas_token is not a shared access signature".to_string());
+            return Err(
+                "azure: sas_token is not a shared access signature's query string \
+                 (sv=...&sig=...)"
+                    .to_string(),
+            );
         }
         endpoint.path = format!("{}/{}", endpoint.path, encode_path(&config.container));
         Ok(Self {

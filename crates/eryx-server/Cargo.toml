@@ -70,8 +70,6 @@ wasmparser.workspace = true
 wit-component.workspace = true
 
 [dev-dependencies]
-# tests/store_plugins_live: objects are bytes.
-bytes.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
 wat.workspace = true
