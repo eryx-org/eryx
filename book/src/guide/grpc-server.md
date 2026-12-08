@@ -447,7 +447,7 @@ Nothing deletes objects: a version a client no longer keeps, and what a run stor
 | `suspended` / `suspended_callback` | Set when a callback [suspended](#suspension) execution. |
 | `output_truncated` | Set when output was dropped: stdout plus stderr went past the [output cap](#output-cap). |
 | `disks` | What the run left of each of the request's [disks](#disks): the `root` to open next time, whether it is a new version (`changed`), and an `error` if its changes couldn't be stored. |
-| `command_outcomes` | The run's child commands that didn't succeed: the five most frequent (`command`, `outcome`) pairs, with a `count` each, as `eryx_commands_total` counts them (see [Observability](#observability)). Empty when none failed, or from a server without `CAPABILITY_COMMAND_OUTCOMES`. A command still running when the run returns (a background job it never waited for) isn't counted. |
+| `command_outcomes` | The run's child commands that didn't succeed: five (`command`, `outcome`) pairs with a `count` each, other failures before `nonzero_exit` and most frequent first within each, as `eryx_commands_total` counts them (see [Observability](#observability)). Empty when none failed, or from a server without `CAPABILITY_COMMAND_OUTCOMES`. A command still running when the run returns (a background job it never waited for) isn't counted. |
 
 ### Output cap
 

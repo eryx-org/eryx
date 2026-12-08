@@ -1538,11 +1538,15 @@ fn describe_commands(outcomes: &[CommandOutcome]) -> String {
 const COMMAND_OUTCOMES: usize = 5;
 
 /// The first [`COMMAND_OUTCOMES`] of `outcomes` (most frequent first) that
-/// weren't successes.
+/// weren't successes, with every other failure before non-zero exits: a
+/// common `grep` finding nothing mustn't push out a single trap.
 fn failed_commands(outcomes: &[eryx::CommandOutcome]) -> Vec<CommandOutcome> {
-    outcomes
-        .iter()
-        .filter(|o| o.outcome != eryx::CommandOutcomeKind::Ok)
+    use eryx::CommandOutcomeKind as K;
+    let mut failed: Vec<_> = outcomes.iter().filter(|o| o.outcome != K::Ok).collect();
+    // Stable, so each group keeps the tally's order.
+    failed.sort_by_key(|o| o.outcome == K::NonzeroExit);
+    failed
+        .into_iter()
         .take(COMMAND_OUTCOMES)
         .map(|o| CommandOutcome {
             command: o.command.clone(),
@@ -2581,8 +2585,9 @@ mod tests {
         assert_eq!(super::CAPABILITIES.to_vec(), defined);
     }
 
-    /// A result lists the first five failures, in the tally's order, and
-    /// never a success; a log line describes them.
+    /// A result lists the first five failures, in the tally's order but
+    /// with non-zero exits last, and never a success; a log line describes
+    /// them.
     #[test]
     fn results_list_the_most_frequent_failed_commands() {
         let counted =
@@ -2591,6 +2596,7 @@ mod tests {
         let tally = [
             counted("sort", K::Ok, 9),
             counted("rg", K::NonzeroExit, 7),
+            counted("grep", K::NonzeroExit, 5),
             counted("jq", K::Killed, 3),
             counted("not_found", K::NotFound, 2),
             counted("ls", K::NonzeroExit, 1),
@@ -2605,16 +2611,16 @@ mod tests {
         assert_eq!(
             listed,
             [
-                ("rg", CommandOutcomeKind::NonzeroExit, 7),
                 ("jq", CommandOutcomeKind::Killed, 3),
                 ("not_found", CommandOutcomeKind::NotFound, 2),
-                ("ls", CommandOutcomeKind::NonzeroExit, 1),
                 ("cat", CommandOutcomeKind::Trap, 1),
+                ("wc", CommandOutcomeKind::OutOfFuel, 1),
+                ("rg", CommandOutcomeKind::NonzeroExit, 7),
             ]
         );
         assert_eq!(
-            super::describe_commands(&failed[..2]),
-            "rg:nonzero_exit=7 jq:killed=3"
+            super::describe_commands(&failed[3..]),
+            "wc:out_of_fuel=1 rg:nonzero_exit=7"
         );
     }
 

@@ -1409,8 +1409,9 @@ message ExecuteResult {
   repeated DiskResult disks = 22;
 
   // How the run's child commands (shell commands, nested shells, python3,
-  // however deep) ended other than successfully: the most frequent five,
-  // most frequent first, by the same command and outcome as the server's
+  // however deep) ended other than successfully: five of them, other
+  // failures before non-zero exits and most frequent first within each,
+  // by the same command and outcome as the server's
   // eryx_commands_total. A command that isn't registered is "not_found".
   // Empty when none failed, or from a server without
   // CAPABILITY_COMMAND_OUTCOMES. A command still running when the run
