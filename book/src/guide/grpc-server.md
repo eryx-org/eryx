@@ -424,7 +424,7 @@ The server image has the plugins of [`crates/eryx-store-plugins`](https://github
 | `gcs` | Cloud Storage (XML API) | `bucket`, `prefix`, `access_token`, and an optional `endpoint` (a regional or private endpoint's, or an emulator's) | the token as `Authorization: Bearer` |
 | `azure` | Azure Blob Storage | `endpoint` (`https://ACCOUNT.blob.core.windows.net`), `container`, `prefix`, `sas_token` (a SAS's query string) | the SAS on each blob's URL, as it was sent |
 
-The credential is all that keeps the plugin to the disk's part of the store, so make it temporary and scope it to the prefix. Credentials minted for a tenant can serve each of its runs while they last.
+The credential is all that keeps the plugin to the disk's part of the store, so make it temporary and scope it to the prefix. End a prefix with `/`: Azure's SAS covers whole path segments, and elsewhere `tenant-1` would reach `tenant-10/` too. Credentials minted for a tenant can serve each of its runs while they last.
 
 - **S3:** assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else. There is no presigned URL for a prefix, only for one object.
 - **Cloud Storage:** downscope an OAuth 2.0 access token with a Credential Access Boundary on the bucket whose condition is `resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX')`, with `roles/storage.objectUser` (`roles/storage.objectViewer` for a layer): Cloud Storage counts storing an object again as deleting it, which `roles/storage.objectCreator` doesn't allow. HMAC keys can't be narrowed to a prefix.
@@ -634,7 +634,7 @@ Such a server takes no other network policy: a request's `network_config` may se
 
   | Metric | Type | Labels | What |
   |--------|------|--------|------|
-  | `eryx_disk_opens_total` | counter | `store`: `server`, or a store plugin's kind (`s3`); `result`: `ok`, `error` | Disks opened before a run's code started, and those that couldn't be. |
+  | `eryx_disk_opens_total` | counter | `store`: `server`, or a store plugin's kind (`s3`, `gcs`, `azure`); `result`: `ok`, `error` | Disks opened before a run's code started, and those that couldn't be. |
   | `eryx_disk_open_duration_seconds` | histogram | | How long a request's disks took to open and mount, all together. |
   | `eryx_disk_store_duration_seconds` | histogram | | How long a request's disks took to store their changes after the code finished. |
   | `eryx_disk_store_failures_total` | counter | `store` | Disks whose changes couldn't be stored, which fails their run. |

@@ -349,7 +349,7 @@ message Disk {
     // that runs alone or in development.
     ServerStore server = 6;
     // In a store one of the server's plugins reaches (--disk-store-plugin),
-    // such as S3.
+    // such as S3, Cloud Storage or Azure Blob Storage.
     PluginStore plugin = 12;
   }
   // Disk.s3 (S3Store), until S3 became a store plugin.
@@ -426,35 +426,44 @@ message DiskLayer {
 //
 // The plugin is a WebAssembly component the operator chose; it only moves
 // objects to and from its store, and the server checks every one it
-// fetches. Its config usually carries credentials, and they are all that
-// keeps the plugin to this disk's part of the store, so make them
-// temporary and scope them to it. With "s3" and AWS: a role assumed with
-// a session policy that allows s3:GetObject and s3:PutObject on
-// arn:aws:s3:::BUCKET/PREFIX* and nothing else (for a layer, s3:GetObject
-// alone). With "gcs": an access token downscoped with a Credential Access
-// Boundary: inRole:roles/storage.objectUser (objectViewer for a layer) on
-// the condition
-// resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX'). With "azure": a user
-// delegation SAS for the prefix as a directory (sr=d). The config is sent in plaintext over the gRPC
+// fetches. Its config usually carries a credential, and that is all that
+// keeps the plugin to this disk's part of the store, so make it short-lived
+// and narrow it to the disk's prefix, as each store does:
+//
+// - s3, with AWS: a role assumed with a session policy that allows
+//   s3:GetObject and s3:PutObject on arn:aws:s3:::BUCKET/PREFIX* and
+//   nothing else (for a layer, s3:GetObject alone).
+// - gcs: an access token downscoped with a Credential Access Boundary:
+//   roles/storage.objectUser (for a layer, roles/storage.objectViewer) on
+//   the bucket, on the condition
+//   resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX').
+// - azure: a user delegation SAS for the prefix's directory (sr=d, with sdd
+//   its number of segments) and the permissions rw (for a layer, r).
+//
+// End the prefix with "/". The config is sent in plaintext over the gRPC
 // connection, like SecretConfig.value.
 message PluginStore {
   // Which plugin: a KIND the server was started with
   // (--disk-store-plugin KIND=PATH; the server image has "s3", "gcs" and
-  // "azure", from crates/eryx-store-plugins). One it doesn't have is
-  // INVALID_ARGUMENT.
+  // "azure"). One it doesn't have is INVALID_ARGUMENT.
   string kind = 1;
   // The plugin's config, in the form that plugin takes. Opaque to the
-  // server, and never logged. For the image's, JSON. "s3":
-  // {"endpoint": "https://s3.eu-west-1.amazonaws.com", "region":
-  // "eu-west-1", "bucket": "...", "prefix": "tenant-12/home/",
-  // "access_key_id": "...", "secret_access_key": "...", "session_token":
-  // "...", "path_style": false}. "gcs": {"bucket": "...", "prefix": "...",
-  // "access_token": "...", "endpoint": "..." (optional)}. "azure":
-  // {"endpoint": "https://ACCOUNT.blob.core.windows.net", "container":
-  // "...", "prefix": "...", "sas_token": "sv=...&sig=..."}. An object's key is the prefix followed by
-  // its hash in lowercase hex. A config the plugin refuses is
-  // INVALID_ARGUMENT, in the plugin's words (one line); a plugin that fails
-  // as it opens the store is UNAVAILABLE.
+  // server, and never logged. The image's plugins take JSON:
+  //
+  // - s3: {"endpoint": "https://s3.eu-west-1.amazonaws.com", "region":
+  //   "eu-west-1", "bucket": "...", "prefix": "tenant-12/home/",
+  //   "access_key_id": "...", "secret_access_key": "...", "session_token":
+  //   "...", "path_style": false}
+  // - gcs: {"bucket": "...", "prefix": "tenant-12/home/", "access_token":
+  //   "..."}, and "endpoint" for one other than
+  //   "https://storage.googleapis.com"
+  // - azure: {"endpoint": "https://ACCOUNT.blob.core.windows.net",
+  //   "container": "...", "prefix": "tenant-12/home/", "sas_token":
+  //   "sv=...&sig=..."}
+  //
+  // An object's key is the prefix followed by its hash in lowercase hex. A
+  // config the plugin refuses is INVALID_ARGUMENT, in the plugin's words
+  // (one line); a plugin that fails as it opens the store is UNAVAILABLE.
   bytes config = 2;
 }
 
