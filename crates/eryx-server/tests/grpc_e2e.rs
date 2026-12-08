@@ -5547,6 +5547,7 @@ async fn capabilities_are_reported_by_get_info_and_every_result() {
         Capability::RedirectRedaction,
         Capability::WorkingDir,
         Capability::EgressProxy,
+        Capability::CommandOutcomes,
     ]
     .map(|c| c as i32);
     assert_eq!(info.capabilities, want);
