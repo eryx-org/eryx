@@ -1413,7 +1413,8 @@ message ExecuteResult {
   // most frequent first, by the same command and outcome as the server's
   // eryx_commands_total. A command that isn't registered is "not_found".
   // Empty when none failed, or from a server without
-  // CAPABILITY_COMMAND_OUTCOMES.
+  // CAPABILITY_COMMAND_OUTCOMES. A command still running when the run
+  // returns (a background job it never waited for) isn't counted.
   repeated CommandOutcome command_outcomes = 23;
 }
 

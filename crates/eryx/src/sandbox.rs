@@ -4235,7 +4235,9 @@ pub struct ExecuteStats {
     /// How the execution's child commands ended (shell commands, nested
     /// shells, `python3`, however deep), with how many ended each way, most
     /// frequent first: the same `command` and `outcome` as
-    /// `eryx_commands_total` counts. Empty when it ran none.
+    /// `eryx_commands_total` counts. Empty when it ran none. A command still
+    /// running when the execution returns (a background job it never waited
+    /// for) is counted only by the metric, once it ends.
     pub command_outcomes: Vec<crate::process::CommandOutcome>,
 }
 

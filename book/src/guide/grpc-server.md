@@ -447,7 +447,7 @@ Nothing deletes objects: a version a client no longer keeps, and what a run stor
 | `suspended` / `suspended_callback` | Set when a callback [suspended](#suspension) execution. |
 | `output_truncated` | Set when output was dropped: stdout plus stderr went past the [output cap](#output-cap). |
 | `disks` | What the run left of each of the request's [disks](#disks): the `root` to open next time, whether it is a new version (`changed`), and an `error` if its changes couldn't be stored. |
-| `command_outcomes` | The run's child commands that didn't succeed: the five most frequent (`command`, `outcome`) pairs, with a `count` each, as `eryx_commands_total` counts them (see [Observability](#observability)). Empty when none failed, or from a server without `CAPABILITY_COMMAND_OUTCOMES`. |
+| `command_outcomes` | The run's child commands that didn't succeed: the five most frequent (`command`, `outcome`) pairs, with a `count` each, as `eryx_commands_total` counts them (see [Observability](#observability)). Empty when none failed, or from a server without `CAPABILITY_COMMAND_OUTCOMES`. A command still running when the run returns (a background job it never waited for) isn't counted. |
 
 ### Output cap
 
@@ -609,7 +609,7 @@ Such a server takes no other network policy: a request's `network_config` may se
   | `eryx_disk_object_bytes_total` | counter | `store`; `op`: `get`, `put` | Their bytes. |
   | `eryx_disk_cache_hits_total` | counter | | Chunks read from `--disk-cache-dir` instead of a store. |
   | `eryx_disk_fs_memory_bytes` | histogram | | The most memory a mounted disk's filesystem had, which `--max-disk-memory-bytes` limits. |
-- **Logs** — each Execute logs one `execution finished` line when it ends, with its `trace_id` (empty without a trace), `language`, `status` and `failure_kind` (as `eryx_executions_total` has them), `duration_ms`, `exit_code`, `peak_memory_bytes`, `fuel_consumed`, `callback_invocations`, and `failed_commands` (the result's `command_outcomes`, as `ls:nonzero_exit=2 cat:killed=1`). It's at `info`, or `error` for a panic. A client that went away gets no result, so its line has no `failed_commands`.
+- **Logs** — each Execute logs one `execution finished` line when it ends, with its `trace_id` (empty without a trace), `language`, `status` and `failure_kind` (as `eryx_executions_total` has them), `duration_ms`, `exit_code`, `peak_memory_bytes`, `fuel_consumed`, `callback_invocations`, and `failed_commands` (the result's `command_outcomes`, as `ls:nonzero_exit=2 cat:killed=1`). It's at `info`, or `error` for a panic. `failed_commands` is empty when none failed, and for a client that went away, which gets no result.
 - **Tracing** — the server reads the W3C `traceparent`/`tracestate` headers from incoming gRPC metadata, so its spans become children of the caller's trace. When a callback is dispatched, `CallbackRequest.trace_context` carries a `traceparent` so the client can link its callback-handling spans back to the server-side span. An `execute` span whose execution fails (anything but success or suspension) has error status, with the `failure_kind` as its description. Each `FsRequest` has a server-side `fs_request` span (with its `op`, and the failure as `error`; error status if the request itself failed rather than the client answering, e.g., not found), and its `trace_context` carries that span's `traceparent` the same way.
 
 ## Next Steps
