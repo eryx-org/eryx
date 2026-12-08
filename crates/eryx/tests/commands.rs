@@ -665,7 +665,8 @@ async fn pipelines_stream_between_children() {
 
 /// A child's output redirected past the VFS quota fails that command, with
 /// ENOSPC on its stderr, and the script carries on, as on a full disk; the
-/// file stays within the quota. A builtin writing past it fails the same way.
+/// file stays within the quota, and the message follows the command's
+/// stderr. A builtin writing past it fails the same way.
 #[cfg(feature = "coreutils")]
 #[tokio::test]
 async fn a_redirect_past_the_quota_fails_the_command_not_the_script() {
@@ -678,6 +679,7 @@ async fn a_redirect_past_the_quota_fails_the_command_not_the_script() {
         .execute(
             r#"
 head -c 1M /dev/zero > /tmp/big || echo "head failed $?"
+head -c 1M /dev/zero 2>/dev/null > /tmp/big || echo "quiet head failed $?"
 tc yes > /tmp/big || echo "tc failed $?"
 wc -c < /tmp/big
 rm /tmp/big
@@ -689,13 +691,21 @@ echo after
         .unwrap();
     let stdout = out.stdout_utf8().unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines[..2], ["head failed 1", "tc failed 1"], "{out:?}");
-    let size: u64 = lines[2].trim().parse().unwrap();
+    assert_eq!(lines.len(), 6, "{out:?}");
+    assert_eq!(
+        lines[..3],
+        ["head failed 1", "quiet head failed 1", "tc failed 1"],
+        "{out:?}"
+    );
+    let size: u64 = lines[3].trim().parse().unwrap();
     assert!(size <= 256 * 1024, "{size}");
-    assert_eq!(lines[3..], ["printf failed", "after"], "{out:?}");
+    assert_eq!(lines[4..], ["printf failed", "after"], "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("head: write error: No space left on device"),
+    assert_eq!(
+        stderr
+            .matches("head: write error: No space left on device")
+            .count(),
+        1,
         "{stderr}"
     );
     assert!(
