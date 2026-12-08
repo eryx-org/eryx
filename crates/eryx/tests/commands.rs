@@ -663,6 +663,47 @@ async fn pipelines_stream_between_children() {
     assert_eq!(out.stdout_utf8().unwrap(), "y\ny\n20000000\n");
 }
 
+/// A child's output redirected past the VFS quota fails that command, with
+/// ENOSPC on its stderr, and the script carries on, as on a full disk; the
+/// file stays within the quota. A builtin writing past it fails the same way.
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn a_redirect_past_the_quota_fails_the_command_not_the_script() {
+    let sandbox = shell()
+        .with_command("tc", test_cmd())
+        .with_resource_limits(ResourceLimits::default().with_max_vfs_bytes(256 * 1024))
+        .build()
+        .unwrap();
+    let out = sandbox
+        .execute(
+            r#"
+head -c 1M /dev/zero > /tmp/big || echo "head failed $?"
+tc yes > /tmp/big || echo "tc failed $?"
+wc -c < /tmp/big
+rm /tmp/big
+for i in {1..64}; do printf '%*s' 8192 x; done > /tmp/b || echo "printf failed"
+echo after
+"#,
+        )
+        .await
+        .unwrap();
+    let stdout = out.stdout_utf8().unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines[..2], ["head failed 1", "tc failed 1"], "{out:?}");
+    let size: u64 = lines[2].trim().parse().unwrap();
+    assert!(size <= 256 * 1024, "{size}");
+    assert_eq!(lines[3..], ["printf failed", "after"], "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("head: write error: No space left on device"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("tc: write error: No space left on device"),
+        "{stderr}"
+    );
+}
+
 /// A child's output pump waits for the next stage to catch up, so a fast
 /// producer feeding slow stages doesn't fill the shell's memory with
 /// in-guest pipe buffers.

@@ -728,8 +728,16 @@ fn spawn_child(
         };
         // Its stdin is no use once it has exited.
         feed.abort();
-        out.await.map_err(std::io::Error::other)??;
-        err.await.map_err(std::io::Error::other)??;
+        let out = out.await.map_err(std::io::Error::other)?;
+        let err = err.await.map_err(std::io::Error::other)?;
+        // Its output couldn't be written (a redirect to a full disk): the
+        // command fails, as a process whose own write failed would, rather
+        // than the error ending the script. The pump has dropped the
+        // stream, so the child saw its writes fail and stopped.
+        if let Err(e) = out.and(err) {
+            eprintln!("{name}: write error: {e}");
+            return Ok(ExecutionResult::new(code.max(1)));
+        }
         Ok(ExecutionResult::new(code))
     }))
 }
@@ -787,6 +795,8 @@ async fn drain(
                 // A reader that went away (`| head`) is not this command's
                 // failure: drop the stream, so the child sees a broken pipe.
                 Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+                // Anything else (ENOSPC) is the command's failure; see
+                // `spawn_child`.
                 Err(e) => return Err(e),
             }
             // Let the reader catch up before reading more from the child. A
