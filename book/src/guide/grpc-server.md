@@ -27,7 +27,7 @@ cargo build --release -p eryx-server --features eryx/embedded,eryx/preinit
 ./target/release/eryx-server
 ```
 
-To serve [disks](#disks), the server also needs their filesystem, a small WebAssembly component built from `crates/eryx-guest-fs`. `mise run build-fs-guest` builds it to `crates/eryx-runtime/disk-fs.wasm`, where the server's build finds and embeds it; a server built without it says so in a build warning, and serves disks only when given the component with `--disk-fs`. The published image has it built in.
+To serve [disks](#disks), the server also needs their filesystem, a small WebAssembly component built from `crates/eryx-guest-fs`. `mise run build-fs-guest` builds it to `crates/eryx-runtime/disk-fs.wasm`, where the server's build finds and embeds it; a server built without it says so in a build warning, and serves disks only when given the component with `--disk-fs`. The published image has it built in. To keep disks in an object store, give it a store plugin for the store too (`--disk-store-plugin`): `mise run build-store-plugins` builds those in `crates/eryx-store-plugins`, for S3, Cloud Storage and Azure Blob Storage. Nothing of any store is built into the server.
 
 Every flag also has an environment variable, so the server is easy to configure in a container:
 
@@ -83,6 +83,7 @@ Every flag also has an environment variable, so the server is easy to configure 
 | `--disk-cache-dir` | `ERYX_DISK_CACHE_DIR` | *(none)* | Directory to keep disks' chunks in between runs, for requests that give a `cache_key`. It holds tenants' file data (compressed, not encrypted), kept apart by key, and can be deleted at any time. Without it nothing of a disk stays on the server once its run ends. |
 | `--disk-cache-bytes` | `ERYX_DISK_CACHE_BYTES` | `4294967296` (4 GiB) | Most bytes `--disk-cache-dir` may hold, all disks together; the least recently used chunks go first. |
 | `--disk-store-dir` | `ERYX_DISK_STORE_DIR` | *(none)* | Directory to keep disks themselves in, for requests whose disk has a `server` store. For a server that runs alone; without it such requests are refused. |
+| `--disk-store-plugin` | `ERYX_DISK_STORE_PLUGINS` (`;`-separated) | *(none)* | A store plugin to reach disks' objects through, `NAME=PATH`: a component that exports `eryx:object-store/signer` and imports nothing, such as one of `crates/eryx-store-plugins` (S3, Cloud Storage, Azure Blob Storage). Repeatable. See [A store through a plugin](#a-store-through-a-plugin). |
 | `--allow-plaintext-secrets` | `ERYX_ALLOW_PLAINTEXT_SECRETS` | *(off)* | Let requests set `network_config.allow_plaintext_secrets`, which sends real secret values over unencrypted connections. Off by default: such requests are rejected with `INVALID_ARGUMENT`, so secrets are only substituted over TLS. See [Plain HTTP](./secrets.md#plain-http). |
 | `--egress-proxy` | `ERYX_EGRESS_PROXY` | *(off)* | Send every request's network through this HTTP proxy (`http://host:port` or `https://host:port`), which decides what it may reach: see [Egress through a proxy](#egress-through-a-proxy). Not with `--shell-command-tunnels`. |
 | `--egress-proxy-ca` | `ERYX_EGRESS_PROXY_CA` | *(none)* | PEM CA certificates to trust for an `https://` `--egress-proxy`, besides the system roots. |
@@ -377,7 +378,7 @@ Each path comes once, with its strongest use (`path` is relative to `mount`, as 
 
 ### Disks
 
-A mount is a view of the client's files for one run. A disk is a directory of the code's own, which the next run finds as this one left it: a home for an agent, a checkout that stays cloned. `disks: [{path: "/mnt/work", s3: {...}}]` makes one (or `gcs`, or `azure`); the result's `disks[0].root` names what the run left, and `disks: [{path: "/mnt/work", root: <that root>, s3: {...}}]` opens it again.
+A mount is a view of the client's files for one run. A disk is a directory of the code's own, which the next run finds as this one left it: a home for an agent, a checkout that stays cloned. `disks: [{path: "/mnt/work", plugin: {name: "s3", config: ...}}]` makes one; the result's `disks[0].root` names what the run left, and `disks: [{path: "/mnt/work", root: <that root>, plugin: {...}}]` opens it again.
 
 The server keeps a disk as numbered chunks of bytes (1 MiB by default), each an object in a store, named by the SHA-256 of its bytes. It fetches and stores chunks without reading them. The filesystem that makes files of them runs in the sandbox, as a guest of its own beside the code's, and the code's descriptors on a disk are routed to the filesystem's own, so no path or file name from a disk ever reaches the server: everything the server handles is the client's (a mount path, a root, where the objects are) or a hash it computed itself. A version of a disk is the list of its chunks' hashes, stored as objects too, and its `root` is the 32-byte hash that names that list. [`docs/disks.md`](https://github.com/eryx-org/eryx/blob/main/docs/disks.md) has the design.
 
@@ -407,37 +408,39 @@ Which root is a disk's current one is the client's to record. Two runs that open
 - Like mounts, disks work for every language, aren't saved with `persist_state`, and aren't recorded in a [callback journal](#callback-replay).
 - With a `cache_key`, a server started with `--disk-cache-dir` keeps the disk's chunks in that directory, and a later run with the same key reads them there. Runs with different keys share nothing in the cache, so use one per tenant or per disk. Without a key, or without the directory, every run fetches what it reads from the store.
 
-A disk's objects are in an object store or on the server, set by the `store` each `Disk` names.
+A disk's objects are in an object store, through a plugin of the server's, or on the server: the `store` each `Disk` names.
 
-#### Credentials for an object store
+#### A store through a plugin
 
-With `s3`, `gcs` or `azure`, the client sends credentials for a store, and the server makes its own requests with them: nothing is asked of the client during the run. An object's name is the store's `prefix` followed by its hash in hex. There is no presigned URL for a prefix, only for one object, so credentials are how a part of a bucket is handed over.
+With `plugin: {name, config}`, the disk's objects are in an object store that the server reaches through the store plugin of that name, which it was started with (`--disk-store-plugin NAME=PATH`; `GetInfoResponse.disk_store_plugins` lists them). The server knows no store's protocol: a plugin is a WebAssembly component that turns each object the server asks for into a request the store will take, from `config`, which the client sends and the server passes on unread. Nothing is asked of the client during the run. A server without a plugin of that name refuses the request (`FAILED_PRECONDITION`), and one whose plugin refuses the config says why (`INVALID_ARGUMENT`).
 
-The credentials are then all that keeps the server to the disk's part of the bucket, so make them short-lived and narrow them to the prefix. Each cloud does that in its own way:
+The config holds where the disk's objects are and a credential for them, which is all that keeps the server to the disk's part of the store, so make it short-lived and narrow it to the disk's objects. There is no presigned URL for a prefix, only for one object, so a credential is how a part of a bucket is handed over. It travels in the request like [secrets](./secrets.md) do, in plaintext unless the connection has [TLS](#transport-security-tls--mtls), and can serve each of a tenant's runs while it lasts; one that runs out during a run fails it.
 
-- **`s3`** (`endpoint`, `region`, `bucket`, `prefix`, `access_key_id`, `secret_access_key`, an optional `session_token`, and `path_style` for stores other than AWS's): the server signs each request. With AWS, assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else.
-- **`gcs`** (`bucket`, `prefix`, `access_token`, and an `endpoint` other than `https://storage.googleapis.com` if there is one): the server sends the token with each request, to the XML API. Downscope it with a [Credential Access Boundary](https://cloud.google.com/iam/docs/downscoping-short-lived-credentials) that makes `inRole:roles/storage.objectUser` available on the bucket on the condition `resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX')`. `roles/storage.objectCreator` isn't enough: Cloud Storage counts storing an object again as deleting it. A downscoped token lasts as long as the token it was made from. Cloud Storage takes `s3` too, with HMAC keys, but an HMAC key can't be narrowed to a tenant.
-- **`azure`** (`endpoint`, the account's Blob service URL such as `https://ACCOUNT.blob.core.windows.net`; `container`; `prefix`; `sas_token`): the server adds the shared access signature to each blob's URL. Make it a [user delegation SAS](https://learn.microsoft.com/en-us/rest/api/storageservices/create-user-delegation-sas) for the prefix (`sr=d`, with `sdd` its number of path segments: 3 for `tenants/12/home/`) with the permissions `rw`. A SAS for a container (`sr=c`) reaches every disk in it.
+The plugins in eryx's repository, [`crates/eryx-store-plugins`](https://github.com/eryx-org/eryx/tree/main/crates/eryx-store-plugins) (`mise run build-store-plugins`), each take a JSON object; an object's name is its `prefix` followed by its hash in hex:
 
-End a prefix with `/` on every store: Azure's covers whole path segments, and on S3 and Cloud Storage `tenants/1` would also reach `tenants/10/`. Credentials minted for a tenant can serve each of its runs while they last, and make the run fail if they run out during it. They travel in the request like [secrets](./secrets.md) do, in plaintext unless the connection has [TLS](#transport-security-tls--mtls).
+- **S3** (`endpoint`, `region`, `bucket`, `prefix`, `access_key_id`, `secret_access_key`, an optional `session_token`, and `path_style` for stores other than AWS's) signs each request. With AWS, assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else.
+- **Cloud Storage** (`bucket`, `prefix`, `access_token`, and an `endpoint` other than `https://storage.googleapis.com` if there is one) sends the token with each request, to the XML API. Downscope it with a [Credential Access Boundary](https://cloud.google.com/iam/docs/downscoping-short-lived-credentials) that makes `inRole:roles/storage.objectUser` available on the bucket on the condition `resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX')`. `roles/storage.objectCreator` isn't enough: Cloud Storage counts storing an object again as deleting it. Cloud Storage takes the S3 plugin too, with HMAC keys, but an HMAC key can't be narrowed to a tenant.
+- **Azure Blob Storage** (`endpoint`, the account's Blob service URL such as `https://ACCOUNT.blob.core.windows.net`; `container`; `prefix`; `sas_token`) adds the shared access signature to each blob's URL. Make it a [user delegation SAS](https://learn.microsoft.com/en-us/rest/api/storageservices/create-user-delegation-sas) for the prefix (`sr=d`, with `sdd` its number of path segments: 3 for `tenants/12/home/`) with the permissions `rw`. A SAS for a container (`sr=c`) reaches every disk in it.
+
+End a prefix with `/` on every store: Azure's covers whole path segments, and on S3 and Cloud Storage `tenants/1` would also reach `tenants/10/`.
 
 #### Layers
 
-A disk can be made from a version kept elsewhere: a `layer`, with its own `root`, `store` and `cache_key`. What the layer's version names is read from the layer's store; every other object is the disk's own, and everything a run stores goes to the disk's store. A chunk the layer has is never stored again. This is how many disks start from one prepared version (an installed toolchain, a checkout) without each copying it:
+A disk can be made from a version kept elsewhere: a `layer`, with its own `root`, store (`plugin` or `server`) and `cache_key`. What the layer's version names is read from the layer's store; every other object is the disk's own, and everything a run stores goes to the disk's store. A chunk the layer has is never stored again. This is how many disks start from one prepared version (an installed toolchain, a checkout) without each copying it:
 
 ```text
 disks: [{
   path: "/mnt/work",
   root: <the layer's root>,                  # the first run opens the layer's version itself
-  s3: {prefix: "tenants/12/work/", ...},     # where this disk's own objects go
+  plugin: {name: "s3", config: {"prefix": "tenants/12/work/", ...}},   # where this disk's own objects go
   cache_key: "tenants/12/work",
-  layers: [{root: <the layer's root>, s3: {prefix: "shared/", ...}, cache_key: "shared"}],
+  layers: [{root: <the layer's root>, plugin: {name: "s3", config: {"prefix": "shared/", ...}}, cache_key: "shared"}],
 }]
 ```
 
 The result's `root` is a version of the disk's own, which holds only what changed; open it next time with the same `layers`. A version made from a layer needs it: opened without it, what the version has of the layer is missing, and reading it fails as a store that lost it does.
 
-- A layer is only read. Its credentials need to read its prefix and nothing more: `s3:GetObject`, `roles/storage.objectViewer`, or a SAS with `sp=r`. Its store can be of another kind than the disk's.
+- A layer is only read. Its credential needs to read its prefix and nothing more: `s3:GetObject`, `roles/storage.objectViewer`, or a SAS with `sp=r`. Its store can be another plugin's than the disk's.
 - Its `cache_key` keeps its chunks in the server's cache apart from the disk's. Disks of many tenants made from one layer can share one key for it: what they read of it is the same, and what each of them writes is under its own key.
 - A disk can have up to four layers. An object is read from the first one whose version names it, so a layer that was itself made from another comes after it.
 - A new disk (no `root`) can't have layers: open the layer's own root, as above.
@@ -625,7 +628,7 @@ Such a server takes no other network policy: a request's `network_config` may se
 
   | Metric | Type | Labels | What |
   |--------|------|--------|------|
-  | `eryx_disk_opens_total` | counter | `store`: `s3`, `gcs`, `azure`, `server`; `result`: `ok`, `error` | Disks opened before a run's code started, and those that couldn't be. |
+  | `eryx_disk_opens_total` | counter | `store`: a store plugin's name (`--disk-store-plugin`), or `server`; `result`: `ok`, `error` | Disks opened before a run's code started, and those that couldn't be. |
   | `eryx_disk_open_duration_seconds` | histogram | | How long a request's disks took to open and mount, all together. |
   | `eryx_disk_store_duration_seconds` | histogram | | How long a request's disks took to store their changes after the code finished. |
   | `eryx_disk_store_failures_total` | counter | `store` | Disks whose changes couldn't be stored, which fails their run. |

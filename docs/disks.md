@@ -8,7 +8,7 @@ Python and JavaScript bindings don't have them yet.
 
 ## Words
 
-Three things, each with a word of its own:
+Four things, each with a word of its own:
 
 - A **volume** is what eryx mounts into a sandbox at a path
   (`VolumeMount`): a host directory, a storage, or a filesystem guest's
@@ -21,6 +21,9 @@ Three things, each with a word of its own:
   disk and exports them as `wasi:filesystem`, the interface the sandbox's
   program uses. The sandbox's descriptors on its mount are routed to the
   guest's own.
+- A **store plugin** is a WebAssembly component the server reaches a disk's
+  objects through: it knows an object store's protocol and what a
+  credential for it looks like, and is given nothing else.
 
 So a disk reaches a sandbox in two steps: a filesystem guest is started on
 it (`GuestFsMount::mount`), and mounted as a volume
@@ -58,11 +61,12 @@ and an edit uploads a few chunks.
 
 | Crate | Where it runs | What it is |
 | --- | --- | --- |
-| `eryx-disk` | host | A disk: chunks by index, kept in an object store under their hash. Versions, versions made from another store's (layers), a local cache, read-ahead, access to S3, Cloud Storage and Azure Blob Storage. No Wasmtime, no paths. |
+| `eryx-disk` | host | A disk: chunks by index, kept in an object store under their hash. Versions, versions made from another store's (layers), a local cache, read-ahead, objects behind URLs a signer authorizes. No Wasmtime, no paths, no store's protocol. |
 | `eryx-diskfs` | sandbox | The filesystem kept on a disk. Plain Rust, no `unsafe`; tested natively. |
 | `eryx-guest-fs` | sandbox | `eryx-diskfs` as a component that imports a disk and a clock and exports `wasi:filesystem`. |
 | `eryx-vfs` | host | `GuestFsMount`: runs a filesystem guest under Wasmtime on a `Device`, and has the hybrid VFS route a mount's descriptors to the guest's. It passes the sandbox's paths on unread, and knows nothing of chunks. |
-| `eryx-server` (`disks.rs`) | host | Disks for a request: opened before its code runs, stored after, with their objects in S3, Cloud Storage, Azure Blob Storage or a directory of the server's, and layers in stores of their own. |
+| `eryx-server` (`disks.rs`, `store_plugin.rs`) | host | Disks for a request: opened before its code runs, stored after, with their objects in a store a plugin reaches or in a directory of the server's, and layers in stores of their own. Runs the store plugins. |
+| `eryx-store-plugins` | host, each a component of its own | Store plugins for S3, Cloud Storage and Azure Blob Storage. Not part of eryx's crates: the server loads them (`--disk-store-plugin`), and builds without them. |
 
 ```text
  the sandbox's program          the filesystem guest            the host
@@ -73,14 +77,16 @@ and an edit uploads a few chunks.
                                        |                           | stored under their hash
 ```
 
-The interfaces are two packages, as the two halves are two things. What a
+The interfaces are three packages, as the parts are three things. What a
 filesystem guest is, whatever it is kept in, is
 [`eryx:guest-fs`](../crates/eryx-vfs/wit-guest-fs/guest-fs.wit): it exports
 `wasi:filesystem/types` and `mount` (mount once, unmount, how full it is,
 a check of it), and imports the wall clock and `wasi:io`. What a disk is to
 a guest is [`eryx:disk`](../crates/eryx-vfs/wit-disk/disk.wit): `device`,
 chunks by index. `eryx-guest-fs` is the guest that puts the first on the
-second.
+second. What a store plugin is, is
+[`eryx:object-store`](../crates/eryx-server/wit-object-store/object-store.wit):
+it exports `signer`, and imports nothing.
 
 ## Over gRPC
 
@@ -90,6 +96,52 @@ server opens them, runs the code, stores what it changed, and the result
 names each disk's new root, which the client keeps for the next run. The
 [server guide](../book/src/guide/grpc-server.md#disks) has the protocol.
 
+### Store plugins
+
+What a disk's objects are kept in, an object store, is the one part of a
+disk that knows anything of a cloud: its protocol, and what a credential
+for it looks like. That part is a plugin, so the server knows no store's.
+
+Where the line goes is decided by who names objects. The filesystem guest
+handles the sandbox's paths and data, and could be taken over through
+them, so it names nothing: it asks for chunks by number, and the host
+decides which object each is, from the manifest it holds and the hashes it
+computes (`eryx-disk`'s `Disk`). A store plugin comes after that. It is
+told the names the host chose, and turns each into a request, a URL and
+its headers, from the client's config for the store. It is an instance of
+its own, in a Wasmtime store of its own that nothing in the sandbox can
+reach, so what handles a path never names a chunk, and what names chunks
+never sees a path.
+
+And it is given no more than that:
+
+- **It imports nothing.** No network, no files, no clock: the host tells it
+  the time. It can't reach the store or anything else; it describes
+  requests.
+- **The host makes every request** (`HttpObjects`): it retries, never
+  follows a redirect, bounds what it reads, and checks every object
+  against its name. An object's bytes never pass through a plugin, and one
+  that signs wrongly makes a disk fail to read, never read wrong.
+- **Each store is an instance of its own**, made for one disk's config in
+  one request and dropped with it, with a memory limit and a fuel limit
+  on each call.
+- **What it hands back is checked**: one request per object, `http` or
+  `https` URLs, headers that can be sent. A refusal reaches the client cut
+  short and on one line, and must not quote the config, which holds the
+  credential.
+
+A plugin that did more, fetching and storing objects itself, would need
+the network and the objects' bytes, and would have to do again what the
+host does for every store: retrying, bounding, checking. Signing is the
+part that differs from one store to the next, so it is the part that is a
+plugin. The client mints the credential, narrowed by the store's own
+means; the server only uses it.
+
+The plugins in [`crates/eryx-store-plugins`](../crates/eryx-store-plugins)
+sign for S3 (Signature Version 4), and carry a Cloud Storage token or an
+Azure shared access signature. Each is some hundred lines of Rust and a
+hundred kilobytes of WebAssembly, and implements one trait.
+
 ### Giving the server a part of a bucket
 
 A client with many tenants keeps their disks side by side in one bucket,
@@ -98,17 +150,18 @@ hands the server for that:
 
 | | What the server holds | What it can reach | What it costs |
 | --- | --- | --- | --- |
-| **Scoped credentials** (`s3`, `gcs`, `azure`) | A short-lived credential | What the store lets that credential reach: the disk's prefix, if the client narrowed it | One credential for each tenant, from the cloud's own service, reused while it lasts |
+| **Scoped credentials**, through a plugin (`plugin`) | A short-lived credential | What the store lets that credential reach: the disk's prefix, if the client narrowed it | One credential for each tenant, from the cloud's own service, reused while it lasts |
 | **The server's directory** (`server`) | The objects | Its own directory | Storage that outlives the server |
 
-Each cloud narrows a credential to a prefix in its own way, and the server
-takes each credential in the form its store issues it:
+Each cloud narrows a credential to a prefix in its own way, and each of
+the plugins in `crates/eryx-store-plugins` takes the credential in the
+form its store issues it:
 
-| Store | What the client sends | How it is narrowed to the prefix | What the server does with it |
+| Plugin | What the client sends | How it is narrowed to the prefix | What the plugin does with it |
 | --- | --- | --- | --- |
-| `s3`: AWS, and stores that speak S3 | Temporary credentials (STS) | A session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` | Signs each request (Signature Version 4) |
-| `gcs`: Google Cloud Storage | An OAuth 2.0 token, downscoped | A Credential Access Boundary: `roles/storage.objectUser` on the bucket, on the condition `resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX')` | Sends it as `Authorization: Bearer` |
-| `azure`: Azure Blob Storage | A user delegation SAS | Its scope: the prefix (`sr=d`, with `sdd` its number of path segments) and the permissions `rw` | Adds it to each blob's URL |
+| S3: AWS, and stores that speak S3 | Temporary credentials (STS) | A session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` | Signs each request (Signature Version 4) |
+| Cloud Storage | An OAuth 2.0 token, downscoped | A Credential Access Boundary: `roles/storage.objectUser` on the bucket, on the condition `resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX')` | Sends it as `Authorization: Bearer` |
+| Azure Blob Storage | A user delegation SAS | Its scope: the prefix (`sr=d`, with `sdd` its number of path segments) and the permissions `rw` | Adds it to each blob's URL |
 
 Shorter ways don't keep a tenant to its prefix. Cloud Storage takes S3's
 signatures too, made with HMAC keys, but an HMAC key belongs to an account,
@@ -239,30 +292,21 @@ from](#a-disk-made-from-another).
 
 Objects are reached as `MemoryObjects`, `DirObjects` (a directory), or
 `HttpObjects`: plain `GET` and `PUT` of URLs that carry their own
-authorization, from a `UrlSigner`. There is one for each cloud, taking the
-credential that cloud narrows to a prefix: `S3Signer` signs each request
-here (AWS Signature Version 4) from S3 credentials, `GcsSigner` sends a
-Cloud Storage token as `Authorization: Bearer` (the XML API), and
-`AzureSigner` adds a shared access signature to each blob's URL. Narrow
-them to the disk's prefix.
+authorization, from a `UrlSigner`. eryx-server's store plugins are signers
+(`StorePlugin`), each knowing one store's protocol; nothing here knows
+any.
 
 A disk asks for a batch's URLs once (`ObjectStore::prepare`), before it
 fetches or stores the batch, and not at all for what its cache holds. An
 object to store is asked for with its length (`ObjectRef`), so a signer can
-sign for it; `S3Config::bind_content` makes `S3Signer` do so, with the
-object's hash as `x-amz-checksum-sha256`. A URL signed ahead is used within
-a minute, and within half of what its signer gave it if the signer says; if
-the store refuses one all the same, it is signed again and the request made
-once more.
-
-`S3Signer` does not sign by itself: the signature is `aws-sigv4`'s, the
-signer of the AWS SDK for Rust. What is ours is where an object is (the
-URL its key makes) and which headers a request for it carries.
+sign for it. A URL signed ahead is used within a minute, and within half
+of what its signer gave it if the signer says; if the store refuses one
+all the same, it is signed again and the request made once more.
 
 The store is ours, and not `object_store` or a cloud's client. All a disk
 asks of a store is a `GET` or a `PUT` of one object by name, and each cloud
 authorizes that with the credential it narrows to a prefix: a signature, a
-bearer token, a query string. Each is a few lines of signer. Fetching,
+bearer token, a query string. That is a plugin's part. Fetching,
 retrying, bounding and checking an object is then the same for every store,
 and so is what an error says, which is never a URL, a credential or the
 store's own answer. `object_store` would add listing, multipart uploads and
@@ -452,16 +496,13 @@ next run installs again from that store, downloading nothing
 ## Tests
 
 - `eryx-disk`: the disk against a store that counts, fails or lies; layers,
-  each with its own store and cache; the manifest format byte for byte; S3
-  signing against AWS's published example; the requests Cloud Storage and
-  Azure take; the HTTP store against a server in the test. Ignored by
-  default: `tests/s3.rs` runs against an S3 service that checks signatures,
-  `tests/gcs.rs` against Cloud Storage with tokens it has downscoped to a
-  prefix, and `tests/azure.rs` against Azure Blob Storage or Azurite; the
-  last two check that the credential reaches nothing beside what it was
-  made for. One test makes the same calls with the same lengths and
-  different bytes twice, and requires the host to do exactly the same both
-  times.
+  each with its own store and cache; the manifest format byte for byte; the
+  HTTP store against a server in the test. One test makes the same calls
+  with the same lengths and different bytes twice, and requires the host to
+  do exactly the same both times.
+- `eryx-store-plugins`, natively: S3 signing against AWS's published
+  example and against the AWS SDK's signer, the requests Cloud Storage and
+  Azure take, and configs refused without being quoted.
 - `eryx-diskfs`: each operation, open files outliving their names, and the
   filesystem against a model of one under random operations, with syncs,
   remounts and runs cut off at their last flush in between
@@ -475,12 +516,18 @@ next run installs again from that store, downloading nothing
   on a disk, links included, across runs; git cloning into one and pnpm
   installing into one (ignored by default).
 - `eryx-server` (`tests/disks.rs`): over gRPC, with the test as the client
-  and as an object store that takes only requests signed for it, or that
-  carry its Cloud Storage token or Azure SAS. Each store, across runs; a
-  disk made from a layer, and one in Azure made from a layer in Cloud
-  Storage; links across runs and mounts; a
-  store that fails or hands out other bytes; failed, suspended and timed-out
-  runs; the cache and the hot list; the shipped binary with its flags.
-  `tests/disks_s3.rs` (ignored by default) clones a repository into a disk
-  in a real S3 service with scoped credentials, and greps it from another
-  server.
+  and as an object store that takes only requests the S3 plugin signed, or
+  that carry the Cloud Storage plugin's token or the Azure plugin's SAS.
+  Each store, across runs; a disk made from a layer, and one in Azure made
+  from a layer in Cloud Storage; links across runs and mounts; a store that
+  fails or hands out other bytes; failed, suspended and timed-out runs; the
+  cache and the hot list; the shipped binary with its flags.
+  `tests/store_plugins.rs`: the plugins as the server runs them, signing as
+  the AWS SDK does; components that aren't plugins, or import anything;
+  and a plugin that computes without end, takes all its memory, traps, or
+  hands back requests the host won't make. Ignored by default:
+  `tests/store_plugins_live.rs` runs a plugin against a real store
+  (versitygw and Azurite here), and checks that the store refuses a config
+  the credential wasn't made for; `tests/disks_s3.rs` clones a repository
+  into a disk in a real S3 service with scoped credentials, and greps it
+  from another server.
