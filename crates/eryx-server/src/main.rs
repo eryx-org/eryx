@@ -75,6 +75,19 @@ struct Args {
     #[arg(long, default_value_t = 300, env = "ERYX_MAX_CONNECTION_AGE_SECS")]
     max_connection_age_secs: u64,
 
+    /// Serve ORCA load reports (`xds.service.orca.v3.OpenRcaService`), so
+    /// clients can balance with gRPC's `weighted_round_robin` and send fewer
+    /// calls to a server whose pool is full. `--orca=false` turns it off.
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        env = "ERYX_ORCA_ENABLED"
+    )]
+    orca: bool,
+
     /// Address for the Prometheus metrics endpoint.
     #[arg(long, default_value = "0.0.0.0:9090", env = "ERYX_METRICS_ADDR")]
     metrics_addr: SocketAddr,
@@ -1226,6 +1239,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stdlib = ?args.stdlib,
         site_packages = ?args.site_packages,
         metrics_addr = %args.metrics_addr,
+        orca = args.orca,
+        orca_min_report_interval = ?eryx_server::orca::MIN_REPORT_INTERVAL,
         "starting eryx gRPC server"
     );
 
@@ -1450,6 +1465,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .set_serving::<EryxServer<EryxService>>()
         .await;
 
+    // Dropped when shutdown starts, which starts tonic's drain and ends the
+    // ORCA streams, so the drain doesn't wait on them.
+    let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(());
+    let orca = args.orca.then(|| {
+        let orca = service.orca().with_shutdown(stopped_rx.clone());
+        match args.max_connection_age_secs {
+            0 => orca,
+            secs => orca.with_max_stream_age(Duration::from_secs(secs)),
+        }
+        .into_server()
+    });
+
     let mut server = grpc_server(&args);
     match build_tls_config(&args)? {
         Some(tls) => {
@@ -1466,7 +1493,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // kernel would keep completing handshakes nobody serves. End the incoming
     // stream on shutdown instead, which drops the listener, and only then let
     // tonic start draining.
-    let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
     let listener = TcpIncoming::bind(addr)?.with_nodelay(Some(true));
     let incoming = futures::stream::unfold(
         (listener, Box::pin(shutdown_signal()?), stopped_tx),
@@ -1480,9 +1506,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     server
         .add_service(health_service)
+        .add_optional_service(orca)
         .add_service(service.into_server())
-        .serve_with_incoming_shutdown(incoming, async {
-            let _ = stopped_rx.await;
+        .serve_with_incoming_shutdown(incoming, async move {
+            let mut stopped_rx = stopped_rx;
+            let _ = stopped_rx.changed().await;
         })
         .await?;
 
@@ -1499,6 +1527,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// ORCA reports are on unless `--orca=false` (or `ERYX_ORCA_ENABLED=false`).
+    #[test]
+    fn orca_is_on_by_default() {
+        let orca = |flags: &[&str]| {
+            Args::try_parse_from(["eryx-server"].iter().chain(flags).copied())
+                .unwrap()
+                .orca
+        };
+        assert!(orca(&[]));
+        assert!(orca(&["--orca"]));
+        assert!(!orca(&["--orca=false"]));
+        assert!(!orca(&["--orca", "false"]));
+    }
 
     /// The disk flags reach the limits, and a flag that only matters with
     /// disks is refused on a server that can't serve them.

@@ -634,3 +634,14 @@ url = "https://github.com/eryx-org/eryx"
 files = []
 artifacts = []
 covers = [{ path = "crates/eryx-runtime/prebuilt/liberyx_runtime.so.zst" }]
+
+[[component]]
+name = "cncf/xds ORCA protos"
+version = "dba9d589def2cd10099a3a64887d859188c2f57a"
+license = "Apache-2.0"
+url = "https://github.com/cncf/xds/tree/dba9d589def2cd10099a3a64887d859188c2f57a/xds"
+# xds/data/orca/v3/orca_load_report.proto and xds/service/orca/v3/orca.proto,
+# vendored in crates/eryx-server/proto/xds/ (validate annotations stripped);
+# eryx-server is built with the code generated from them (src/orca.rs).
+files = ["third_party/licenses/cncf-xds-LICENSE"]
+artifacts = ["host"]

@@ -41,6 +41,7 @@ Every flag also has an environment variable, so the server is easy to configure 
 | `--http2-keepalive-interval-secs` | `ERYX_HTTP2_KEEPALIVE_INTERVAL_SECS` | `60` | Interval between HTTP/2 keepalive pings to each client; `0` disables them. |
 | `--http2-keepalive-timeout-secs` | `ERYX_HTTP2_KEEPALIVE_TIMEOUT_SECS` | `20` | How long to wait for a ping acknowledgement before closing the connection. |
 | `--max-connection-age-secs` | `ERYX_MAX_CONNECTION_AGE_SECS` | `300` | Seconds a client connection may stay open before the server asks the client to reconnect (HTTP/2 GOAWAY); `0` never does. Calls in flight on it finish as usual, and new ones go to a new connection. Clients that balance across servers, such as gRPC's `round_robin` over a headless Service, then pick up servers started after they connected. |
+| `--orca` | `ERYX_ORCA_ENABLED` | `true` | Serve [ORCA load reports](#load-reports-for-client-balancing) so clients can send fewer calls to a server whose pool is full. `--orca=false` turns them off. |
 | `--metrics-addr` | `ERYX_METRICS_ADDR` | `0.0.0.0:9090` | Address of the Prometheus `/metrics` endpoint. |
 | `--metrics-callback-name` | `ERYX_METRICS_CALLBACK_NAMES` | *(none)* | A callback name the [callback metrics](#observability) label by name; others are counted as `other`, since clients declare callbacks and their names aren't a bounded set. Repeat for more; comma-separated in the environment. |
 | `--metrics-native-histograms` | `ERYX_METRICS_NATIVE_HISTOGRAMS` | `false` | Serve the [histograms](#observability) as native Prometheus histograms, for scrapers that ask for protobuf. They replace the classic histograms, which text-format scrapers then no longer get. |
@@ -168,6 +169,39 @@ readinessProbe:
 ```
 
 During shutdown the listener closes, so new probes fail to connect.
+
+### Load reports for client balancing
+
+Clients that spread calls over several servers with gRPC's `round_robin` can't see how busy each one is. A call that lands on a server whose pool is full waits `--pool-acquire-timeout-secs`, then fails with `UNAVAILABLE`, even while other servers sit idle. To avoid that, the server reports its load over [ORCA](https://github.com/grpc/proposal/blob/master/A51-custom-backend-metrics.md): the out-of-band `xds.service.orca.v3.OpenRcaService/StreamCoreMetrics` stream, on the gRPC port. gRPC's `weighted_round_robin` balancer reads these reports.
+
+Each report carries:
+
+| Field | Value |
+|-------|-------|
+| `application_utilization` | The busiest pool, as `(in_use + 1) / (max_size + 1)`. `1.0` means a new call to that pool waits for a sandbox. The `+ 1` keeps an idle server above 0, because grpc-go ignores reports with a utilization of 0: an idle server would otherwise get the average weight, not the highest. |
+| `utilization` | Each pool created so far, as `in_use / max_size`, keyed `python`, `javascript`, `shell` or `env:<name>` for an [environment](#environments)'s pool. A pool for a language or environment nobody has asked for yet isn't listed. |
+| `rps_fractional` | `Execute` calls started per second, over the last 30 s of the stream. |
+| `eps` | `Execute` calls per second, over the same window, that failed to get a sandbox (`UNAVAILABLE`). |
+
+Reports come at the `report_interval` the client asks for, but at most once a second. A stream ends with `UNAVAILABLE` when the server starts draining, so the drain doesn't wait on it, and after `--max-connection-age-secs`, so it doesn't keep open a connection the server asked the client to leave. grpc-go opens a new stream right away.
+
+`weighted_round_robin` weights a server by one number, `application_utilization`, which is why that number is the busiest pool rather than a particular one. `python3` and `node` in a shell script run inside the shell's sandbox, so a shell call only holds a slot in the shell pool. The balancer picks a server before it sees the request, so it can't route by pool. A server whose JavaScript pool is full gets fewer calls of every kind, even for the Python pool. To route by pool, a client needs its own balancer that reads `utilization` (grpc-go: `orca.RegisterOOBListener`), and must say in the call's metadata which pool the call needs.
+
+A grpc-go client turns this on with a service config such as:
+
+```json
+{"loadBalancingConfig": [{"weighted_round_robin": {
+  "enableOobLoadReport": true,
+  "oobReportingPeriod": "2s",
+  "blackoutPeriod": "5s",
+  "weightExpirationPeriod": "1m",
+  "errorUtilizationPenalty": 1.0
+}}]}
+```
+
+The client must also register the balancer, with a blank import of `google.golang.org/grpc/balancer/weightedroundrobin`. `weighted_round_robin` weights a server by `rps_fractional / utilization`, and keeps the last weight while reports show no calls, for up to `weightExpirationPeriod`. A server that sends no reports, because it is older or runs with `--orca=false`, gets the average weight, so mixing versions works.
+
+Reports lag by up to the reporting period, so a call can still land on a full pool. Pair this with a short `--pool-acquire-timeout-secs` for interactive pools. A client can also retry an `Execute` that failed with `UNAVAILABLE` before the server sent anything, since nothing ran.
 
 ### Shutdown
 

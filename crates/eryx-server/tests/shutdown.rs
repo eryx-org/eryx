@@ -6,6 +6,8 @@ use std::net::{SocketAddr, TcpListener};
 use std::process::Stdio;
 use std::time::Duration;
 
+use eryx_server::orca::proto::xds::service::orca::v3::OrcaLoadReportRequest;
+use eryx_server::orca::proto::xds::service::orca::v3::open_rca_service_client::OpenRcaServiceClient;
 use eryx_server::proto::eryx::v1::eryx_client::EryxClient;
 use eryx_server::proto::eryx::v1::{
     CallbackDeclaration, CallbackOutcome, CallbackResponse, ClientMessage, ExecuteRequest,
@@ -76,6 +78,12 @@ async fn drain_active_call(signal: &str) {
             .status;
         assert_eq!(status, ServingStatus::Serving as i32, "{service:?}");
     }
+    // An ORCA stream never ends on its own: the drain must end it.
+    let mut reports = OpenRcaServiceClient::new(channel.clone())
+        .stream_core_metrics(OrcaLoadReportRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
     let mut client = EryxClient::new(channel);
     let (tx, rx) = mpsc::channel(4);
     tx.send(ClientMessage {
@@ -133,6 +141,16 @@ async fn drain_active_call(signal: &str) {
     })
     .await
     .expect("draining server still accepts new connections");
+    let ended = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Err(status) = reports.message().await {
+                return status;
+            }
+        }
+    })
+    .await
+    .expect("the drain didn't end the ORCA stream");
+    assert_eq!(ended.code(), tonic::Code::Unavailable);
     assert!(
         child.try_wait().unwrap().is_none(),
         "{signal} terminated the server before its active call finished"

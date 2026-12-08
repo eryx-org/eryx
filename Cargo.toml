@@ -57,6 +57,7 @@ opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic"] }
 opentelemetry_sdk = "0.33"
 prost = "0.14"          # gRPC (with tonic)
+prost-types = "0.14"
 pyo3 = { version = "^0.30.0", features = ["abi3-py312", "extension-module"] } #unified
 pyo3-async-runtimes = "0.30" # asyncio awaitables for pyeryx
 pythonize = "0.30"
