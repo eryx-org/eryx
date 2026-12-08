@@ -1412,7 +1412,10 @@ message ExecuteResult {
   // however deep) ended other than successfully: five of them, other
   // failures before non-zero exits and most frequent first within each,
   // by the same command and outcome as the server's
-  // eryx_commands_total. A command that isn't registered is "not_found".
+  // eryx_commands_total, except that a name that isn't registered (as a
+  // NOT_FOUND outcome) is the name the script ran if it looks like a
+  // command's (letters, digits and "._+-", at most 32 bytes), else
+  // "not_found".
   // Empty when none failed, or from a server without
   // CAPABILITY_COMMAND_OUTCOMES. A command still running when the run
   // returns (a background job it never waited for) isn't counted.
