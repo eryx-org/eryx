@@ -7,7 +7,7 @@
 //!   with an `x-test` header.
 //! - `refuse`, `refuse-long`: refuse to open, briefly or at length.
 //! - `open-loop`, `open-trap`: never return from opening, or trap in it.
-//! - `loop`, `grow`, `trap`: on signing, never return, take memory until
+//! - `loop`, `grow`, `trap`: on authorizing, never return, take memory until
 //!   none is left, or trap.
 //! - `short`: a request fewer than it was asked for.
 //! - `file-url`, `bad-header`, `long-url`, `many-headers`: requests the
@@ -17,7 +17,7 @@
 
 use std::hint::black_box;
 
-use eryx_store_plugin::{Access, Object, SignedRequest, Signer};
+use eryx_store_plugin::{Access, AuthorizedRequest, Authorizer, Object};
 
 /// A store that does what its config said.
 #[derive(Debug)]
@@ -26,7 +26,7 @@ pub struct Misbehaving {
     base: String,
 }
 
-impl Signer for Misbehaving {
+impl Authorizer for Misbehaving {
     fn open(config: &[u8]) -> Result<Self, String> {
         let config = std::str::from_utf8(config).map_err(|_| "not UTF-8".to_string())?;
         let (mode, base) = config.split_once(' ').unwrap_or((config, ""));
@@ -44,13 +44,13 @@ impl Signer for Misbehaving {
         }
     }
 
-    fn sign(
+    fn authorize(
         &self,
         access: Access,
         objects: &[Object],
         now: u64,
-    ) -> Result<Vec<SignedRequest>, String> {
-        let request = |object: &Object| SignedRequest {
+    ) -> Result<Vec<AuthorizedRequest>, String> {
+        let request = |object: &Object| AuthorizedRequest {
             url: format!(
                 "{}/{}?access={}&len={}&now={now}",
                 self.base,
@@ -61,7 +61,7 @@ impl Signer for Misbehaving {
             headers: vec![("x-test".to_string(), "1".to_string())],
             valid_for_ms: Some(30_000),
         };
-        let mut signed: Vec<SignedRequest> = objects.iter().map(request).collect();
+        let mut requests: Vec<AuthorizedRequest> = objects.iter().map(request).collect();
         match self.mode.as_str() {
             "loop" => loop {
                 black_box(());
@@ -76,21 +76,21 @@ impl Signer for Misbehaving {
             }
             "trap" => std::process::abort(),
             "short" => {
-                signed.pop();
+                requests.pop();
             }
-            "file-url" => signed[0].url = "file:///etc/passwd".to_string(),
+            "file-url" => requests[0].url = "file:///etc/passwd".to_string(),
             "bad-header" => {
-                signed[0].headers = vec![("x-test".to_string(), "a\r\nb: c".to_string())]
+                requests[0].headers = vec![("x-test".to_string(), "a\r\nb: c".to_string())]
             }
-            "long-url" => signed[0].url = format!("http://127.0.0.1/{}", "a".repeat(1 << 20)),
+            "long-url" => requests[0].url = format!("http://127.0.0.1/{}", "a".repeat(1 << 20)),
             "many-headers" => {
-                signed[0].headers = (0..1000)
+                requests[0].headers = (0..1000)
                     .map(|i| (format!("x-{i}"), "1".to_string()))
                     .collect();
             }
             _ => {}
         }
-        Ok(signed)
+        Ok(requests)
     }
 }
 

@@ -61,7 +61,7 @@ and an edit uploads a few chunks.
 
 | Crate | Where it runs | What it is |
 | --- | --- | --- |
-| `eryx-disk` | host | A disk: chunks by index, kept in an object store under their hash. Versions, versions made from another store's (layers), a local cache, read-ahead, objects behind URLs a signer authorizes. No Wasmtime, no paths, no store's protocol. |
+| `eryx-disk` | host | A disk: chunks by index, kept in an object store under their hash. Versions, versions made from another store's (layers), a local cache, read-ahead, objects behind URLs an authorizer hands out. No Wasmtime, no paths, no store's protocol. |
 | `eryx-diskfs` | sandbox | The filesystem kept on a disk. Plain Rust, no `unsafe`; tested natively. |
 | `eryx-guest-fs` | sandbox | `eryx-diskfs` as a component that imports a disk and a clock and exports `wasi:filesystem`. |
 | `eryx-vfs` | host | `GuestFsMount`: runs a filesystem guest under Wasmtime on a `Device`, and has the hybrid VFS route a mount's descriptors to the guest's. It passes the sandbox's paths on unread, and knows nothing of chunks. |
@@ -86,7 +86,7 @@ a guest is [`eryx:disk`](../crates/eryx-vfs/wit-disk/disk.wit): `device`,
 chunks by index. `eryx-guest-fs` is the guest that puts the first on the
 second. What a store plugin is, is
 [`eryx:object-store`](../crates/eryx-server/wit-object-store/object-store.wit):
-it exports `signer`, and imports nothing.
+it exports `authorizer`, and imports nothing.
 
 ## Over gRPC
 
@@ -121,7 +121,7 @@ And it is given no more than that:
 - **The host makes every request** (`HttpObjects`): it retries, never
   follows a redirect, bounds what it reads, and checks every object
   against its name. An object's bytes never pass through a plugin, and one
-  that signs wrongly makes a disk fail to read, never read wrong.
+  that authorizes wrongly makes a disk fail to read, never read wrong.
 - **Each store is an instance of its own**, made for one disk's config in
   one request and dropped with it, with a memory limit and a fuel limit
   on each call.
@@ -132,9 +132,10 @@ And it is given no more than that:
 
 A plugin that did more, fetching and storing objects itself, would need
 the network and the objects' bytes, and would have to do again what the
-host does for every store: retrying, bounding, checking. Signing is the
-part that differs from one store to the next, so it is the part that is a
-plugin. The client mints the credential, narrowed by the store's own
+host does for every store: retrying, bounding, checking. Authorizing a
+request is the part that differs from one store to the next, so it is the
+part that is a plugin: for S3 that is a signature for each request, and
+for Cloud Storage and Azure the token itself, as the client sent it. The client mints the credential, narrowed by the store's own
 means; the server only uses it.
 
 The plugins in [`crates/eryx-store-plugins`](../crates/eryx-store-plugins)
@@ -292,16 +293,17 @@ from](#a-disk-made-from-another).
 
 Objects are reached as `MemoryObjects`, `DirObjects` (a directory), or
 `HttpObjects`: plain `GET` and `PUT` of URLs that carry their own
-authorization, from a `UrlSigner`. eryx-server's store plugins are signers
-(`StorePlugin`), each knowing one store's protocol; nothing here knows
-any.
+authorization, from an `Authorizer`. eryx-server's store plugins are
+authorizers (`StorePlugin`), each knowing one store's protocol; nothing
+here knows any.
 
 A disk asks for a batch's URLs once (`ObjectStore::prepare`), before it
 fetches or stores the batch, and not at all for what its cache holds. An
-object to store is asked for with its length (`ObjectRef`), so a signer can
-sign for it. A URL signed ahead is used within a minute, and within half
-of what its signer gave it if the signer says; if the store refuses one
-all the same, it is signed again and the request made once more.
+object to store is asked for with its length (`ObjectRef`), so an
+authorizer whose credential signs can sign for it. A request authorized
+ahead is used within a minute, and within half of what its authorizer gave
+it if the authorizer says; if the store refuses one all the same, it is
+authorized again and the request made once more.
 
 The store is ours, and not `object_store` or a cloud's client. All a disk
 asks of a store is a `GET` or a `PUT` of one object by name, and each cloud
@@ -313,8 +315,9 @@ store's own answer. `object_store` would add listing, multipart uploads and
 credential chains that a disk doesn't use. It puts the URL (an Azure SAS is
 in it) and the store's answer in its errors. And with no credentials
 configured it falls back to the host's own cloud identity, from the
-instance's metadata service. A caller with a signer of its own brings it as
-a `UrlSigner`, and one with another kind of store as an `ObjectStore`.
+instance's metadata service. A caller with an authorizer of its own brings
+it as an `Authorizer`, and one with another kind of store as an
+`ObjectStore`.
 
 `Cache` is a directory of objects with a bound, least recently used first
 out. `Cache::scope(key)` is a view of it that finds only what the same key
@@ -522,8 +525,8 @@ next run installs again from that store, downloading nothing
   from a layer in Cloud Storage; links across runs and mounts; a store that
   fails or hands out other bytes; failed, suspended and timed-out runs; the
   cache and the hot list; the shipped binary with its flags.
-  `tests/store_plugins.rs`: the plugins as the server runs them, signing as
-  the AWS SDK does; components that aren't plugins, or import anything;
+  `tests/store_plugins.rs`: the plugins as the server runs them, the S3 one
+  signing as the AWS SDK does; components that aren't plugins, or import anything;
   and a plugin that computes without end, takes all its memory, traps, or
   hands back requests the host won't make. Ignored by default:
   `tests/store_plugins_live.rs` runs a plugin against a real store

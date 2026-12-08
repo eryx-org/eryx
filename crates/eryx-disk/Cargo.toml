@@ -16,7 +16,7 @@ publish = false
 [features]
 default = ["http"]
 ## Objects behind URLs that carry their own authorization (`HttpObjects`),
-## from a `UrlSigner`.
+## from an `Authorizer`.
 http = ["dep:reqwest"]
 
 # CI checks eryx's feature powerset with `cargo check-all-features -- -p eryx`,

@@ -3,13 +3,15 @@
 What eryx-server reaches a disk's objects through: each plugin knows one
 object store's protocol, and what a credential for it looks like, so the
 server knows neither. A plugin is a WebAssembly component that exports
-`eryx:object-store/signer`
+`eryx:object-store/authorizer`
 ([`object-store.wit`](../eryx-server/wit-object-store/object-store.wit))
 and imports nothing. It is told the names of the objects the server wants
 (the SHA-256 of their bytes) and turns each into a request the store will
-take, a URL and its headers, from the config the client sent for the disk.
-The server makes the requests, and checks every object it fetches against
-its name. [`docs/disks.md`](../../docs/disks.md#store-plugins) says why the
+take, a URL and its headers, from the config the client sent for the disk:
+it authorizes it. Only S3's credentials sign each request; a Cloud Storage
+token or an Azure shared access signature goes on each request as the
+client sent it. The server makes the requests, and checks every object it
+fetches against its name. [`docs/disks.md`](../../docs/disks.md#store-plugins) says why the
 line is drawn there.
 
 These are not part of eryx's crates: nothing in the server links them, and
@@ -86,8 +88,8 @@ the container (`sr=c`) reaches every disk in it.
 
 ## Writing one
 
-A plugin implements `eryx_store_plugin::Signer`, from [`common`](common):
-`open` makes a store of a config, and `sign` a request for each object, at
+A plugin implements `eryx_store_plugin::Authorizer`, from [`common`](common):
+`open` makes a store of a config, and `authorize` a request for each object, at
 the time it is given. It exports it:
 
 ```rust
@@ -105,7 +107,7 @@ holds a plugin to:
   it to one line of 512 bytes.
 - **Each store is an instance of its own**, opened for one disk in one
   request, with 64 MiB of memory. Opening may take some 20 million
-  instructions, and signing a batch 20 million and 2 million more an
+  instructions, and authorizing a batch 20 million and 2 million more an
   object; a plugin past that is stopped, and its store fails.
 - **It hands back one request per object**, in order, to an `http` or
   `https` URL, with headers that can be sent.

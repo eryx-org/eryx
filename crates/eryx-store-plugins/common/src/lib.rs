@@ -1,14 +1,14 @@
 //! What every eryx store plugin shares.
 //!
-//! A store plugin is a component that exports `eryx:object-store/signer`
+//! A store plugin is a component that exports `eryx:object-store/authorizer`
 //! (eryx-server's `wit-object-store`) and imports nothing. The host names
 //! each object and makes every request; a plugin turns those names into
 //! requests a store will take, from a client's config. Here are the
-//! bindings, the [`Signer`] trait that is all a plugin implements, and what
+//! bindings, the [`Authorizer`] trait that is all a plugin implements, and what
 //! each needs to make a URL of a config: [`Config`], [`Endpoint`],
 //! [`encode_path`].
 //!
-//! A plugin implements [`Signer`] and exports it:
+//! A plugin implements [`Authorizer`] and exports it:
 //!
 //! ```ignore
 //! type Plugin = eryx_store_plugin::Plugin<MyStore>;
@@ -34,7 +34,7 @@ pub mod bindings {
     });
 }
 
-use bindings::exports::eryx::object_store::signer as wit;
+use bindings::exports::eryx::object_store::authorizer as wit;
 
 /// What a batch of requests is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,19 +76,19 @@ impl Object {
 
 /// A request the store will take.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedRequest {
+pub struct AuthorizedRequest {
     /// Where to send it: an `http` or `https` URL.
     pub url: String,
     /// Headers to send with it, beside `Host` and `Content-Length`.
     pub headers: Vec<(String, String)>,
-    /// How long after the time it was signed for the request can still be
+    /// How long after the time it was authorized for the request can still be
     /// made, in milliseconds, if known.
     pub valid_for_ms: Option<u64>,
 }
 
 /// A store plugin: where one disk's objects are and the credential for
 /// them, made from a client's config, and the requests for them.
-pub trait Signer: Sized + 'static {
+pub trait Authorizer: Sized + 'static {
     /// The store `config` describes. A refusal must not quote the config:
     /// it goes back to the client and into the server's log.
     ///
@@ -104,37 +104,37 @@ pub trait Signer: Sized + 'static {
     ///
     /// If the requests can't be made. Nothing in the error may quote the
     /// config.
-    fn sign(
+    fn authorize(
         &self,
         access: Access,
         objects: &[Object],
         now: u64,
-    ) -> Result<Vec<SignedRequest>, String>;
+    ) -> Result<Vec<AuthorizedRequest>, String>;
 }
 
-/// A [`Signer`] as the component exports it.
+/// A [`Authorizer`] as the component exports it.
 #[derive(Debug)]
 pub struct Plugin<S>(PhantomData<S>);
 
-/// A store opened by a [`Signer`], as the component's resource.
+/// A store opened by an [`Authorizer`], as the component's resource.
 #[derive(Debug)]
 pub struct Store<S>(S);
 
-impl<S: Signer> wit::Guest for Plugin<S> {
+impl<S: Authorizer> wit::Guest for Plugin<S> {
     type Store = Store<S>;
 }
 
-impl<S: Signer> wit::GuestStore for Store<S> {
+impl<S: Authorizer> wit::GuestStore for Store<S> {
     fn open(config: Vec<u8>) -> Result<wit::Store, String> {
         S::open(&config).map(|store| wit::Store::new(Store(store)))
     }
 
-    fn sign(
+    fn authorize(
         &self,
         access: wit::Access,
         objects: Vec<wit::Object>,
         now: u64,
-    ) -> Result<Vec<wit::SignedRequest>, String> {
+    ) -> Result<Vec<wit::AuthorizedRequest>, String> {
         let access = match access {
             wit::Access::Get => Access::Get,
             wit::Access::Put => Access::Put,
@@ -152,10 +152,10 @@ impl<S: Signer> wit::GuestStore for Store<S> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let signed = self.0.sign(access, &objects, now)?;
-        Ok(signed
+        let authorized = self.0.authorize(access, &objects, now)?;
+        Ok(authorized
             .into_iter()
-            .map(|request| wit::SignedRequest {
+            .map(|request| wit::AuthorizedRequest {
                 url: request.url,
                 headers: request.headers,
                 valid_for_ms: request.valid_for_ms,

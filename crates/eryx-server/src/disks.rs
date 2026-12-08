@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use eryx::VolumeMount;
 use eryx::vfs::VfsError;
 use eryx_disk::{
-    Cache, Device as _, DirObjects, DiskError, DiskOptions, Geometry, Hash, HttpObjects, Layer,
-    ObjectStore, Outcome, UrlSigner,
+    Authorizer, Cache, Device as _, DirObjects, DiskError, DiskOptions, Geometry, Hash,
+    HttpObjects, Layer, ObjectStore, Outcome,
 };
 use eryx_vfs::{GuestFs, GuestFsMount, GuestFsOptions, GuestFsUsage};
 use tokio::sync::Mutex;
@@ -144,9 +144,9 @@ impl DiskService {
         // the process has one.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = reqwest::Client::builder()
-            // A signature is for one host: a redirect leads to a request
-            // that isn't signed, and maybe somewhere the objects shouldn't
-            // go.
+            // An authorization is for one host: a redirect leads to a
+            // request that isn't authorized, and maybe somewhere the
+            // objects shouldn't go.
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(REQUEST_TIMEOUT)
@@ -216,9 +216,9 @@ impl DiskService {
 
 /// Where a disk's objects are, or a layer's.
 enum Store {
-    /// Behind URLs the store plugin of this name signs, opened for the
+    /// Behind URLs the store plugin of this name authorizes, opened for the
     /// disk.
-    Plugin(String, Arc<dyn UrlSigner>),
+    Plugin(String, Arc<dyn Authorizer>),
     /// In the server's directory of this name.
     Server(String),
 }
@@ -646,8 +646,8 @@ impl Disks {
 /// The objects in `store`.
 fn objects_in(service: &DiskService, store: &Store) -> Result<Arc<dyn ObjectStore>, String> {
     match store {
-        Store::Plugin(_, signer) => Ok(Arc::new(
-            HttpObjects::new(service.client.clone(), Arc::clone(signer))
+        Store::Plugin(_, authorizer) => Ok(Arc::new(
+            HttpObjects::new(service.client.clone(), Arc::clone(authorizer))
                 .with_max_object_bytes(MAX_OBJECT_BYTES),
         )),
         Store::Server(name) => {

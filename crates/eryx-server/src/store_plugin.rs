@@ -2,7 +2,7 @@
 //! protocol and credentials the server knows nothing of
 //! (`--disk-store-plugin NAME=PATH`, `Disk.plugin`).
 //!
-//! A plugin is a component that exports `eryx:object-store/signer`
+//! A plugin is a component that exports `eryx:object-store/authorizer`
 //! (`wit-object-store/object-store.wit`) and imports nothing. A request's
 //! disk names a plugin and gives it a config, opaque here, that says where
 //! the disk's objects are and carries a credential for them, which the
@@ -13,14 +13,14 @@
 //!
 //! - **It names nothing.** The disk names objects by their hash
 //!   ([`eryx_disk::Disk`]), and the filesystem in the sandbox only numbers
-//!   chunks; the plugin is told which objects to sign for, and is never
+//!   chunks; the plugin is told which objects to authorize, and is never
 //!   reachable from the sandbox or its filesystem.
 //! - **It reaches nothing.** It imports nothing: no network, no clock (it is
 //!   told the time), no files. The host makes every request
 //!   ([`eryx_disk::HttpObjects`]), never follows a redirect, and checks
 //!   what comes back against its hash, so an object's bytes never pass
-//!   through the plugin and a plugin that signs wrongly makes a disk fail
-//!   to read, never read wrong.
+//!   through the plugin, and a plugin that authorizes wrongly makes a disk
+//!   fail to read, never read wrong.
 //! - **Each store is an instance of its own**, made for one disk's config
 //!   and dropped with it, with a memory limit and a fuel limit on each
 //!   call, so nothing of one tenant's config is left where another's goes.
@@ -31,7 +31,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eryx_disk::{Access, ObjectError, ObjectRef, SignedRequest, UrlSigner};
+use eryx_disk::{Access, AuthorizedRequest, Authorizer, ObjectError, ObjectRef};
 use reqwest::header::{HeaderName, HeaderValue};
 use wasmtime::component::{Component, Linker, ResourceAny};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
@@ -43,10 +43,10 @@ mod bindings {
     });
 }
 
-use bindings::exports::eryx::object_store::signer as wit;
+use bindings::exports::eryx::object_store::authorizer as wit;
 
 /// The interface a store plugin must export.
-const EXPORT: &str = "eryx:object-store/signer@0.1.0";
+const EXPORT: &str = "eryx:object-store/authorizer@0.1.0";
 /// Most memory one store's instance may have.
 const MAX_MEMORY: usize = 64 << 20;
 /// What opening a store may cost, in fuel: some five hundred times what
@@ -57,8 +57,8 @@ const OPEN_FUEL: u64 = 20_000_000;
 /// some ten times what Signature Version 4 takes for one, so a plugin that
 /// computes without end is stopped within about a second even for a batch
 /// as long as a disk's hot list.
-const SIGN_FUEL: u64 = 20_000_000;
-const SIGN_FUEL_PER_OBJECT: u64 = 2_000_000;
+const AUTHORIZE_FUEL: u64 = 20_000_000;
+const AUTHORIZE_FUEL_PER_OBJECT: u64 = 2_000_000;
 /// Most bytes of a plugin's refusal that are passed on.
 const MAX_REFUSAL: usize = 512;
 /// Longest URL a plugin may hand back.
@@ -87,7 +87,7 @@ impl StorePlugin {
     /// # Errors
     ///
     /// If the bytes are not a component, it doesn't export
-    /// `eryx:object-store/signer`, or it imports anything at all.
+    /// `eryx:object-store/authorizer`, or it imports anything at all.
     pub fn new(component: &[u8]) -> Result<Self, String> {
         let mut config = Config::new();
         config.consume_fuel(true);
@@ -126,14 +126,14 @@ impl StorePlugin {
     /// # Errors
     ///
     /// What the plugin refused the config for, or that it failed.
-    pub fn open(&self, config: &[u8]) -> Result<PluginSigner, String> {
+    pub fn open(&self, config: &[u8]) -> Result<PluginAuthorizer, String> {
         let limits = StoreLimitsBuilder::new().memory_size(MAX_MEMORY).build();
         let mut store = Store::new(&self.engine, limits);
         store.limiter(|limits| limits);
         store.set_fuel(OPEN_FUEL).map_err(|e| e.to_string())?;
         let plugin = self.pre.instantiate(&mut store).map_err(|e| failure(&e))?;
         let opened = plugin
-            .eryx_object_store_signer()
+            .eryx_object_store_authorizer()
             .store()
             .call_open(&mut store, config);
         let resource = match opened {
@@ -141,7 +141,7 @@ impl StorePlugin {
             Ok(Err(refusal)) => return Err(one_line(&refusal)),
             Err(e) => return Err(failure(&e)),
         };
-        Ok(PluginSigner {
+        Ok(PluginAuthorizer {
             opened: Arc::new(Mutex::new(Opened {
                 store,
                 plugin,
@@ -153,16 +153,16 @@ impl StorePlugin {
     }
 }
 
-/// A store opened with a plugin, signing the requests for a disk's
+/// A store opened with a plugin, authorizing the requests for a disk's
 /// objects.
-pub struct PluginSigner {
+pub struct PluginAuthorizer {
     opened: Arc<Mutex<Opened>>,
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
 }
 
-impl std::fmt::Debug for PluginSigner {
+impl std::fmt::Debug for PluginAuthorizer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PluginSigner").finish_non_exhaustive()
+        f.debug_struct("PluginAuthorizer").finish_non_exhaustive()
     }
 }
 
@@ -176,18 +176,18 @@ struct Opened {
 }
 
 impl Opened {
-    fn sign(
+    fn authorize(
         &mut self,
         access: Access,
         objects: &[ObjectRef],
         now: u64,
-    ) -> Result<Vec<SignedRequest>, ObjectError> {
+    ) -> Result<Vec<AuthorizedRequest>, ObjectError> {
         let failed = |why: String| ObjectError::Failed(format!("store plugin: {why}"));
         if self.stopped {
             return Err(failed("it has stopped".to_string()));
         }
-        let fuel =
-            SIGN_FUEL.saturating_add(SIGN_FUEL_PER_OBJECT.saturating_mul(objects.len() as u64));
+        let fuel = AUTHORIZE_FUEL
+            .saturating_add(AUTHORIZE_FUEL_PER_OBJECT.saturating_mul(objects.len() as u64));
         self.store
             .set_fuel(fuel)
             .map_err(|e| failed(e.to_string()))?;
@@ -202,15 +202,13 @@ impl Opened {
                 len: object.len,
             })
             .collect();
-        let signed = self.plugin.eryx_object_store_signer().store().call_sign(
-            &mut self.store,
-            self.resource,
-            access,
-            &asked,
-            now,
-        );
-        match signed {
-            Ok(Ok(signed)) => checked(signed, objects.len()).map_err(failed),
+        let authorized = self
+            .plugin
+            .eryx_object_store_authorizer()
+            .store()
+            .call_authorize(&mut self.store, self.resource, access, &asked, now);
+        match authorized {
+            Ok(Ok(authorized)) => checked(authorized, objects.len()).map_err(failed),
             Ok(Err(refusal)) => Err(failed(one_line(&refusal))),
             Err(e) => {
                 self.stopped = true;
@@ -221,23 +219,23 @@ impl Opened {
 }
 
 #[async_trait::async_trait]
-impl UrlSigner for PluginSigner {
-    async fn sign(
+impl Authorizer for PluginAuthorizer {
+    async fn authorize(
         &self,
         access: Access,
         objects: &[ObjectRef],
-    ) -> Result<Vec<SignedRequest>, ObjectError> {
+    ) -> Result<Vec<AuthorizedRequest>, ObjectError> {
         let now = (self.clock)()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let opened = Arc::clone(&self.opened);
         let objects = objects.to_vec();
-        // A batch is signed in some microseconds an object, but a plugin
+        // A batch is authorized in some microseconds an object, but a plugin
         // may compute until its fuel runs out: not on the runtime's threads.
         tokio::task::spawn_blocking(move || {
             let mut opened = opened.lock().unwrap_or_else(PoisonError::into_inner);
-            opened.sign(access, &objects, now)
+            opened.authorize(access, &objects, now)
         })
         .await
         .map_err(|_| ObjectError::Failed("store plugin: the call was lost".to_string()))?
@@ -246,14 +244,17 @@ impl UrlSigner for PluginSigner {
 
 /// What a plugin handed back for `asked` objects, checked: one request for
 /// each, every one a request the host can make.
-fn checked(signed: Vec<wit::SignedRequest>, asked: usize) -> Result<Vec<SignedRequest>, String> {
-    if signed.len() != asked {
+fn checked(
+    authorized: Vec<wit::AuthorizedRequest>,
+    asked: usize,
+) -> Result<Vec<AuthorizedRequest>, String> {
+    if authorized.len() != asked {
         return Err(format!(
             "it made {} requests for {asked} objects",
-            signed.len()
+            authorized.len()
         ));
     }
-    signed
+    authorized
         .into_iter()
         .map(|request| {
             let url_ok = request.url.len() <= MAX_URL
@@ -277,7 +278,7 @@ fn checked(signed: Vec<wit::SignedRequest>, asked: usize) -> Result<Vec<SignedRe
             if !headers_ok {
                 return Err("it made a request with headers that can't be sent".to_string());
             }
-            Ok(SignedRequest {
+            Ok(AuthorizedRequest {
                 url: request.url,
                 headers: request.headers,
                 valid_for: request.valid_for_ms.map(Duration::from_millis),

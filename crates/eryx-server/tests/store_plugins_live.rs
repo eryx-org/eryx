@@ -82,7 +82,7 @@ async fn objects_round_trip_through_the_store() {
     assert_eq!(store.get(&hash).await.unwrap(), data);
     // Stored again, as an upload that is tried again may be.
     store.put(&hash, data.clone()).await.unwrap();
-    // A batch, signed in one go.
+    // A batch, authorized in one go.
     let batch: Vec<(Hash, Bytes)> = (2..12)
         .map(|seed| object(seed, 1000 * seed as usize))
         .collect();

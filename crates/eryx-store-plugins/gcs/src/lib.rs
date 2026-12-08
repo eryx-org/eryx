@@ -26,7 +26,7 @@
 #![deny(unsafe_code)]
 
 use eryx_store_plugin::{
-    Access, Config, Endpoint, Object, SignedRequest, Signer, encode_path, plain_name,
+    Access, AuthorizedRequest, Authorizer, Config, Endpoint, Object, encode_path, plain_name,
 };
 
 /// The service's URL, for a config that names no other.
@@ -52,7 +52,7 @@ impl std::fmt::Debug for Gcs {
     }
 }
 
-impl Signer for Gcs {
+impl Authorizer for Gcs {
     fn open(config: &[u8]) -> Result<Self, String> {
         let config = Config::parse(config, &FIELDS)?;
         let endpoint = config
@@ -76,17 +76,17 @@ impl Signer for Gcs {
         })
     }
 
-    fn sign(
+    fn authorize(
         &self,
         _access: Access,
         objects: &[Object],
         _now: u64,
-    ) -> Result<Vec<SignedRequest>, String> {
+    ) -> Result<Vec<AuthorizedRequest>, String> {
         Ok(objects
             .iter()
             .map(|object| {
                 let name = format!("{}{}", self.prefix, object.name());
-                SignedRequest {
+                AuthorizedRequest {
                     url: format!("{}{}", self.bucket_url, encode_path(&name)),
                     headers: vec![("authorization".to_string(), self.authorization.clone())],
                     // A token doesn't say when it runs out.
@@ -130,18 +130,18 @@ mod tests {
             },
         ];
         for access in [Access::Get, Access::Put] {
-            let signed = gcs.sign(access, &objects, 0).unwrap();
-            assert_eq!(signed.len(), 2);
+            let requests = gcs.authorize(access, &objects, 0).unwrap();
+            assert_eq!(requests.len(), 2);
             // The bucket in the path, the name encoded, and no query.
             assert_eq!(
-                signed[0].url,
+                requests[0].url,
                 format!(
                     "https://storage.googleapis.com/example-bucket/tenant%201/home/{}",
                     "ab".repeat(32)
                 )
             );
-            assert!(signed[1].url.ends_with(&"01".repeat(32)));
-            for request in &signed {
+            assert!(requests[1].url.ends_with(&"01".repeat(32)));
+            for request in &requests {
                 assert_eq!(
                     request.headers,
                     [(
@@ -161,8 +161,8 @@ mod tests {
                 "access_token": "t"}"#,
         )
         .unwrap();
-        let signed = gcs
-            .sign(
+        let requests = gcs
+            .authorize(
                 Access::Get,
                 &[Object {
                     hash: [0xcd; 32],
@@ -172,7 +172,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            signed[0].url,
+            requests[0].url,
             format!("http://127.0.0.1:4443/storage/b/{}", "cd".repeat(32))
         );
     }

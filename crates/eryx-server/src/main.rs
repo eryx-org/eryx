@@ -375,7 +375,7 @@ struct Args {
     /// A store plugin to reach disks' objects through, `NAME=PATH`; repeat
     /// for more. A request's disk names one (`Disk.plugin`) and gives it a
     /// config with a credential for the store. PATH is a component that
-    /// exports `eryx:object-store/signer` and imports nothing, such as one
+    /// exports `eryx:object-store/authorizer` and imports nothing, such as one
     /// of crates/eryx-store-plugins (`mise run build-store-plugins`): S3,
     /// Cloud Storage and Azure Blob Storage. NAME is 1 to 64 of
     /// [A-Za-z0-9_-]. In the environment, separate entries with `;`.

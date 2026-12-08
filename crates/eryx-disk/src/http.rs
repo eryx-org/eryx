@@ -8,10 +8,10 @@ use bytes::{Bytes, BytesMut};
 
 use crate::objects::{Access, Hash, ObjectError, ObjectRef, ObjectStore};
 
-/// The longest a request signed ahead of its use is kept for. A batch is
-/// signed just before it is made, so this is far more than one waits; a
-/// signer that says its requests run out sooner is taken at its word (see
-/// [`SignedRequest::valid_for`]).
+/// The longest a request authorized ahead of its use is kept for. A batch
+/// is authorized just before it is made, so this is far more than one
+/// waits; an authorizer that says its requests run out sooner is taken at
+/// its word (see [`AuthorizedRequest::valid_for`]).
 const KEEP: Duration = Duration::from_secs(60);
 /// Tries for a request the store may have failed by chance.
 const ATTEMPTS: u32 = 3;
@@ -19,7 +19,7 @@ const ATTEMPTS: u32 = 3;
 /// One authorized request: the URL, and the headers that must be sent with
 /// it.
 #[derive(Clone)]
-pub struct SignedRequest {
+pub struct AuthorizedRequest {
     /// Where to send the request. Whoever holds this may make the request,
     /// so it is not printed.
     pub url: String,
@@ -28,57 +28,61 @@ pub struct SignedRequest {
     /// printed either. `Host` and `Content-Length` are not sent from here:
     /// they are the URL's and the body's.
     pub headers: Vec<(String, String)>,
-    /// How long the request can be made for, from when it was signed, if
-    /// the signer knows. One signed ahead of its use is kept for half of
-    /// that at most, and for a minute at most either way.
+    /// How long the request can be made for, from when it was authorized,
+    /// if the authorizer knows. One authorized ahead of its use is kept for
+    /// half of that at most, and for a minute at most either way.
     pub valid_for: Option<Duration>,
 }
 
-impl SignedRequest {
-    /// Whether a request signed `age` ago can still be counted on.
+impl AuthorizedRequest {
+    /// Whether a request authorized `age` ago can still be counted on.
     fn fresh(&self, age: Duration) -> bool {
         age < self.valid_for.map_or(KEEP, |valid| KEEP.min(valid / 2))
     }
 }
 
-impl std::fmt::Debug for SignedRequest {
+impl std::fmt::Debug for AuthorizedRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SignedRequest").finish_non_exhaustive()
+        f.debug_struct("AuthorizedRequest").finish_non_exhaustive()
     }
 }
 
-/// Turns objects into requests the store will accept.
+/// Turns objects into requests the store will accept: a URL each, and the
+/// headers to send with it.
 ///
-/// This is how a caller that keeps its storage credentials to itself lets a
-/// disk reach the store: it signs a URL per object (S3 calls these
-/// presigned), a batch at a time. Or it holds a credential the caller sent
-/// and signs with it here, or adds it to each request as a token: what
-/// eryx-server's store plugins do, each for one store's protocol.
+/// A caller that keeps its storage credentials to itself presigns a URL per
+/// object (S3's word), a batch at a time. One that sent a credential
+/// instead has it used here: a signature made with it for each request,
+/// where the store's credentials sign (S3's), or the credential itself on
+/// each request, where it is a token (a Cloud Storage token, an Azure
+/// SAS). eryx-server's store plugins are authorizers, each for one store's
+/// protocol.
 ///
-/// What a signer signs is all a disk can reach. One that signs only the
-/// names it is asked for, where it keeps this disk's objects, confines the
-/// disk to them. An object to store comes with its length, and its name is
-/// the SHA-256 of its bytes: a signer that signs for both (S3:
-/// `Content-Length` and `x-amz-checksum-sha256`) has the store refuse
-/// anything else under that name.
+/// What an authorizer authorizes is all a disk can reach. One that
+/// authorizes only the names it is asked for, where it keeps this disk's
+/// objects, confines the disk to them. An object to store comes with its
+/// length, and its name is the SHA-256 of its bytes: an authorizer that
+/// signs for both (S3: `Content-Length` and `x-amz-checksum-sha256`) has
+/// the store refuse anything else under that name.
 #[async_trait::async_trait]
-pub trait UrlSigner: Send + Sync + 'static {
+pub trait Authorizer: Send + Sync + 'static {
     /// A request for each of `objects`, in the same order: a `GET` to fetch
     /// the object ([`Access::Get`]) or a `PUT` to store it
     /// ([`Access::Put`]).
-    async fn sign(
+    async fn authorize(
         &self,
         access: Access,
         objects: &[ObjectRef],
-    ) -> Result<Vec<SignedRequest>, ObjectError>;
+    ) -> Result<Vec<AuthorizedRequest>, ObjectError>;
 }
 
-/// Objects behind signed URLs: `GET` to fetch one, `PUT` to store one.
+/// Objects behind URLs that carry their own authorization: `GET` to fetch
+/// one, `PUT` to store one.
 pub struct HttpObjects {
     client: reqwest::Client,
-    signer: Arc<dyn UrlSigner>,
-    /// Requests signed ahead of use by [`ObjectStore::prepare`].
-    signed: Mutex<HashMap<(Access, Hash), (SignedRequest, Instant)>>,
+    authorizer: Arc<dyn Authorizer>,
+    /// Requests authorized ahead of use by [`ObjectStore::prepare`].
+    authorized: Mutex<HashMap<(Access, Hash), (AuthorizedRequest, Instant)>>,
     max_object_bytes: usize,
 }
 
@@ -91,18 +95,18 @@ impl std::fmt::Debug for HttpObjects {
 }
 
 impl HttpObjects {
-    /// Objects reached with `client` over URLs from `signer`.
+    /// Objects reached with `client` over URLs from `authorizer`.
     ///
     /// reqwest is built here without a TLS provider, and refuses to make a
     /// client until the process has one: install rustls' (for example
     /// `rustls::crypto::aws_lc_rs::default_provider().install_default()`)
     /// before `reqwest::Client::new()`.
     #[must_use]
-    pub fn new(client: reqwest::Client, signer: Arc<dyn UrlSigner>) -> Self {
+    pub fn new(client: reqwest::Client, authorizer: Arc<dyn Authorizer>) -> Self {
         Self {
             client,
-            signer,
-            signed: Mutex::default(),
+            authorizer,
+            authorized: Mutex::default(),
             max_object_bytes: 64 << 20,
         }
     }
@@ -115,50 +119,54 @@ impl HttpObjects {
         self
     }
 
-    fn signed(
+    fn authorized(
         &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<(Access, Hash), (SignedRequest, Instant)>> {
-        self.signed.lock().unwrap_or_else(|e| e.into_inner())
+    ) -> std::sync::MutexGuard<'_, HashMap<(Access, Hash), (AuthorizedRequest, Instant)>> {
+        self.authorized.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A request signed now for one object.
-    async fn sign(&self, access: Access, object: ObjectRef) -> Result<SignedRequest, ObjectError> {
-        let mut signed = self.signer.sign(access, &[object]).await?;
-        match (signed.pop(), signed.is_empty()) {
+    /// A request authorized now for one object.
+    async fn authorize(
+        &self,
+        access: Access,
+        object: ObjectRef,
+    ) -> Result<AuthorizedRequest, ObjectError> {
+        let mut authorized = self.authorizer.authorize(access, &[object]).await?;
+        match (authorized.pop(), authorized.is_empty()) {
             (Some(request), true) => Ok(request),
             _ => Err(ObjectError::Failed(
-                "sign: wrong number of requests".to_string(),
+                "authorize: wrong number of requests".to_string(),
             )),
         }
     }
 
     /// Make the request for one object and return the store's answer.
     ///
-    /// A request that was signed ahead of time is used if it is still
-    /// fresh. If the store refuses that one, it is signed again and made
-    /// once more: a signature can run out between its signing and its use,
-    /// by the store's clock if not by this one.
+    /// A request that was authorized ahead of time is used if it is still
+    /// fresh. If the store refuses that one, it is authorized again and made
+    /// once more: what authorized it can run out before it is used, by the
+    /// store's clock if not by this one.
     async fn exchange(
         &self,
         access: Access,
         object: ObjectRef,
-        build: impl Fn(&SignedRequest) -> reqwest::RequestBuilder,
+        build: impl Fn(&AuthorizedRequest) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ObjectError> {
         let verb = match access {
             Access::Get => "GET",
             Access::Put => "PUT",
         };
-        let ahead = self.signed().remove(&(access, object.hash));
-        if let Some((signed, at)) = ahead
-            && signed.fresh(at.elapsed())
+        let ahead = self.authorized().remove(&(access, object.hash));
+        if let Some((authorized, at)) = ahead
+            && authorized.fresh(at.elapsed())
         {
-            match self.send(verb, || build(&signed)).await {
+            match self.send(verb, || build(&authorized)).await {
                 Err(Failure::Refused(_)) => {}
                 answer => return answer.map_err(ObjectError::from),
             }
         }
-        let signed = self.sign(access, object).await?;
-        Ok(self.send(verb, || build(&signed)).await?)
+        let authorized = self.authorize(access, object).await?;
+        Ok(self.send(verb, || build(&authorized)).await?)
     }
 
     /// Send what `build` makes, again if the store fails in a way that
@@ -239,9 +247,9 @@ fn transport(e: &reqwest::Error) -> &'static str {
 
 fn with_headers(
     mut request: reqwest::RequestBuilder,
-    signed: &SignedRequest,
+    authorized: &AuthorizedRequest,
 ) -> reqwest::RequestBuilder {
-    for (name, value) in &signed.headers {
+    for (name, value) in &authorized.headers {
         // The client states these itself, from the URL and the body. A
         // signature over them is checked against what it states.
         if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("content-length") {
@@ -256,8 +264,8 @@ fn with_headers(
 impl ObjectStore for HttpObjects {
     async fn get(&self, hash: &Hash) -> Result<Bytes, ObjectError> {
         let mut response = self
-            .exchange(Access::Get, ObjectRef::to_get(*hash), |signed| {
-                with_headers(self.client.get(&signed.url), signed)
+            .exchange(Access::Get, ObjectRef::to_get(*hash), |authorized| {
+                with_headers(self.client.get(&authorized.url), authorized)
             })
             .await?;
         let mut data = BytesMut::new();
@@ -276,9 +284,9 @@ impl ObjectStore for HttpObjects {
     }
 
     async fn put(&self, hash: &Hash, data: Bytes) -> Result<(), ObjectError> {
-        self.exchange(Access::Put, ObjectRef::to_put(*hash, &data), |signed| {
+        self.exchange(Access::Put, ObjectRef::to_put(*hash, &data), |authorized| {
             // A body of known length is sent with Content-Length.
-            with_headers(self.client.put(&signed.url), signed).body(data.clone())
+            with_headers(self.client.put(&authorized.url), authorized).body(data.clone())
         })
         .await?;
         Ok(())
@@ -288,17 +296,17 @@ impl ObjectStore for HttpObjects {
         if objects.is_empty() {
             return Ok(());
         }
-        let requests = self.signer.sign(access, objects).await?;
+        let requests = self.authorizer.authorize(access, objects).await?;
         if requests.len() != objects.len() {
             return Err(ObjectError::Failed(
-                "sign: wrong number of requests".to_string(),
+                "authorize: wrong number of requests".to_string(),
             ));
         }
         let now = Instant::now();
-        let mut signed = self.signed();
-        signed.retain(|_, (request, at)| request.fresh(at.elapsed()));
+        let mut authorized = self.authorized();
+        authorized.retain(|_, (request, at)| request.fresh(at.elapsed()));
         for (object, request) in objects.iter().zip(requests) {
-            signed.insert((access, object.hash), (request, now));
+            authorized.insert((access, object.hash), (request, now));
         }
         Ok(())
     }
@@ -422,30 +430,30 @@ mod tests {
         format!("http://{address}")
     }
 
-    /// Signs by pointing at the test server, and counts how often it is
+    /// Authorizes requests by pointing them at the test server, and counts how often it is
     /// asked.
-    struct TestSigner {
+    struct TestAuthorizer {
         base: String,
         prefix: &'static str,
         calls: AtomicU64,
-        signed: AtomicU64,
+        authorized: AtomicU64,
         /// How long it says its requests can be made for.
         valid_for: Option<Duration>,
     }
 
     #[async_trait::async_trait]
-    impl UrlSigner for TestSigner {
-        async fn sign(
+    impl Authorizer for TestAuthorizer {
+        async fn authorize(
             &self,
             access: Access,
             objects: &[ObjectRef],
-        ) -> Result<Vec<SignedRequest>, ObjectError> {
+        ) -> Result<Vec<AuthorizedRequest>, ObjectError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            self.signed
+            self.authorized
                 .fetch_add(objects.len() as u64, Ordering::Relaxed);
             Ok(objects
                 .iter()
-                .map(|object| SignedRequest {
+                .map(|object| AuthorizedRequest {
                     url: format!(
                         "{}/{}/{}?sig={access:?}",
                         self.base,
@@ -453,7 +461,7 @@ mod tests {
                         hex::encode(object.hash)
                     ),
                     headers: vec![
-                        // What it was asked to sign for, as the store sees it.
+                        // What it was asked to authorize, as the store sees it.
                         ("x-test".to_string(), format!("{access:?}:{}", object.len)),
                         // Not sent from here: the client states its own.
                         ("Content-Length".to_string(), "1".to_string()),
@@ -472,29 +480,33 @@ mod tests {
         reqwest::Client::new()
     }
 
-    async fn store(prefix: &'static str) -> (HttpObjects, Arc<TestSigner>, Arc<Server>) {
-        store_signing_for(prefix, None).await
+    async fn store(prefix: &'static str) -> (HttpObjects, Arc<TestAuthorizer>, Arc<Server>) {
+        store_authorizing_for(prefix, None).await
     }
 
-    /// A store whose signer says its requests can be made for `valid_for`.
-    async fn store_signing_for(
+    /// A store whose authorizer says its requests can be made for `valid_for`.
+    async fn store_authorizing_for(
         prefix: &'static str,
         valid_for: Option<Duration>,
-    ) -> (HttpObjects, Arc<TestSigner>, Arc<Server>) {
+    ) -> (HttpObjects, Arc<TestAuthorizer>, Arc<Server>) {
         let server = Arc::new(Server::default());
-        let signer = Arc::new(TestSigner {
+        let authorizer = Arc::new(TestAuthorizer {
             base: serve(server.clone()).await,
             prefix,
             calls: AtomicU64::new(0),
-            signed: AtomicU64::new(0),
+            authorized: AtomicU64::new(0),
             valid_for,
         });
-        (HttpObjects::new(client(), signer.clone()), signer, server)
+        (
+            HttpObjects::new(client(), authorizer.clone()),
+            authorizer,
+            server,
+        )
     }
 
     #[tokio::test]
-    async fn objects_round_trip_over_signed_urls() {
-        let (objects, signer, server) = store("bucket").await;
+    async fn objects_round_trip_over_authorized_urls() {
+        let (objects, authorizer, server) = store("bucket").await;
         let data = Bytes::from(vec![7u8; 5000]);
         let h = hash(&data);
 
@@ -508,19 +520,19 @@ mod tests {
             seen,
             [
                 format!("GET {path}?sig=Get length=0 x-test=Get:0"),
-                // The body's length is announced, and the signer's headers
-                // sent. The signer was told how long the object is.
+                // The body's length is announced, and the authorizer's headers
+                // sent. The authorizer was told how long the object is.
                 format!("PUT {path}?sig=Put length=5000 x-test=Put:5000"),
                 format!("GET {path}?sig=Get length=0 x-test=Get:0"),
             ]
         );
-        // Without a batch announced, each request is signed on its own.
-        assert_eq!(signer.calls.load(Ordering::Relaxed), 3);
+        // Without a batch announced, each request is authorized on its own.
+        assert_eq!(authorizer.calls.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
-    async fn a_batch_is_signed_in_one_call() {
-        let (objects, signer, _server) = store("bucket").await;
+    async fn a_batch_is_authorized_in_one_call() {
+        let (objects, authorizer, _server) = store("bucket").await;
         let chunks: Vec<Bytes> = (0..20u8).map(|i| Bytes::from(vec![i; 100])).collect();
         let hashes: Vec<Hash> = chunks.iter().map(|c| hash(c)).collect();
 
@@ -538,67 +550,67 @@ mod tests {
         for (h, data) in hashes.iter().zip(&chunks) {
             assert_eq!(&objects.get(h).await.unwrap(), data);
         }
-        assert_eq!(signer.calls.load(Ordering::Relaxed), 2);
-        assert_eq!(signer.signed.load(Ordering::Relaxed), 40);
+        assert_eq!(authorizer.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(authorizer.authorized.load(Ordering::Relaxed), 40);
 
-        // A signed request is used once: the next use is signed again.
+        // An authorized request is used once: the next use is authorized again.
         objects.get(&hashes[0]).await.unwrap();
-        assert_eq!(signer.calls.load(Ordering::Relaxed), 3);
+        assert_eq!(authorizer.calls.load(Ordering::Relaxed), 3);
         // Announcing nothing asks nothing.
         objects.prepare(Access::Get, &[]).await.unwrap();
-        assert_eq!(signer.calls.load(Ordering::Relaxed), 3);
+        assert_eq!(authorizer.calls.load(Ordering::Relaxed), 3);
     }
 
-    /// A request signed ahead of its use may have run out by then. One the
-    /// signer says is short-lived is not used once half its time is gone,
-    /// and one the store refuses anyway is signed again, once.
+    /// A request authorized ahead of its use may have run out by then. One the
+    /// authorizer says is short-lived is not used once half its time is gone,
+    /// and one the store refuses anyway is authorized again, once.
     #[tokio::test]
-    async fn a_request_signed_ahead_is_not_trusted_to_last() {
+    async fn a_request_authorized_ahead_is_not_trusted_to_last() {
         let chunks: Vec<Bytes> = (0..3u8).map(|i| Bytes::from(vec![i; 100])).collect();
         let hashes: Vec<Hash> = chunks.iter().map(|c| hash(c)).collect();
         let gets: Vec<ObjectRef> = hashes.iter().map(|h| ObjectRef::to_get(*h)).collect();
 
-        let (objects, signer, server) = store("bucket").await;
+        let (objects, authorizer, server) = store("bucket").await;
         for (h, data) in hashes.iter().zip(&chunks) {
             objects.put(h, data.clone()).await.unwrap();
         }
         let (calls, requests) = (
-            || signer.calls.load(Ordering::Relaxed),
+            || authorizer.calls.load(Ordering::Relaxed),
             || server.seen.lock().unwrap().len(),
         );
-        // Used soon, a request signed ahead is the one that is made.
+        // Used soon, a request authorized ahead is the one that is made.
         objects.prepare(Access::Get, &gets).await.unwrap();
-        let (signed, made) = (calls(), requests());
+        let (authorized, made) = (calls(), requests());
         assert_eq!(objects.get(&hashes[0]).await.unwrap(), chunks[0]);
-        assert_eq!((calls(), requests()), (signed, made + 1));
-        // One that the store refuses all the same is signed again and made
+        assert_eq!((calls(), requests()), (authorized, made + 1));
+        // One that the store refuses all the same is authorized again and made
         // once more.
         server.refuse.store(1, Ordering::Relaxed);
         assert_eq!(objects.get(&hashes[1]).await.unwrap(), chunks[1]);
-        assert_eq!((calls(), requests()), (signed + 1, made + 3));
-        // A request signed just now that the store refuses is its answer.
+        assert_eq!((calls(), requests()), (authorized + 1, made + 3));
+        // A request authorized just now that the store refuses is its answer.
         server.refuse.store(1, Ordering::Relaxed);
         let error = objects.get(&hashes[1]).await.unwrap_err();
         assert_eq!(error.to_string(), "object store: GET: HTTP 403");
-        assert_eq!((calls(), requests()), (signed + 2, made + 4));
+        assert_eq!((calls(), requests()), (authorized + 2, made + 4));
 
-        // A signer that gives its requests two milliseconds: past half of
-        // that, one signed ahead is not made at all. It is signed again.
-        let (objects, signer, server) =
-            store_signing_for("bucket", Some(Duration::from_millis(2))).await;
+        // An authorizer that gives its requests two milliseconds: past half of
+        // that, one authorized ahead is not made at all. It is authorized again.
+        let (objects, authorizer, server) =
+            store_authorizing_for("bucket", Some(Duration::from_millis(2))).await;
         objects.put(&hashes[2], chunks[2].clone()).await.unwrap();
         objects.prepare(Access::Get, &gets).await.unwrap();
-        let signed = signer.calls.load(Ordering::Relaxed);
+        let authorized = authorizer.calls.load(Ordering::Relaxed);
         let made = server.seen.lock().unwrap().len();
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(objects.get(&hashes[2]).await.unwrap(), chunks[2]);
-        assert_eq!(signer.calls.load(Ordering::Relaxed), signed + 1);
+        assert_eq!(authorizer.calls.load(Ordering::Relaxed), authorized + 1);
         assert_eq!(server.seen.lock().unwrap().len(), made + 1);
     }
 
     #[tokio::test]
     async fn failures_name_the_status_and_nothing_else() {
-        let (objects, _signer, server) = store("forbidden").await;
+        let (objects, _authorizer, server) = store("forbidden").await;
         let data = Bytes::from_static(b"payload");
         let h = hash(&data);
         let error = objects.put(&h, data.clone()).await.unwrap_err();
@@ -609,7 +621,7 @@ mod tests {
         assert_eq!(server.seen.lock().unwrap().len(), 2);
 
         // A server error is, and the answer's body is never quoted.
-        let (objects, _signer, server) = store("bucket").await;
+        let (objects, _authorizer, server) = store("bucket").await;
         server.fail.store(2, Ordering::Relaxed);
         objects.put(&h, data.clone()).await.unwrap();
         assert_eq!(server.seen.lock().unwrap().len(), 3);
@@ -618,11 +630,11 @@ mod tests {
         assert_eq!(error.to_string(), "object store: GET: HTTP 503");
 
         // Nothing listening: the URL, a credential, is not in the message.
-        let nowhere = Arc::new(TestSigner {
+        let nowhere = Arc::new(TestAuthorizer {
             base: "http://127.0.0.1:1".to_string(),
             prefix: "secret-signature",
             calls: AtomicU64::new(0),
-            signed: AtomicU64::new(0),
+            authorized: AtomicU64::new(0),
             valid_for: None,
         });
         let objects = HttpObjects::new(client(), nowhere);
@@ -635,7 +647,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_object_longer_than_allowed_is_refused() {
-        let (objects, _signer, _server) = store("bucket").await;
+        let (objects, _authorizer, _server) = store("bucket").await;
         let data = Bytes::from(vec![1u8; 2000]);
         let h = hash(&data);
         objects.put(&h, data).await.unwrap();
@@ -648,7 +660,7 @@ mod tests {
     async fn a_disk_lives_in_an_http_store() {
         use crate::{Device, Disk, DiskOptions, Geometry};
 
-        let (objects, signer, _server) = store("bucket").await;
+        let (objects, authorizer, _server) = store("bucket").await;
         let objects = Arc::new(objects);
         let geometry = Geometry {
             chunk_max: 4096,
@@ -663,7 +675,7 @@ mod tests {
         disk.flush().await.unwrap();
         let root = disk.finish().await.unwrap().root.unwrap();
         // The chunks in one batch, the manifest in another.
-        assert_eq!(signer.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(authorizer.calls.load(Ordering::Relaxed), 2);
 
         let mut disk = Disk::open(objects.clone(), root, DiskOptions::default())
             .await

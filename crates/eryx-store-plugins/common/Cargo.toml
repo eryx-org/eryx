@@ -1,6 +1,6 @@
 [package]
 name = "eryx-store-plugin"
-description = "What every eryx store plugin shares: the eryx:object-store bindings, the Signer trait, and URLs from a client's config"
+description = "What every eryx store plugin shares: the eryx:object-store bindings, the Authorizer trait, and URLs from a client's config"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

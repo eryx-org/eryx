@@ -22,9 +22,9 @@
 //! - [`Cache`] is a local, bounded copy of objects that can be deleted at any
 //!   time.
 //! - [`HttpObjects`] reaches a store over URLs that carry their own
-//!   authorization, which a [`UrlSigner`] hands out for the objects the
+//!   authorization, which an [`Authorizer`] hands out for the objects the
 //!   disk names. What a store's protocol is, and what its credentials look
-//!   like, is the signer's business: eryx-server's are store plugins.
+//!   like, is the authorizer's business: eryx-server's are store plugins.
 //!
 //! # Manifest format
 //!
@@ -61,6 +61,6 @@ pub use cache::Cache;
 pub use device::{Device, DeviceError, Geometry, MemoryDevice};
 pub use disk::{Disk, DiskError, DiskOptions, Layer, Outcome, Stats, Trace};
 #[cfg(feature = "http")]
-pub use http::{HttpObjects, SignedRequest, UrlSigner};
+pub use http::{AuthorizedRequest, Authorizer, HttpObjects};
 pub use manifest::Manifest;
 pub use objects::{Access, DirObjects, Hash, MemoryObjects, ObjectError, ObjectRef, ObjectStore};

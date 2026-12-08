@@ -1,5 +1,5 @@
 # Store plugins for eryx-server's disks: each a WebAssembly component that
-# exports `eryx:object-store/signer` (crates/eryx-server/wit-object-store)
+# exports `eryx:object-store/authorizer` (crates/eryx-server/wit-object-store)
 # and imports nothing. They are what knows an object store's protocol and
 # its credentials, so the server doesn't: `--disk-store-plugin NAME=PATH`
 # loads one.

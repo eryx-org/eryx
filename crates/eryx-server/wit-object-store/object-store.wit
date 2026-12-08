@@ -13,7 +13,7 @@
 // pass through it.
 package eryx:object-store@0.1.0;
 
-interface signer {
+interface authorizer {
   /// What a batch of requests is for.
   enum access {
     /// Fetching objects: a `GET` of each request's URL.
@@ -33,7 +33,7 @@ interface signer {
   }
 
   /// A request the store will take.
-  record signed-request {
+  record authorized-request {
     /// Where to send it: an `http` or `https` URL.
     url: string,
     /// Headers to send with it. `Host` and `Content-Length` are not sent
@@ -53,13 +53,16 @@ interface signer {
     open: static func(config: list<u8>) -> result<store, string>;
 
     /// A request for each of `objects`, in the same order, to be made at
-    /// `now` (seconds since the Unix epoch). A refusal must not quote the
-    /// config either.
-    sign: func(access: access, objects: list<object>, now: u64) -> result<list<signed-request>, string>;
+    /// `now` (seconds since the Unix epoch): its URL, with the credential
+    /// on it. That is a signature for a store whose credentials sign each
+    /// request (S3's), or a token as the client sent it for one whose
+    /// credentials are tokens (a Cloud Storage token, an Azure SAS). A
+    /// refusal must not quote the config either.
+    authorize: func(access: access, objects: list<object>, now: u64) -> result<list<authorized-request>, string>;
   }
 }
 
-/// A store plugin: it exports the signer, and imports nothing.
+/// A store plugin: it exports the authorizer, and imports nothing.
 world store-plugin {
-  export signer;
+  export authorizer;
 }

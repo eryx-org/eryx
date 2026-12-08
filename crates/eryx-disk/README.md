@@ -19,8 +19,8 @@ names or file metadata here, and no Wasmtime.
   hash.
 - An `ObjectStore` is `MemoryObjects`, `DirObjects` (a directory), or
   `HttpObjects` (feature `http`, on by default): URLs that carry their own
-  authorization, from a `UrlSigner`. No store's protocol is here:
-  eryx-server's signers are store plugins (`crates/eryx-store-plugins`).
+  authorization, from an `Authorizer`. No store's protocol is here:
+  eryx-server's authorizers are store plugins (`crates/eryx-store-plugins`).
 - A `Layer` is a version in another store that a disk was made from: what
   it names is read from there, and never stored again.
 - `Cache` is a bounded local copy of objects, scoped by a key.

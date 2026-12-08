@@ -24,7 +24,7 @@
 #![deny(unsafe_code)]
 
 use eryx_store_plugin::{
-    Access, Config, Endpoint, Object, SignedRequest, Signer, encode_path, hex, plain_name,
+    Access, AuthorizedRequest, Authorizer, Config, Endpoint, Object, encode_path, hex, plain_name,
 };
 use sha2::{Digest, Sha256};
 
@@ -206,7 +206,7 @@ impl S3 {
     }
 }
 
-impl Signer for S3 {
+impl Authorizer for S3 {
     fn open(config: &[u8]) -> Result<Self, String> {
         let config = Config::parse(config, &FIELDS)?;
         let endpoint = Endpoint::parse(config.required("endpoint")?, false).ok_or_else(|| {
@@ -257,19 +257,19 @@ impl Signer for S3 {
         })
     }
 
-    fn sign(
+    fn authorize(
         &self,
         access: Access,
         objects: &[Object],
         now: u64,
-    ) -> Result<Vec<SignedRequest>, String> {
+    ) -> Result<Vec<AuthorizedRequest>, String> {
         let date = Date::from_unix(now);
         let signing_key = self.signing_key(&date.day);
         Ok(objects
             .iter()
             .map(|object| {
                 let key = format!("{}{}", self.prefix, object.name());
-                SignedRequest {
+                AuthorizedRequest {
                     url: self.presign(access.method(), &key, &date, &signing_key),
                     headers: Vec::new(),
                     valid_for_ms: Some(self.expires * 1000),
@@ -428,7 +428,7 @@ mod tests {
                 "8d58e3f96088e4023ab24da080e93fdc76d5fc78264b14c6a0c8972954a1d0e1",
             ),
         ] {
-            let signed = s3.sign(access, &[object(len)], at).unwrap().remove(0);
+            let signed = s3.authorize(access, &[object(len)], at).unwrap().remove(0);
             let (url_base, query) = parts(&signed.url);
             assert_eq!(url_base, format!("{base}{}", "ab".repeat(32)));
             assert_eq!(query["X-Amz-Signature"], signature, "{access:?} {url_base}");
@@ -437,7 +437,7 @@ mod tests {
             assert_eq!(signed.valid_for_ms, Some(900_000));
         }
         // The token goes with the request, encoded.
-        let signed = temporary.sign(Access::Get, &[object(0)], at).unwrap();
+        let signed = temporary.authorize(Access::Get, &[object(0)], at).unwrap();
         assert_eq!(
             parts(&signed[0].url).1["X-Amz-Security-Token"],
             "FwoGZXIvYXdzEXAMPLE%2Ftoken%2Bwith%3Dchars"
@@ -452,7 +452,7 @@ mod tests {
                     "access_key_id": "k", "secret_access_key": "s", "expires_secs": {seconds}}}"#
             ))
             .unwrap();
-            let signed = s3.sign(
+            let signed = s3.authorize(
                 Access::Get,
                 &[Object {
                     hash: [0; 32],

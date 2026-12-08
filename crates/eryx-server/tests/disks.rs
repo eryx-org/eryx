@@ -202,7 +202,7 @@ async fn the_shell_works_in_a_disk() {
     assert!(!second.result.disks[0].changed);
 }
 
-/// With S3 credentials the server signs for itself, and the objects are
+/// With S3 credentials the S3 plugin signs each request, and the objects are
 /// where the credentials' prefix says.
 #[tokio::test]
 async fn the_server_signs_with_s3_credentials() {
@@ -1615,7 +1615,7 @@ async fn the_server_binary_serves_disks() {
         .into_inner();
     assert!(info.capabilities.contains(&(Capability::Disks as i32)));
     assert_eq!(info.disk_store_plugins, ["s3"]);
-    // --disk-store-plugin: a disk whose objects the plugin signs for.
+    // --disk-store-plugin: a disk whose requests the plugin authorizes.
     let objects = ObjectServer::start().await;
     let signed = exchange(
         server.channel.clone(),

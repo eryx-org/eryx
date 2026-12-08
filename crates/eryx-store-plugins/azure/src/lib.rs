@@ -21,7 +21,7 @@
 #![deny(unsafe_code)]
 
 use eryx_store_plugin::{
-    Access, Config, Endpoint, Object, SignedRequest, Signer, encode_path, plain_name,
+    Access, AuthorizedRequest, Authorizer, Config, Endpoint, Object, encode_path, plain_name,
 };
 
 /// The fields a config may have.
@@ -53,7 +53,7 @@ fn is_sas(sas: &str) -> bool {
             .any(|pair| pair.strip_prefix("sig=").is_some_and(|sig| !sig.is_empty()))
 }
 
-impl Signer for Azure {
+impl Authorizer for Azure {
     fn open(config: &[u8]) -> Result<Self, String> {
         let config = Config::parse(config, &FIELDS)?;
         let endpoint = Endpoint::parse(config.required("endpoint")?, true)
@@ -77,12 +77,12 @@ impl Signer for Azure {
         })
     }
 
-    fn sign(
+    fn authorize(
         &self,
         access: Access,
         objects: &[Object],
         _now: u64,
-    ) -> Result<Vec<SignedRequest>, String> {
+    ) -> Result<Vec<AuthorizedRequest>, String> {
         let headers = match access {
             Access::Get => Vec::new(),
             // Azure refuses a Put Blob that doesn't say which kind of blob
@@ -93,7 +93,7 @@ impl Signer for Azure {
             .iter()
             .map(|object| {
                 let name = format!("{}{}", self.prefix, object.name());
-                SignedRequest {
+                AuthorizedRequest {
                     url: format!("{}{}?{}", self.container_url, encode_path(&name), self.sas),
                     headers: headers.clone(),
                     // Its expiry is the caller's to keep: `se` says when.
@@ -143,7 +143,7 @@ mod tests {
         .unwrap();
         let get = |hash| Object { hash, len: 0 };
         let gets = azure
-            .sign(Access::Get, &[get([0xab; 32]), get([0x01; 32])], 0)
+            .authorize(Access::Get, &[get([0xab; 32]), get([0x01; 32])], 0)
             .unwrap();
         // The container in the path, the name encoded, and the SAS as it
         // was sent: encoding it again would change what was signed.
@@ -157,7 +157,7 @@ mod tests {
         assert!(gets[1].url.contains(&"01".repeat(32)));
         assert!(gets.iter().all(|get| get.headers.is_empty()));
         let puts = azure
-            .sign(
+            .authorize(
                 Access::Put,
                 &[Object {
                     hash: [0xab; 32],
@@ -183,8 +183,8 @@ mod tests {
             &format!("?{SAS}"),
         ))
         .unwrap();
-        let signed = azure
-            .sign(
+        let requests = azure
+            .authorize(
                 Access::Get,
                 &[Object {
                     hash: [0xcd; 32],
@@ -194,7 +194,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            signed[0].url,
+            requests[0].url,
             format!(
                 "http://127.0.0.1:10000/devstoreaccount1/disks/{}?{SAS}",
                 "cd".repeat(32)

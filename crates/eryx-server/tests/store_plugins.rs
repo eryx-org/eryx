@@ -9,7 +9,7 @@ mod common;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{fs_component, store_plugin, store_plugin_component};
-use eryx_disk::{Access, ObjectRef, UrlSigner};
+use eryx_disk::{Access, Authorizer, ObjectRef};
 use eryx_server::disks::StorePlugin;
 
 /// 2026-12-08T12:34:56Z.
@@ -64,7 +64,11 @@ async fn the_s3_plugin_signs_as_the_aws_sdk_does() {
             "589d414727261907ce14d4a57100fe1856f26adee9864349de157cc39a541033",
         ),
     ] {
-        let signed = store.sign(access, &[object(len)]).await.unwrap().remove(0);
+        let signed = store
+            .authorize(access, &[object(len)])
+            .await
+            .unwrap()
+            .remove(0);
         assert!(
             signed.url.starts_with(&format!(
                 "https://eryx-disks.s3.eu-west-1.amazonaws.com/tenants/12/home/{}?",
@@ -90,7 +94,7 @@ async fn the_s3_plugin_signs_as_the_aws_sdk_does() {
         })
         .collect();
     let started = Instant::now();
-    let signed = store.sign(Access::Get, &batch).await.unwrap();
+    let signed = store.authorize(Access::Get, &batch).await.unwrap();
     assert_eq!(signed.len(), 1024);
     assert!(signed[1023].url.contains(&hex::encode(batch[1023].hash)));
     assert!(
@@ -114,7 +118,11 @@ async fn the_gcs_and_azure_plugins_carry_what_the_client_sent() {
         .unwrap()
     };
     let (one, two) = (open("tenant-1/"), open("tenant-2/"));
-    let signed = one.sign(Access::Put, &[to_get(1)]).await.unwrap().remove(0);
+    let signed = one
+        .authorize(Access::Put, &[to_get(1)])
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(
         signed.url,
         format!(
@@ -126,7 +134,11 @@ async fn the_gcs_and_azure_plugins_carry_what_the_client_sent() {
         signed.headers,
         [("authorization".to_string(), "Bearer ya29.t".to_string())]
     );
-    let other = two.sign(Access::Get, &[to_get(1)]).await.unwrap().remove(0);
+    let other = two
+        .authorize(Access::Get, &[to_get(1)])
+        .await
+        .unwrap()
+        .remove(0);
     assert!(other.url.contains("/b/tenant-2/"), "{}", other.url);
 
     let azure = store_plugin("azure")
@@ -141,7 +153,7 @@ async fn the_gcs_and_azure_plugins_carry_what_the_client_sent() {
         )
         .unwrap();
     let put = azure
-        .sign(
+        .authorize(
             Access::Put,
             &[ObjectRef {
                 hash: [2; 32],
@@ -185,7 +197,7 @@ fn a_refusal_is_passed_on_briefly() {
     assert!(long.len() <= 515 && !long.contains('\n'), "{}", long.len());
 }
 
-/// Only a component that exports the signer and imports nothing is a store
+/// Only a component that exports the authorizer and imports nothing is a store
 /// plugin.
 #[test]
 fn what_is_not_a_store_plugin_is_refused() {
@@ -193,14 +205,14 @@ fn what_is_not_a_store_plugin_is_refused() {
     assert!(!refused(b"\0asm not really").is_empty());
     assert_eq!(
         refused(fs_component()),
-        "the component exports no eryx:object-store/signer@0.1.0"
+        "the component exports no eryx:object-store/authorizer@0.1.0"
     );
     // The right name, and an import beside it.
     let importing = wat::parse_str(
         r#"(component
             (import "wasi:clocks/wall-clock@0.2.12" (instance (export "now" (func))))
-            (instance $signer)
-            (export "eryx:object-store/signer@0.1.0" (instance $signer)))"#,
+            (instance $authorizer)
+            (export "eryx:object-store/authorizer@0.1.0" (instance $authorizer)))"#,
     )
     .unwrap();
     assert_eq!(
@@ -211,8 +223,8 @@ fn what_is_not_a_store_plugin_is_refused() {
     // The right name, and not the interface.
     let empty = wat::parse_str(
         r#"(component
-            (instance $signer)
-            (export "eryx:object-store/signer@0.1.0" (instance $signer)))"#,
+            (instance $authorizer)
+            (export "eryx:object-store/authorizer@0.1.0" (instance $authorizer)))"#,
     )
     .unwrap();
     assert!(!refused(&empty).is_empty());
@@ -239,7 +251,7 @@ async fn a_plugin_that_misbehaves_is_stopped() {
     // time.
     let ok = plugin.open(b"ok http://127.0.0.1:9/objects").unwrap();
     let signed = ok
-        .sign(
+        .authorize(
             Access::Put,
             &[ObjectRef {
                 hash: [7; 32],
@@ -286,7 +298,7 @@ async fn a_plugin_that_misbehaves_is_stopped() {
             .open(format!("{mode} http://127.0.0.1:9").as_bytes())
             .unwrap();
         let started = Instant::now();
-        let failed = store.sign(Access::Get, &two).await.unwrap_err();
+        let failed = store.authorize(Access::Get, &two).await.unwrap_err();
         assert_eq!(
             failed.to_string(),
             format!("object store: {error}"),
@@ -299,7 +311,11 @@ async fn a_plugin_that_misbehaves_is_stopped() {
         );
         // A plugin that stopped isn't called again; one that only handed
         // back requests the host won't make is.
-        let again = store.sign(Access::Get, &two).await.unwrap_err().to_string();
+        let again = store
+            .authorize(Access::Get, &two)
+            .await
+            .unwrap_err()
+            .to_string();
         if matches!(mode, "loop" | "grow" | "trap") {
             assert_eq!(
                 again, "object store: store plugin: it has stopped",
@@ -311,5 +327,5 @@ async fn a_plugin_that_misbehaves_is_stopped() {
     }
     // Every store is an instance of its own: the one that behaves still
     // does.
-    assert_eq!(ok.sign(Access::Get, &two).await.unwrap().len(), 2);
+    assert_eq!(ok.authorize(Access::Get, &two).await.unwrap().len(), 2);
 }
