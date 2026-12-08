@@ -44,19 +44,27 @@ crates/
 ├── eryx-precompile/       # CLI tool for AOT compilation
 ├── eryx-vfs/              # Virtual filesystem for WASM
 ├── eryx-disk/             # Disks: numbered opaque chunks in an object
-│                          # store (S3, a directory). Host side only, and
-│                          # never reads what a sandbox wrote. docs/disks.md
+│                          # store (behind signed URLs, a directory). Host
+│                          # side only, and never reads what a sandbox
+│                          # wrote. Knows no store's protocol. docs/disks.md
 ├── eryx-diskfs/           # The filesystem kept on a disk: paths, inodes,
 │                          # layout. Plain Rust, tested natively. Its version
 │                          # is its own (0.0.0), not the workspace's: the
 │                          # guest's lock records it
-└── eryx-guest-fs/         # eryx-diskfs as a guest (wasm32-unknown-unknown):
-                           # what eryx-vfs's GuestFsMount runs, and what
-                           # eryx-server embeds to serve ExecuteRequest.disks
-                           # (`mise run build-fs-guest`, or ERYX_DISK_FS_WASM
-                           # for its build script). Its own workspace, like
-                           # the shell guest; CI lints it in the
-                           # `fs-guest-lint` job
+├── eryx-guest-fs/         # eryx-diskfs as a guest (wasm32-unknown-unknown):
+│                          # what eryx-vfs's GuestFsMount runs, and what
+│                          # eryx-server embeds to serve ExecuteRequest.disks
+│                          # (`mise run build-fs-guest`, or ERYX_DISK_FS_WASM
+│                          # for its build script). Its own workspace, like
+│                          # the shell guest; CI lints it in the
+│                          # `fs-guest-lint` job
+└── eryx-store-plugins/    # The disks' store plugins (S3, Cloud Storage,
+                           # Azure Blob Storage): components that export
+                           # eryx-server's wit-object-store and import
+                           # nothing, loaded with --disk-store-plugin. No
+                           # cloud's code is anywhere else. Its own
+                           # workspace (`mise run build-store-plugins`);
+                           # CI lints and tests it in `store-plugins-lint`
 ```
 
 ## Tooling

@@ -519,6 +519,32 @@ sources = [
 ]
 outputs = ["{{config_root}}/crates/eryx-runtime/disk-fs.wasm"]
 
+[tasks.build-store-plugins]
+description = "Build the disks' store plugins (eryx-store-plugins: S3, Cloud Storage, Azure Blob Storage) into components that --disk-store-plugin takes"
+# Modules for wasm32-unknown-unknown, so that they import nothing, made
+# components by wasm-tools. Nothing embeds them: they are left in the
+# plugins' own target directory, for --disk-store-plugin NAME=PATH.
+dir = "crates/eryx-store-plugins"
+run = """
+rustup target add wasm32-unknown-unknown
+CARGO_TARGET_DIR=target cargo build --locked --target wasm32-unknown-unknown --release
+mkdir -p target/components
+for plugin in s3 gcs azure; do
+  wasm-tools component new "target/wasm32-unknown-unknown/release/eryx_store_$plugin.wasm" -o "target/components/$plugin.wasm"
+done
+"""
+sources = [
+  "{{config_root}}/crates/eryx-store-plugins/**/src/**/*",
+  "{{config_root}}/crates/eryx-store-plugins/**/Cargo.toml",
+  "{{config_root}}/crates/eryx-store-plugins/Cargo.lock",
+  "{{config_root}}/crates/eryx-server/wit-object-store/**/*.wit",
+]
+outputs = [
+  "{{config_root}}/crates/eryx-store-plugins/target/components/s3.wasm",
+  "{{config_root}}/crates/eryx-store-plugins/target/components/gcs.wasm",
+  "{{config_root}}/crates/eryx-store-plugins/target/components/azure.wasm",
+]
+
 [tasks.precompile-runtime-javascript]
 description = "Pre-initialize and pre-compile runtime-javascript.wasm to runtime-javascript.cwasm"
 depends = ["build-runtime-javascript"]

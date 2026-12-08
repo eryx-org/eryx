@@ -1,0 +1,65 @@
+// Where a disk's objects are kept: the part of the server that knows an
+// object store's protocol, and what the credential a client sent for it
+// looks like, as a plugin.
+//
+// A disk's objects are named by the SHA-256 of their bytes, and only the
+// host names them: the filesystem in the sandbox asks for chunks by number,
+// and the host decides which object each is, makes every request, and
+// checks what comes back against the name. A plugin turns names the host
+// chose into requests the store will take. It is given the client's config
+// for the store (where the objects are, and a credential that reaches
+// them), those names and the time, and nothing else: it imports nothing, so
+// it has no network, no clock and no files, and an object's bytes never
+// pass through it.
+package eryx:object-store@0.1.0;
+
+interface signer {
+  /// What a batch of requests is for.
+  enum access {
+    /// Fetching objects: a `GET` of each request's URL.
+    get,
+    /// Storing them: a `PUT` of each request's URL, with the object's
+    /// bytes as its body.
+    put,
+  }
+
+  /// An object a request is for.
+  record object {
+    /// The SHA-256 of its bytes, which is its name: 32 bytes.
+    hash: list<u8>,
+    /// How many bytes it holds, for one about to be stored. 0 for one
+    /// about to be fetched: only the store knows how long that is.
+    len: u64,
+  }
+
+  /// A request the store will take.
+  record signed-request {
+    /// Where to send it: an `http` or `https` URL.
+    url: string,
+    /// Headers to send with it. `Host` and `Content-Length` are not sent
+    /// from here: they are the URL's and the body's.
+    headers: list<tuple<string, string>>,
+    /// How long after `now` the request can still be made, in
+    /// milliseconds, if the plugin knows.
+    valid-for-ms: option<u64>,
+  }
+
+  /// Where one disk's objects are, and the credential that reaches them.
+  resource store {
+    /// The store `config` describes, in the plugin's own format: the host
+    /// passes it on from the client's request unread. A refusal goes back
+    /// to the client and into the server's log, so it must never quote
+    /// the config.
+    open: static func(config: list<u8>) -> result<store, string>;
+
+    /// A request for each of `objects`, in the same order, to be made at
+    /// `now` (seconds since the Unix epoch). A refusal must not quote the
+    /// config either.
+    sign: func(access: access, objects: list<object>, now: u64) -> result<list<signed-request>, string>;
+  }
+}
+
+/// A store plugin: it exports the signer, and imports nothing.
+world store-plugin {
+  export signer;
+}

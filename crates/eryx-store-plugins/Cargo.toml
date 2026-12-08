@@ -1,0 +1,41 @@
+# Store plugins for eryx-server's disks: each a WebAssembly component that
+# exports `eryx:object-store/signer` (crates/eryx-server/wit-object-store)
+# and imports nothing. They are what knows an object store's protocol and
+# its credentials, so the server doesn't: `--disk-store-plugin NAME=PATH`
+# loads one.
+#
+# A standalone workspace, like eryx-guest-fs: the plugins are built for
+# wasm32-unknown-unknown (`mise run build-store-plugins`), and nothing in
+# the root workspace links them. Their logic is plain Rust, tested natively
+# here (`cargo test --manifest-path crates/eryx-store-plugins/Cargo.toml`).
+[workspace]
+resolver = "3"
+members = ["common", "s3", "gcs", "azure", "misbehaving"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+eryx-store-plugin = { path = "common" }
+serde_json = "1.0"
+sha2 = "0.11"
+wit-bindgen = "0.63"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

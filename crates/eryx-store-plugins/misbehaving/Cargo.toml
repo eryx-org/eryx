@@ -1,0 +1,16 @@
+[package]
+name = "eryx-store-misbehaving"
+description = "A store plugin that misbehaves as its config asks, for eryx-server's tests of what a plugin can't do; not one to use"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+eryx-store-plugin.workspace = true
+
+[lints]
+workspace = true
