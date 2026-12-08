@@ -95,6 +95,25 @@ pub const RATE_WINDOW: Duration = Duration::from_secs(30);
 /// Gauge of the ORCA streams open: clients balancing on these reports.
 pub const STREAMS: &str = "eryx_orca_streams";
 
+/// Gauge of the last report's `application_utilization`.
+pub const APPLICATION_UTILIZATION: &str = "eryx_orca_application_utilization";
+
+/// Gauge of the last report's `eps`.
+pub const EPS: &str = "eryx_orca_eps";
+
+/// Gauge of the last report's `utilization` map, one series per `name`.
+pub const UTILIZATION: &str = "eryx_orca_utilization";
+
+/// Set the report gauges to `report`. Streams report the same state, so the
+/// last one to write wins.
+fn record(report: &OrcaLoadReport) {
+    metrics::gauge!(APPLICATION_UTILIZATION).set(report.application_utilization);
+    metrics::gauge!(EPS).set(report.eps);
+    for (name, value) in &report.utilization {
+        metrics::gauge!(UTILIZATION, "name" => name.clone()).set(*value);
+    }
+}
+
 /// Counts a stream as open while it lives.
 struct Open;
 
@@ -319,6 +338,7 @@ impl OpenRcaService for OrcaService {
                 now = ticks.tick() => {
                     let mut report = rated(rates.sample(now, service.counters.get()));
                     service.utilization(&mut report);
+                    record(&report);
                     Some((Ok(report), Some((ticks, rates, service, end, open))))
                 }
                 () = &mut end => Some((
@@ -335,6 +355,27 @@ impl OpenRcaService for OrcaService {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_set_the_gauges() {
+        let recorder = crate::metrics::builder(false).unwrap().build_recorder();
+        let handle = recorder.handle();
+        let mut report = rated((2.0, 1.0));
+        report.application_utilization = 0.75;
+        report.utilization = HashMap::from([("python".to_owned(), 0.5)]);
+        metrics::with_local_recorder(&recorder, || record(&report));
+        let rendered = handle.render();
+        for series in [
+            "eryx_orca_application_utilization 0.75",
+            "eryx_orca_eps 0.5",
+            r#"eryx_orca_utilization{name="python"} 0.5"#,
+        ] {
+            assert!(
+                rendered.contains(series),
+                "missing {series} in:\n{rendered}"
+            );
+        }
+    }
 
     #[test]
     fn busiest_pool_sets_application_utilization() {
