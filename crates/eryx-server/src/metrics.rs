@@ -260,6 +260,8 @@ mod tests {
             "eryx_mount_access_reports_truncated_total 0",
             r#"eryx_disk_opens_total{store="s3",result="error"} 0"#,
             r#"eryx_disk_objects_total{store="s3",op="put"} 0"#,
+            r#"eryx_disk_opens_total{store="gcs",result="ok"} 0"#,
+            r#"eryx_disk_object_bytes_total{store="azure",op="put"} 0"#,
             r#"eryx_disk_object_bytes_total{store="server",op="get"} 0"#,
             r#"eryx_disk_store_failures_total{store="server"} 0"#,
             "eryx_disk_cache_hits_total 0",

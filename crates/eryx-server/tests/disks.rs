@@ -12,12 +12,13 @@ mod common;
 use std::sync::atomic::Ordering;
 
 use common::{
-    Client, ObjectServer, disk, disks_service, exchange, hex_hash, python, server_layer,
-    server_store, start, start_with, stdout,
+    AZURE_SAS, Client, GCS_TOKEN, ObjectServer, Seen, disk, disks_service, exchange, hex_hash,
+    python, server_layer, server_store, start, start_with, stdout,
 };
 use eryx_server::disks::DiskLimits;
 use eryx_server::proto::eryx::v1::{
-    Capability, ExecuteRequest, FailureKind, GetInfoRequest, Language, Mount, S3Store, disk,
+    AzureStore, Capability, DiskLayer, ExecuteRequest, FailureKind, GcsStore, GetInfoRequest,
+    Language, Mount, S3Store, disk, disk_layer,
 };
 
 /// Files written in one run are there in the next, which opens the root the
@@ -260,7 +261,7 @@ async fn the_server_signs_with_s3_credentials() {
 
     // Credentials the store doesn't take: the disk can't be opened, and
     // neither the status' text nor the result quotes a URL or a key.
-    store.state.refuse_s3.store(true, Ordering::Relaxed);
+    store.state.refuse.store(true, Ordering::Relaxed);
     let refused = exchange(
         channel,
         python("print('ran')", vec![disk("/mnt/home", &left.root, s3())]),
@@ -278,6 +279,115 @@ async fn the_server_signs_with_s3_credentials() {
         "the disk could not be opened: object store: GET: HTTP 403"
     );
     assert_eq!(result.disks[0].root, left.root);
+}
+
+/// With a Cloud Storage token or an Azure shared access signature the
+/// server signs nothing: it sends the credential with each request as the
+/// client gave it, and the objects are where the prefix says. A disk can be
+/// in one store and its layer in another.
+#[tokio::test]
+async fn the_server_sends_cloud_storage_and_azure_credentials() {
+    let store = ObjectServer::start().await;
+    let channel = start().await;
+    let gcs = || Some(disk::Store::Gcs(store.gcs("shared")));
+    let azure = || Some(disk::Store::Azure(store.azure("tenant-1/home")));
+    let under = |prefix: &str| -> Vec<Seen> {
+        let under = format!("/disks/{prefix}/");
+        store
+            .seen()
+            .into_iter()
+            .filter(|request| request.path.starts_with(&under))
+            .collect()
+    };
+
+    // A version in Cloud Storage, to make a disk from.
+    let made = exchange(
+        channel.clone(),
+        python(
+            "open('/mnt/v/base.txt', 'w').write('from cloud storage')",
+            vec![disk("/mnt/v", &[], gcs())],
+        ),
+    )
+    .await;
+    stdout(&made.result);
+    let base = made.result.disks[0].root.clone();
+    assert!(store.has("shared", &base));
+    let bearer = format!("Bearer {GCS_TOKEN}");
+    for request in under("shared") {
+        // The token goes in a header, and nothing in the query.
+        assert_eq!(
+            request.header("authorization"),
+            Some(bearer.as_str()),
+            "{request:?}"
+        );
+        assert!(request.query.is_empty(), "{request:?}");
+    }
+
+    // A disk in Azure made from it.
+    let fork = |root: &[u8]| {
+        let mut disk = disk("/mnt/v", root, azure());
+        disk.layers = vec![DiskLayer {
+            root: base.clone(),
+            store: Some(disk_layer::Store::Gcs(store.gcs("shared"))),
+            cache_key: String::new(),
+        }];
+        vec![disk]
+    };
+    let first = exchange(
+        channel.clone(),
+        python(
+            "print(open('/mnt/v/base.txt').read())\n\
+             open('/mnt/v/mine.txt', 'w').write('in azure')",
+            fork(&base),
+        ),
+    )
+    .await;
+    assert_eq!(stdout(&first.result), "from cloud storage\n");
+    let left = &first.result.disks[0];
+    assert!(left.changed, "{left:?}");
+    assert!(store.has("tenant-1/home", &left.root));
+    let requests = under("tenant-1/home");
+    assert!(requests.iter().any(|request| request.method == "PUT"));
+    for request in &requests {
+        // The signature is the query, as it was given less its `?`, and a
+        // blob that is stored is a block blob.
+        assert_eq!(request.query, AZURE_SAS, "{request:?}");
+        assert_eq!(request.header("authorization"), None, "{request:?}");
+        if request.method == "PUT" {
+            assert_eq!(
+                request.header("x-ms-blob-type"),
+                Some("BlockBlob"),
+                "{request:?}"
+            );
+        }
+    }
+
+    let second = exchange(
+        channel.clone(),
+        python(
+            "print(open('/mnt/v/base.txt').read(), open('/mnt/v/mine.txt').read())",
+            fork(&left.root),
+        ),
+    )
+    .await;
+    assert_eq!(stdout(&second.result), "from cloud storage in azure\n");
+
+    // A token the store doesn't take: the disk can't be opened, and the
+    // result quotes neither the token nor a URL.
+    let mut other = store.gcs("shared");
+    other.access_token = "another-token".to_string();
+    let refused = exchange(
+        channel,
+        python(
+            "print('ran')",
+            vec![disk("/mnt/v", &base, Some(disk::Store::Gcs(other)))],
+        ),
+    )
+    .await;
+    assert_eq!(
+        refused.result.error,
+        "disk /mnt/v could not be opened: object store: GET: HTTP 403"
+    );
 }
 
 /// A server that keeps disks itself: objects in a directory, named by
@@ -542,6 +652,78 @@ async fn bad_disks_are_refused() {
             vec![],
             "disks: disk \"/mnt/v\": s3.endpoint must be the service's URL, http or https, \
              without a path",
+        ),
+        (
+            with(&|v| {
+                v.store = Some(disk::Store::Gcs(GcsStore {
+                    bucket: "b".into(),
+                    ..GcsStore::default()
+                }));
+            }),
+            vec![],
+            "disks: disk \"/mnt/v\": gcs.access_token is required",
+        ),
+        (
+            with(&|v| {
+                v.store = Some(disk::Store::Gcs(GcsStore {
+                    bucket: "b/../other".into(),
+                    access_token: "t".into(),
+                    ..GcsStore::default()
+                }));
+            }),
+            vec![],
+            "disks: disk \"/mnt/v\": Cloud Storage bucket: not a bucket's name",
+        ),
+        (
+            with(&|v| {
+                v.store = Some(disk::Store::Gcs(GcsStore {
+                    bucket: "b".into(),
+                    access_token: "t".into(),
+                    endpoint: "storage.googleapis.com".into(),
+                    ..GcsStore::default()
+                }));
+            }),
+            vec![],
+            "disks: disk \"/mnt/v\": Cloud Storage endpoint: not a service URL",
+        ),
+        (
+            with(&|v| {
+                v.store = Some(disk::Store::Azure(AzureStore {
+                    endpoint: "https://a.blob.core.windows.net".into(),
+                    container: "c".into(),
+                    ..AzureStore::default()
+                }));
+            }),
+            vec![],
+            "disks: disk \"/mnt/v\": azure.sas_token is required",
+        ),
+        (
+            with(&|v| {
+                v.store = Some(disk::Store::Azure(AzureStore {
+                    endpoint: "https://a.blob.core.windows.net".into(),
+                    container: "c".into(),
+                    sas_token: "https://a.blob.core.windows.net/c?sv=2025-07-05&sig=x y".into(),
+                    ..AzureStore::default()
+                }));
+            }),
+            vec![],
+            "disks: disk \"/mnt/v\": Azure SAS: not a shared access signature",
+        ),
+        (
+            with(&|v| {
+                v.root = vec![1; 32];
+                v.layers = vec![DiskLayer {
+                    root: vec![1; 32],
+                    store: Some(disk_layer::Store::Azure(AzureStore {
+                        endpoint: "https://a.blob.core.windows.net".into(),
+                        sas_token: "sv=2025-07-05&sig=x".into(),
+                        ..AzureStore::default()
+                    })),
+                    cache_key: String::new(),
+                }];
+            }),
+            vec![],
+            "disks: disk \"/mnt/v\": layer 0: azure.container is required",
         ),
         (
             with(&|v| v.layers = vec![server_layer(&[1; 32], "base", "")]),

@@ -21,7 +21,8 @@ clap = { workspace = true } #unified
 dashmap.workspace = true
 eryx = { workspace = true, features = ["embedded", "environment", "unstable-vfs", "unstable-internals"] }
 # Disks (ExecuteRequest.disks): the filesystem guest a disk's descriptors
-# are routed to, and the chunks it keeps, in S3 or on the server's disk.
+# are routed to, and the chunks it keeps, in an object store (S3, Cloud
+# Storage, Azure Blob Storage) or on the server's disk.
 eryx-vfs.workspace = true
 eryx-disk = { workspace = true, features = ["http"] }
 hex.workspace = true

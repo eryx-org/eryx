@@ -351,6 +351,12 @@ message Disk {
     // In a directory of the server's (its --disk-store-dir), for a server
     // that runs alone or in development.
     ServerStore server = 6;
+    // In Google Cloud Storage, with a token the server sends with its
+    // requests.
+    GcsStore gcs = 12;
+    // In Azure Blob Storage, with a shared access signature the server
+    // sends with its requests.
+    AzureStore azure = 13;
   }
 
   // For a new disk: the most it can ever hold, in bytes, files and the
@@ -409,6 +415,8 @@ message DiskLayer {
   oneof store {
     S3Store s3 = 2;
     ServerStore server = 3;
+    GcsStore gcs = 5;
+    AzureStore azure = 6;
   }
   // As Disk.cache_key, for the layer's objects. A layer every tenant's
   // disk is made from can have one key for all of them: what they read of
@@ -442,6 +450,58 @@ message S3Store {
   // Put the bucket in the path (ENDPOINT/BUCKET/KEY) rather than the host
   // name (BUCKET.ENDPOINT/KEY), as stores other than AWS's usually want.
   bool path_style = 8;
+}
+
+// A Google Cloud Storage token for the server to send with its requests:
+// see Disk.gcs. The server reaches the bucket through the XML API, at
+// ENDPOINT/BUCKET/NAME.
+//
+// An object's name is `prefix` followed by its hash in lowercase hex. The
+// token is all that keeps the server to this disk's part of the bucket, so
+// downscope it to the prefix with a Credential Access Boundary: one rule,
+// for the resource //storage.googleapis.com/projects/_/buckets/BUCKET, with
+// the permissions inRole:roles/storage.objectUser (for a layer,
+// inRole:roles/storage.objectViewer) and the condition
+// resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX').
+// Cloud Storage counts storing an object again as deleting it, which
+// roles/storage.objectCreator doesn't allow. The token is sent in
+// plaintext over the gRPC connection, like SecretConfig.value.
+message GcsStore {
+  string bucket = 1;
+  // What comes before an object's hash in its name, such as
+  // "tenant-12/home/". May be empty.
+  string prefix = 2;
+  // An OAuth 2.0 access token, sent as "Authorization: Bearer". A
+  // downscoped token lasts as long as the one it was made from, an hour by
+  // default: make one that outlasts the run.
+  string access_token = 3;
+  // The service's URL, such as a regional endpoint's. Empty:
+  // "https://storage.googleapis.com".
+  string endpoint = 4;
+}
+
+// An Azure Blob Storage shared access signature (SAS) for the server to
+// send with its requests: see Disk.azure.
+//
+// An object's blob name is `prefix` followed by its hash in lowercase hex.
+// The SAS is all that keeps the server to this disk's part of the
+// container, so make it short-lived and scope it to the prefix: a user
+// delegation SAS for the prefix (sr=d, with sdd its number of path
+// segments, 2 for "tenant-12/home/") with the permissions rw (for a layer,
+// r). A prefix-scoped SAS covers whole path segments, so end the prefix
+// with "/". It's sent in plaintext over the gRPC connection, like
+// SecretConfig.value.
+message AzureStore {
+  // The account's Blob service URL: "https://ACCOUNT.blob.core.windows.net",
+  // or Azurite's "http://127.0.0.1:10000/devstoreaccount1".
+  string endpoint = 1;
+  string container = 2;
+  // What comes before an object's hash in its name, such as
+  // "tenant-12/home/". May be empty.
+  string prefix = 3;
+  // The SAS: its query string ("sv=...&sr=d&sdd=2&sp=rw&...&sig=..."),
+  // with or without the "?" before it.
+  string sas_token = 4;
 }
 
 // A directory on the server: see Disk.server. Only on a server started

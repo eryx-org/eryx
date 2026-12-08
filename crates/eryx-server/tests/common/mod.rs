@@ -1,5 +1,7 @@
 //! What the disk tests share: a server with the disk filesystem, a
-//! client, and an object store that takes the requests S3 credentials sign.
+//! client, and an object store that takes the requests S3 credentials sign,
+//! and those a Cloud Storage token or an Azure shared access signature
+//! authorize.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
@@ -12,9 +14,9 @@ use eryx::{PoolConfig, Sandbox, SandboxBuilder, SandboxPool, state};
 use eryx_server::disks::DiskService;
 use eryx_server::proto::eryx::v1::eryx_client::EryxClient;
 use eryx_server::proto::eryx::v1::{
-    CallbackDeclaration, CallbackOutcome, CallbackResponse, ClientMessage, Disk, DiskLayer,
-    ExecuteRequest, ExecuteResult, Language, S3Store, ServerStore, callback_response,
-    client_message, disk, disk_layer, server_message,
+    AzureStore, CallbackDeclaration, CallbackOutcome, CallbackResponse, ClientMessage, Disk,
+    DiskLayer, ExecuteRequest, ExecuteResult, GcsStore, Language, S3Store, ServerStore,
+    callback_response, client_message, disk, disk_layer, server_message,
 };
 use eryx_server::service::{EryxService, PoolFactory};
 use eryx_vfs::GuestFs;
@@ -384,6 +386,18 @@ pub struct Seen {
     /// The path, decoded.
     pub path: String,
     pub query: String,
+    /// The headers, with their names in lowercase.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Seen {
+    /// The value of the header `name` (lowercase), if the request had it.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// What the store holds and saw.
@@ -394,24 +408,35 @@ pub struct StoreState {
     /// Answer this many requests with a 503 first.
     pub fail: AtomicU64,
     /// Refuse every request, as a store does credentials it doesn't take.
-    pub refuse_s3: AtomicBool,
+    pub refuse: AtomicBool,
     /// Milliseconds to wait before answering a `GET`, and a `PUT`.
     pub slow_gets: AtomicU64,
     pub slow_puts: AtomicU64,
 }
 
-/// An object store that speaks enough of S3 for a disk, with its bucket
-/// in the path: a `PUT` stores its body under its path and a `GET` serves
-/// it, if the request is signed the S3 way. The signature isn't checked: a
-/// real S3 does that (`tests/disks_s3.rs`, and eryx-disk's own tests).
+/// An object store that speaks enough of S3, Cloud Storage's XML API and
+/// Azure Blob Storage for a disk, with its bucket (or container) in the
+/// path: a `PUT` stores its body under its path and a `GET` serves it, if
+/// the request is signed the S3 way, carries [`GCS_TOKEN`], or has
+/// [`AZURE_SAS`] for its query. An S3 signature isn't checked: a real S3
+/// does that (`tests/disks_s3.rs`, and eryx-disk's own tests).
 pub struct ObjectServer {
     /// `http://127.0.0.1:PORT`.
     pub base: String,
     pub state: Arc<StoreState>,
 }
 
-/// The bucket [`ObjectServer::s3`] names.
+/// The bucket [`ObjectServer::s3`] and [`ObjectServer::gcs`] name, and the
+/// container [`ObjectServer::azure`] does.
 const BUCKET: &str = "disks";
+
+/// The token [`ObjectServer::gcs`] gives, which the store takes.
+pub const GCS_TOKEN: &str = "a-downscoped-token";
+
+/// The shared access signature [`ObjectServer::azure`] gives, which the
+/// store takes: exactly this query and no other, as a SAS is signed.
+pub const AZURE_SAS: &str = "sv=2025-07-05&sr=d&sdd=1&sp=rw&se=2099-01-01T00%3A00%3A00Z\
+                             &sig=bm90LXJlYWw%2B%2F%3D";
 
 fn percent_decode(path: &str) -> String {
     let bytes = path.as_bytes();
@@ -478,6 +503,28 @@ impl ObjectServer {
         }
     }
 
+    /// The store as Cloud Storage, with a token for the objects under
+    /// `prefix/` (which it takes without checking what it allows).
+    pub fn gcs(&self, prefix: &str) -> GcsStore {
+        GcsStore {
+            endpoint: self.base.clone(),
+            bucket: BUCKET.to_string(),
+            prefix: format!("{prefix}/"),
+            access_token: GCS_TOKEN.to_string(),
+        }
+    }
+
+    /// The store as Azure Blob Storage, with a shared access signature for
+    /// the blobs under `prefix/`, written with the `?` before it.
+    pub fn azure(&self, prefix: &str) -> AzureStore {
+        AzureStore {
+            endpoint: self.base.clone(),
+            container: BUCKET.to_string(),
+            prefix: format!("{prefix}/"),
+            sas_token: format!("?{AZURE_SAS}"),
+        }
+    }
+
     /// Every object, by path: `/disks/PREFIX/HASH`.
     pub fn objects(&self) -> HashMap<String, Vec<u8>> {
         self.state.objects.lock().unwrap().clone()
@@ -538,15 +585,17 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
         let head = String::from_utf8(buffer[..head_end].to_vec()).unwrap();
         let mut lines = head.lines();
         let line = lines.next().unwrap().to_string();
-        let mut length = 0;
-        for header in lines {
-            let Some((name, value)) = header.split_once(':') else {
-                continue;
-            };
-            if name.eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().unwrap();
-            }
-        }
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|header| header.split_once(':'))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
+            .collect();
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(header, _)| header == name)
+                .map(|(_, value)| value.clone())
+        };
+        let length = header("content-length").map_or(0, |length| length.parse().unwrap());
         while buffer.len() < head_end + length {
             let mut more = [0u8; 65536];
             match socket.read(&mut more).await {
@@ -565,6 +614,7 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
             method: method.to_string(),
             path: path.clone(),
             query: query.to_string(),
+            headers: headers.clone(),
         });
         let param = |name: &str| {
             query
@@ -578,8 +628,11 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
             .fail
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok();
-        let authorized =
-            param("X-Amz-Signature").is_some() && !state.refuse_s3.load(Ordering::Relaxed);
+        let azure = query == AZURE_SAS;
+        let authorized = !state.refuse.load(Ordering::Relaxed)
+            && (param("X-Amz-Signature").is_some()
+                || header("authorization") == Some(format!("Bearer {GCS_TOKEN}"))
+                || azure);
         let slow = match method {
             "PUT" => &state.slow_puts,
             _ => &state.slow_gets,
@@ -589,6 +642,12 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
             ("503 Service Unavailable", b"try later".to_vec())
         } else if !authorized {
             ("403 Forbidden", b"no".to_vec())
+        } else if azure
+            && method == "PUT"
+            && header("x-ms-blob-type").as_deref() != Some("BlockBlob")
+        {
+            // Azure won't guess which kind of blob to make.
+            ("400 Bad Request", b"MissingRequiredHeader".to_vec())
         } else if method == "PUT" {
             state.objects.lock().unwrap().insert(path, body);
             ("200 OK", Vec::new())

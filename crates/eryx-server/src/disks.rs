@@ -8,9 +8,12 @@
 //! *client* sent (where to mount, which version, where the objects are) and
 //! hashes the server computed itself.
 //!
-//! A disk's objects are reached one of two ways, the client's choice:
+//! A disk's objects are reached one of these ways, the client's choice:
 //!
-//! - S3 credentials the client sent, which the server signs with.
+//! - Credentials the client sent, narrowed to the disk's prefix the way
+//!   each store does it: S3 credentials the server signs with, a Cloud
+//!   Storage token or an Azure shared access signature the server sends
+//!   with each request.
 //! - A directory of the server's own (`--disk-store-dir`).
 //!
 //! A disk can be made from layers: versions in stores of their own, read
@@ -28,8 +31,9 @@ use std::time::{Duration, Instant};
 use eryx::VolumeMount;
 use eryx::vfs::VfsError;
 use eryx_disk::{
-    Cache, Device as _, DirObjects, DiskError, DiskOptions, Geometry, Hash, HttpObjects, Layer,
-    ObjectStore, Outcome, S3Config, S3Signer,
+    AzureConfig, AzureSigner, Cache, Device as _, DirObjects, DiskError, DiskOptions, GCS_ENDPOINT,
+    GcsConfig, GcsSigner, Geometry, Hash, HttpObjects, Layer, ObjectError, ObjectStore, Outcome,
+    S3Config, S3Signer, UrlSigner,
 };
 use eryx_vfs::{GuestFs, GuestFsMount, GuestFsOptions, GuestFsUsage};
 use tokio::sync::Mutex;
@@ -186,8 +190,9 @@ impl DiskService {
 
 /// Where a disk's objects are, or a layer's.
 enum Store {
-    /// In S3, signed for here.
-    S3(Arc<S3Signer>),
+    /// Behind URLs authorized here, in S3, Cloud Storage or Azure: the
+    /// metrics' `store` label says which.
+    Http(&'static str, Arc<dyn UrlSigner>),
     /// In the server's directory of this name.
     Server(String),
 }
@@ -196,14 +201,14 @@ impl Store {
     /// The `store` label of the disks' metrics.
     fn label(&self) -> &'static str {
         match self {
-            Self::S3(_) => "s3",
+            Self::Http(label, _) => label,
             Self::Server(_) => "server",
         }
     }
 }
 
 /// The `store` label values of the disks' metrics.
-const STORES: [&str; 2] = ["s3", "server"];
+const STORES: [&str; 4] = ["s3", "gcs", "azure", "server"];
 
 /// A disk's layer, checked.
 struct LayerSpec {
@@ -327,6 +332,8 @@ pub fn check(
         let store = match &disk.store {
             None => return Err(invalid("it needs a store")),
             Some(disk::Store::S3(s3)) => s3_store(s3).map_err(|e| invalid(&e))?,
+            Some(disk::Store::Gcs(gcs)) => gcs_store(gcs).map_err(|e| invalid(&e))?,
+            Some(disk::Store::Azure(azure)) => azure_store(azure).map_err(|e| invalid(&e))?,
             Some(disk::Store::Server(_)) if service.store_dir.is_none() => {
                 return Err(no_store_dir());
             }
@@ -347,6 +354,10 @@ pub fn check(
             let store = match &layer.store {
                 None => return Err(invalid("it needs a store")),
                 Some(disk_layer::Store::S3(s3)) => s3_store(s3).map_err(|e| invalid(&e))?,
+                Some(disk_layer::Store::Gcs(gcs)) => gcs_store(gcs).map_err(|e| invalid(&e))?,
+                Some(disk_layer::Store::Azure(azure)) => {
+                    azure_store(azure).map_err(|e| invalid(&e))?
+                }
                 Some(disk_layer::Store::Server(_)) if service.store_dir.is_none() => {
                     return Err(no_store_dir());
                 }
@@ -376,7 +387,17 @@ pub fn check(
 
 /// A request's S3 store.
 fn s3_store(s3: &proto::S3Store) -> Result<Store, String> {
-    Ok(Store::S3(Arc::new(s3_signer(s3)?)))
+    Ok(Store::Http("s3", Arc::new(s3_signer(s3)?)))
+}
+
+/// A request's Cloud Storage store.
+fn gcs_store(gcs: &proto::GcsStore) -> Result<Store, String> {
+    Ok(Store::Http("gcs", Arc::new(gcs_signer(gcs)?)))
+}
+
+/// A request's Azure Blob Storage store.
+fn azure_store(azure: &proto::AzureStore) -> Result<Store, String> {
+    Ok(Store::Http("azure", Arc::new(azure_signer(azure)?)))
 }
 
 /// A request's store on the server, by its name.
@@ -433,19 +454,27 @@ fn new_geometry(disk: &proto::Disk, limits: &DiskLimits) -> Result<Geometry, Str
     })
 }
 
+/// Refuse a request's store (`s3`, `gcs`, `azure`) that leaves one of these
+/// fields empty.
+fn required(store: &str, fields: &[(&str, &String)]) -> Result<(), String> {
+    match fields.iter().find(|(_, value)| value.is_empty()) {
+        Some((field, _)) => Err(format!("{store}.{field} is required")),
+        None => Ok(()),
+    }
+}
+
 /// The signer for a request's S3 store.
 fn s3_signer(s3: &proto::S3Store) -> Result<S3Signer, String> {
-    for (field, value) in [
-        ("endpoint", &s3.endpoint),
-        ("region", &s3.region),
-        ("bucket", &s3.bucket),
-        ("access_key_id", &s3.access_key_id),
-        ("secret_access_key", &s3.secret_access_key),
-    ] {
-        if value.is_empty() {
-            return Err(format!("s3.{field} is required"));
-        }
-    }
+    required(
+        "s3",
+        &[
+            ("endpoint", &s3.endpoint),
+            ("region", &s3.region),
+            ("bucket", &s3.bucket),
+            ("access_key_id", &s3.access_key_id),
+            ("secret_access_key", &s3.secret_access_key),
+        ],
+    )?;
     S3Signer::new(S3Config {
         endpoint: s3.endpoint.clone(),
         region: s3.region.clone(),
@@ -462,6 +491,53 @@ fn s3_signer(s3: &proto::S3Store) -> Result<S3Signer, String> {
         bind_content: false,
     })
     .map_err(|_| "s3.endpoint must be the service's URL, http or https, without a path".to_string())
+}
+
+/// The signer for a request's Cloud Storage store.
+fn gcs_signer(gcs: &proto::GcsStore) -> Result<GcsSigner, String> {
+    required(
+        "gcs",
+        &[("bucket", &gcs.bucket), ("access_token", &gcs.access_token)],
+    )?;
+    let endpoint = match gcs.endpoint.as_str() {
+        "" => GCS_ENDPOINT,
+        endpoint => endpoint,
+    };
+    GcsSigner::new(GcsConfig {
+        endpoint: endpoint.to_string(),
+        bucket: gcs.bucket.clone(),
+        prefix: gcs.prefix.clone(),
+        access_token: gcs.access_token.clone(),
+    })
+    .map_err(refused)
+}
+
+/// The signer for a request's Azure Blob Storage store.
+fn azure_signer(azure: &proto::AzureStore) -> Result<AzureSigner, String> {
+    required(
+        "azure",
+        &[
+            ("endpoint", &azure.endpoint),
+            ("container", &azure.container),
+            ("sas_token", &azure.sas_token),
+        ],
+    )?;
+    AzureSigner::new(AzureConfig {
+        endpoint: azure.endpoint.clone(),
+        container: azure.container.clone(),
+        prefix: azure.prefix.clone(),
+        sas_token: azure.sas_token.clone(),
+    })
+    .map_err(refused)
+}
+
+/// Why a store's signer refused what it was given, as it says it: which
+/// part, and never the credential.
+fn refused(error: ObjectError) -> String {
+    match error {
+        ObjectError::Failed(reason) => reason,
+        other => other.to_string(),
+    }
 }
 
 // ============================================================================
@@ -611,8 +687,8 @@ impl Disks {
 /// The objects in `store`.
 fn objects_in(service: &DiskService, store: &Store) -> Result<Arc<dyn ObjectStore>, String> {
     match store {
-        Store::S3(signer) => Ok(Arc::new(
-            HttpObjects::new(service.client.clone(), Arc::clone(signer) as _)
+        Store::Http(_, signer) => Ok(Arc::new(
+            HttpObjects::new(service.client.clone(), Arc::clone(signer))
                 .with_max_object_bytes(MAX_OBJECT_BYTES),
         )),
         Store::Server(name) => {
