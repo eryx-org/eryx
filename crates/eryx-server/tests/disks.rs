@@ -372,25 +372,34 @@ async fn a_store_plugin_reaches_only_what_it_is_let() {
     let root = first.result.disks[0].root.clone();
     assert!(first.result.disks[0].changed);
 
-    // A config the plugin refuses, in its own words, which don't quote it.
+    // A config the plugin refuses is refused with the request, in the
+    // plugin's words, which don't quote it; for a layer as for a disk.
     let mut config = store.s3("t");
     config["endpoint"] = "ftp://elsewhere".into();
-    let refused = exchange(
-        channel,
-        python(
+    let bad = || Some(disk::Store::Plugin(s3_plugin_store(&config)));
+    let status = Client::new(channel.clone())
+        .refused(python(
             "print('ran')",
-            vec![disk(
-                "/mnt/home",
-                &root,
-                Some(disk::Store::Plugin(s3_plugin_store(&config))),
-            )],
-        ),
-    )
-    .await;
-    assert_eq!(refused.result.failure_kind(), FailureKind::SandboxError);
+            vec![disk("/mnt/home", &root, bad())],
+        ))
+        .await;
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert_eq!(
-        refused.result.disks[0].error,
-        "the disk could not be opened: object store: s3: endpoint is not a service URL"
+        status.message(),
+        "disks: disk \"/mnt/home\": store: s3: endpoint is not a service URL"
+    );
+    let mut layered = disk("/mnt/home", &root, store.store("t"));
+    layered.layers = vec![DiskLayer {
+        root: root.clone(),
+        store: Some(disk_layer::Store::Plugin(s3_plugin_store(&config))),
+        cache_key: String::new(),
+    }];
+    let status = Client::new(channel)
+        .refused(python("print('ran')", vec![layered]))
+        .await;
+    assert_eq!(
+        status.message(),
+        "disks: disk \"/mnt/home\": layer 0: store: s3: endpoint is not a service URL"
     );
 
     // A plugin whose policy doesn't allow the store's host never reaches it.

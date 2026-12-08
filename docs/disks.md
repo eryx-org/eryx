@@ -249,16 +249,25 @@ another plugin, not another release of either.
 - **The host decides where it may connect.** A plugin gets no files,
   sockets or environment: only `wasi:http`, whose requests the host sends
   itself, with its own client (no redirects), to the hosts
-  `PluginPolicy::allowed_hosts` names, and with a bound on what a
-  response may hold. A plugin that imports anything else isn't started.
+  `PluginPolicy::allowed_hosts` names and only to the addresses
+  `PluginPolicy::addresses` allows (the server's: public ones, as for a
+  request's network, checked on what each host resolves to and on a host
+  that is an address), and with a bound on what a response may hold. A
+  plugin is given a response's status and body, not the store's headers.
+  A plugin that imports anything else isn't started.
 - **The host bounds it.** Each opened store is one instance, with its
   own memory limit and a timeout per call; one that traps or runs out of
-  time isn't called again. Calls into it run at once: the instance runs on
+  time isn't called again, and the others on the same plugin never
+  notice. A call that computes without yielding is stopped by the engine's
+  tick, which traps the instance once a call in it is past its time. Calls into it run at once: the instance runs on
   a task of its own and the plugin's calls are `async`, so a plugin can
   make a call's requests together, and does.
 - **The config is the plugin's.** The host passes it on unread and logs
   none of it. What a plugin refuses it says in its own words, which must
-  not quote the config: they reach the client.
+  not quote the config: they reach the client, cut to one line of at most
+  512 bytes, as does what it says of an object. The server opens each
+  store as it checks the request, so a config the plugin refuses is
+  `INVALID_ARGUMENT` before the run.
 
 Why a plugin and not a signer the host makes requests for, or
 `object_store`: what a store needs (URLs, signatures, a token, a SAS) is

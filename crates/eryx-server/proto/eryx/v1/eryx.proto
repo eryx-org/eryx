@@ -452,9 +452,9 @@ message PluginStore {
   // "access_token": "...", "endpoint": "..." (optional)}. "azure":
   // {"endpoint": "https://ACCOUNT.blob.core.windows.net", "container":
   // "...", "prefix": "...", "sas_token": "sv=...&sig=..."}. An object's key is the prefix followed by
-  // its hash in lowercase hex. A config the plugin refuses fails the run
-  // before its code starts (FAILURE_KIND_SANDBOX_ERROR, with
-  // DiskResult.error).
+  // its hash in lowercase hex. A config the plugin refuses is
+  // INVALID_ARGUMENT, in the plugin's words (one line); a plugin that fails
+  // as it opens the store is UNAVAILABLE.
   bytes config = 2;
 }
 

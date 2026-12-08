@@ -64,4 +64,4 @@ pub use disk::{Disk, DiskError, DiskOptions, Layer, Outcome, Stats, Trace};
 pub use manifest::Manifest;
 pub use objects::{Access, DirObjects, Hash, MemoryObjects, ObjectError, ObjectRef, ObjectStore};
 #[cfg(feature = "plugin")]
-pub use plugin::{PluginObjects, PluginPolicy, StorePlugin};
+pub use plugin::{AddressFilter, OpenError, PluginObjects, PluginPolicy, StorePlugin};

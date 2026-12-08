@@ -3,7 +3,7 @@
 # gave. A standalone workspace, like eryx-guest-fs: it only builds for
 # wasm. Build them all with `cargo build --target wasm32-wasip3 --release`.
 [workspace]
-members = ["http", "s3", "gcs", "azure"]
+members = ["http", "s3", "gcs", "azure", "misbehaving"]
 resolver = "3"
 
 [workspace.package]

@@ -5,10 +5,15 @@
 //! else stays here: which objects to fetch or store, checking each fetched
 //! object against its hash, the cache, and where the plugin may connect. A
 //! plugin gets an empty WASI context (no files, no sockets, no environment)
-//! and the HTTP its [`PluginPolicy`] allows, through the caller's client.
+//! and the HTTP its [`PluginPolicy`] allows, sent by the host.
+//!
+//! What a plugin says (a refusal, an object's failure) reaches the client
+//! and the server's log, so it is cut to one short line here.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -16,7 +21,7 @@ use futures::stream::FuturesUnordered;
 use http_body_util::BodyExt as _;
 use tokio::sync::{mpsc, oneshot};
 use wasmtime::component::{Accessor, Component, Linker, ResourceAny, ResourceTable};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView};
 
@@ -41,12 +46,28 @@ const TICK: Duration = Duration::from_millis(10);
 /// sockets) and it isn't started.
 const IMPORTS: [&str; 4] = ["wasi:cli/", "wasi:clocks/", "wasi:random/", "wasi:http/"];
 
+/// The most a plugin's message may hold, in bytes: one line of it.
+const MAX_MESSAGE: usize = 512;
+
+/// Which addresses a plugin's requests may go to.
+#[derive(Clone)]
+pub struct AddressFilter(pub Arc<dyn Fn(IpAddr) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for AddressFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AddressFilter")
+    }
+}
+
 /// What a plugin may do.
 #[derive(Debug, Clone)]
 pub struct PluginPolicy {
     /// The hosts a plugin may make requests of: a name (`s3.amazonaws.com`),
     /// or `*.` and a suffix (`*.amazonaws.com`). Empty: any host.
     pub allowed_hosts: Vec<String>,
+    /// The addresses a request may go to, checked on every address a host
+    /// resolves to and on a host that is an address. `None`: any.
+    pub addresses: Option<AddressFilter>,
     /// Most bytes in one response's body.
     pub max_response_bytes: usize,
     /// Most memory one instance may use.
@@ -59,6 +80,7 @@ impl Default for PluginPolicy {
     fn default() -> Self {
         Self {
             allowed_hosts: Vec::new(),
+            addresses: None,
             max_response_bytes: 64 << 20,
             max_memory: 256 << 20,
             call_timeout: Duration::from_secs(120),
@@ -78,6 +100,111 @@ impl PluginPolicy {
                         .is_some_and(|sub| sub.ends_with('.') && sub.len() > 1),
                     None => host.eq_ignore_ascii_case(allowed),
                 })
+    }
+
+    fn allows_address(&self, ip: IpAddr) -> bool {
+        self.addresses.as_ref().is_none_or(|filter| (filter.0)(ip))
+    }
+}
+
+/// When each call into an instance must be done by. A call that waits on
+/// a request is stopped by its timeout; one that computes and never yields
+/// to the runtime is stopped by the engine's tick, which checks this.
+#[derive(Default)]
+struct Deadlines(Mutex<(u64, HashMap<u64, Instant>)>);
+
+impl Deadlines {
+    /// A call starts, with `timeout` to run: its id.
+    fn start(&self, timeout: Duration) -> u64 {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (next, calls) = &mut *guard;
+        *next += 1;
+        calls.insert(*next, Instant::now() + timeout);
+        *next
+    }
+
+    fn end(&self, id: u64) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.1.remove(&id);
+    }
+
+    /// Whether a call has run past its time.
+    fn passed(&self) -> bool {
+        let guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        guard.1.values().any(|deadline| *deadline < now)
+    }
+}
+
+/// Why a plugin's store could not be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    /// The plugin refused the config: the client's to fix.
+    #[error("{0}")]
+    Refused(String),
+    /// The plugin failed: it trapped, or took too long.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// What a plugin said, as it may be passed on: its first line, without
+/// control characters, cut to [`MAX_MESSAGE`] bytes.
+fn words(message: &str) -> String {
+    let line = message.lines().next().unwrap_or_default();
+    let mut out: String = line.chars().filter(|c| !c.is_control()).collect();
+    if out.len() > MAX_MESSAGE {
+        let mut end = MAX_MESSAGE;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push('…');
+    }
+    out
+}
+
+/// What a plugin's failure reads as: that it took too long, or the trap
+/// (not wasmtime's backtrace, whose first line says nothing).
+fn trapped(e: &wasmtime::Error) -> String {
+    match e.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::Interrupt) => "the store plugin took too long".to_string(),
+        Some(trap) => words(&format!("the store plugin trapped: {trap}")),
+        None => words(&format!("the store plugin: {}", e.root_cause())),
+    }
+}
+
+/// What a resolver's refusal of every address a host has reads as, so the
+/// gate can tell it from a failure to connect.
+#[derive(Debug, thiserror::Error)]
+#[error("no address the store plugin may reach")]
+struct AddressRefused;
+
+/// Resolves a plugin's hosts, and keeps only the addresses its policy
+/// allows: reqwest connects to nothing else.
+struct Resolver(Arc<PluginPolicy>);
+
+impl reqwest::dns::Resolve for Resolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = Arc::clone(&self.0);
+        Box::pin(async move {
+            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|address| policy.allows_address(address.ip()))
+                .collect();
+            if addresses.is_empty() {
+                return Err(Box::new(AddressRefused) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -99,20 +226,27 @@ impl std::fmt::Debug for StorePlugin {
 }
 
 impl StorePlugin {
-    /// Compile a plugin from its component's bytes. Its requests go through
-    /// `client`, which should not follow redirects: a redirect would lead
-    /// past [`PluginPolicy::allowed_hosts`].
+    /// Compile a plugin from its component's bytes. Its requests are sent
+    /// with a client made from `client` (timeouts, TLS), which follows no
+    /// redirect and resolves hosts to the addresses the policy allows.
     ///
     /// # Errors
     ///
     /// If the bytes are not a component, it doesn't export
-    /// `eryx:object-store/objects`, or it imports anything but `wasi:cli`,
-    /// `wasi:clocks`, `wasi:random` and `wasi:http`.
+    /// `eryx:object-store/objects`, it imports anything but `wasi:cli`,
+    /// `wasi:clocks`, `wasi:random` and `wasi:http`, or the client can't be
+    /// made.
     pub fn new(
         component: &[u8],
-        client: reqwest::Client,
+        client: reqwest::ClientBuilder,
         policy: PluginPolicy,
     ) -> wasmtime::Result<Self> {
+        let policy = Arc::new(policy);
+        let client = client
+            // A redirect would lead past the policy's hosts.
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(Resolver(Arc::clone(&policy))))
+            .build()?;
         let mut config = Config::new();
         config.wasm_component_model_async(true);
         config.epoch_interruption(true);
@@ -142,7 +276,7 @@ impl StorePlugin {
             engine,
             pre,
             client,
-            policy: Arc::new(policy),
+            policy,
         })
     }
 
@@ -151,9 +285,9 @@ impl StorePlugin {
     ///
     /// # Errors
     ///
-    /// If the plugin doesn't start, or refuses `config` (its words).
-    pub async fn open(&self, config: Vec<u8>) -> Result<PluginObjects, ObjectError> {
-        let failed = |e: wasmtime::Error| ObjectError::Failed(format!("the store plugin: {e}"));
+    /// If the plugin refuses `config` (in its words, cut short), or fails.
+    pub async fn open(&self, config: Vec<u8>) -> Result<PluginObjects, OpenError> {
+        let failed = |e: wasmtime::Error| OpenError::Failed(trapped(&e));
         let state = State {
             table: ResourceTable::new(),
             wasi: WasiCtx::builder().build(),
@@ -168,14 +302,23 @@ impl StorePlugin {
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
+        let deadlines = Arc::new(Deadlines::default());
+        let watched = Arc::clone(&deadlines);
         store.set_epoch_deadline(1);
-        store.epoch_deadline_async_yield_and_update(1);
+        store.epoch_deadline_callback(move |_| {
+            Ok(if watched.passed() {
+                UpdateDeadline::Interrupt
+            } else {
+                UpdateDeadline::Yield(1)
+            })
+        });
         let world = self
             .pre
             .instantiate_async(&mut store)
             .await
             .map_err(failed)?;
         let timeout = self.policy.call_timeout;
+        let id = deadlines.start(timeout);
         let opening = tokio::time::timeout(
             timeout,
             world
@@ -184,14 +327,15 @@ impl StorePlugin {
                 .call_open(&mut store, &config),
         )
         .await;
+        deadlines.end(id);
         let resource = match opening {
             Ok(Ok(Ok(resource))) => resource,
-            Ok(Ok(Err(refusal))) => return Err(ObjectError::Failed(refusal)),
+            Ok(Ok(Err(refusal))) => return Err(OpenError::Refused(words(&refusal))),
             Ok(Err(e)) => return Err(failed(e)),
-            Err(_) => return Err(ObjectError::Failed("the store plugin took too long".into())),
+            Err(_) => return Err(OpenError::Failed("the store plugin took too long".into())),
         };
         let (jobs, queue) = mpsc::channel(64);
-        tokio::spawn(drive(store, world, resource, queue, timeout));
+        tokio::spawn(drive(store, world, resource, queue, timeout, deadlines));
         Ok(PluginObjects { jobs })
     }
 }
@@ -244,7 +388,9 @@ impl WasiHttpHooks for Gate {
         let (client, policy) = (self.client.clone(), Arc::clone(&self.policy));
         Box::new(async move {
             let host = request.uri().host().unwrap_or_default();
-            if !policy.allows(host) {
+            // A host that is an address isn't resolved: check it here.
+            let address = host.trim_start_matches('[').trim_end_matches(']').parse();
+            if !policy.allows(host) || address.is_ok_and(|ip| !policy.allows_address(ip)) {
                 return Err(HttpError::HttpRequestDenied);
             }
             let (parts, body) = request.into_parts();
@@ -259,7 +405,9 @@ impl WasiHttpHooks for Gate {
                 }
             }
             let response = outgoing.send().await.map_err(|e| {
-                if e.is_timeout() {
+                if refused_address(&e) {
+                    HttpError::HttpRequestDenied
+                } else if e.is_timeout() {
                     HttpError::ConnectionTimeout
                 } else if e.is_connect() {
                     HttpError::ConnectionRefused
@@ -267,10 +415,10 @@ impl WasiHttpHooks for Gate {
                     HttpError::HttpProtocolError
                 }
             })?;
-            let mut answer = http::Response::builder().status(response.status());
-            for (name, value) in response.headers() {
-                answer = answer.header(name, value);
-            }
+            // The status and the body: what a plugin needs of an answer.
+            // Not the store's headers, which a store a client named can
+            // fill with anything.
+            let answer = http::Response::builder().status(response.status());
             let max = policy.max_response_bytes;
             let mut seen = 0usize;
             let frames = response.bytes_stream().map(move |chunk| {
@@ -288,6 +436,18 @@ impl WasiHttpHooks for Gate {
             Ok((answer, Box::new(async { Ok(()) }) as Sent))
         })
     }
+}
+
+/// Whether reqwest failed because the resolver refused every address.
+fn refused_address(e: &reqwest::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(error) = source {
+        if error.is::<AddressRefused>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 /// A store a plugin serves: the plugin's instance, which runs on a task of
@@ -318,7 +478,7 @@ fn stopped() -> ObjectError {
 fn object_error(e: wit::Error) -> ObjectError {
     match e {
         wit::Error::NotFound => ObjectError::NotFound,
-        wit::Error::Failed(message) => ObjectError::Failed(message),
+        wit::Error::Failed(message) => ObjectError::Failed(words(&message)),
     }
 }
 
@@ -391,6 +551,7 @@ async fn drive(
     resource: ResourceAny,
     mut queue: mpsc::Receiver<Job>,
     timeout: Duration,
+    deadlines: Arc<Deadlines>,
 ) {
     let ran = store
         .run_concurrent(async |accessor| {
@@ -398,7 +559,7 @@ async fn drive(
             loop {
                 tokio::select! {
                     job = queue.recv() => match job {
-                        Some(job) => running.push(call(accessor, &world, resource, job, timeout)),
+                        Some(job) => running.push(call(accessor, &world, resource, job, timeout, &deadlines)),
                         None => break,
                     },
                     Some(ok) = running.next(), if !running.is_empty() => {
@@ -422,6 +583,21 @@ async fn drive(
 
 /// Make one call; whether the plugin can still be called.
 async fn call(
+    accessor: &Accessor<State>,
+    world: &bindings::StorePlugin,
+    resource: ResourceAny,
+    job: Job,
+    timeout: Duration,
+    deadlines: &Deadlines,
+) -> bool {
+    let id = deadlines.start(timeout);
+    let ok = call_once(accessor, world, resource, job, timeout).await;
+    deadlines.end(id);
+    ok
+}
+
+/// One call, as [`call`] makes it.
+async fn call_once(
     accessor: &Accessor<State>,
     world: &bindings::StorePlugin,
     resource: ResourceAny,
@@ -502,5 +678,14 @@ mod tests {
         assert!(!policy.allows("evilamazonaws.com"));
         assert!(!policy.allows("169.254.169.254"));
         assert!(PluginPolicy::default().allows("anything"));
+    }
+
+    #[test]
+    fn a_plugins_words_are_one_short_line() {
+        assert_eq!(words("refused\nsecret: hunter2"), "refused");
+        assert_eq!(words("a\x1b[31mb\tc"), "a[31mbc");
+        let long = words(&"é".repeat(1000));
+        assert!(long.len() <= MAX_MESSAGE + '…'.len_utf8() && long.ends_with('…'));
+        assert_eq!(words(""), "");
     }
 }

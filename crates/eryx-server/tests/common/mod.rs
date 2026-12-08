@@ -99,11 +99,11 @@ pub const STORE_PLUGINS: [&str; 3] = ["s3", "gcs", "azure"];
 
 /// What serves disks, with every store plugin under `policy`.
 pub fn disks_service_with_policy(policy: eryx_disk::PluginPolicy) -> DiskService {
-    let disks = DiskService::new(fs()).unwrap();
+    let disks = DiskService::new(fs());
     STORE_PLUGINS.iter().fold(disks, |disks, &kind| {
         let plugin = eryx_disk::StorePlugin::new(
             store_plugin_component(kind),
-            disks.client().clone(),
+            eryx_server::disks::plugin_client(),
             policy.clone(),
         )
         .unwrap();

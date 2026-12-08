@@ -162,7 +162,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
   && cargo build --release --locked --target wasm32-unknown-unknown \
   --manifest-path crates/eryx-guest-fs/Cargo.toml --target-dir target/disk-fs \
   && cargo build --release --locked --target wasm32-wasip3 \
-  --manifest-path crates/eryx-store-plugins/Cargo.toml --workspace \
+  --manifest-path crates/eryx-store-plugins/Cargo.toml \
+  -p eryx-store-s3 -p eryx-store-gcs -p eryx-store-azure \
   --target-dir target/store-plugins \
   && mkdir -p /usr/local/lib/eryx/store-plugins \
   && for kind in s3 gcs azure; do \
@@ -200,10 +201,14 @@ COPY --from=builder /usr/local/bin/eryx-server /usr/local/bin/eryx-server
 COPY --from=builder /usr/local/bin/eryx-precompile /usr/local/bin/eryx-precompile
 # Store plugins for ExecuteRequest.disks: S3, Cloud Storage and Azure Blob
 # Storage as store kinds "s3", "gcs" and "azure". Set
-# ERYX_DISK_STORE_PLUGIN (KIND=PATH, comma-separated) to add or replace them,
-# and --disk-store-plugin-hosts to keep one to its service's hosts.
+# ERYX_DISK_STORE_PLUGIN (KIND=PATH, comma-separated) to add or replace them.
+# Each is kept to its cloud's hosts: set ERYX_DISK_STORE_PLUGIN_HOSTS
+# (KIND=HOSTS, semicolon-separated) for another store, such as one that
+# speaks S3's protocol, and ERYX_DISK_STORE_PLUGIN_NETWORKS for one at an
+# address that isn't public.
 COPY --from=builder /usr/local/lib/eryx/store-plugins /usr/local/lib/eryx/store-plugins
-ENV ERYX_DISK_STORE_PLUGIN="s3=/usr/local/lib/eryx/store-plugins/s3.wasm,gcs=/usr/local/lib/eryx/store-plugins/gcs.wasm,azure=/usr/local/lib/eryx/store-plugins/azure.wasm"
+ENV ERYX_DISK_STORE_PLUGIN="s3=/usr/local/lib/eryx/store-plugins/s3.wasm,gcs=/usr/local/lib/eryx/store-plugins/gcs.wasm,azure=/usr/local/lib/eryx/store-plugins/azure.wasm" \
+  ERYX_DISK_STORE_PLUGIN_HOSTS="s3=*.amazonaws.com;gcs=storage.googleapis.com;azure=*.blob.core.windows.net"
 
 ENV ERYX_LISTEN_ADDR="[::]:50051"
 

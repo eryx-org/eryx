@@ -1,51 +1,61 @@
-//! `StorePlugin` with the S3 plugin (crates/eryx-store-plugins/s3), against a store
-//! that speaks enough of S3 for a disk.
+//! `StorePlugin` with the S3 plugin (crates/eryx-store-plugins/s3), against a
+//! store that speaks enough of S3 for a disk, and with the misbehaving one,
+//! against the host's limits.
 //!
-//! Needs the plugin built first:
-//!
-//! ```text
-//! (cd crates/eryx-store-plugins && cargo build --target wasm32-wasip3 --release)
-//! cargo test -p eryx-disk --features plugin --test plugin
-//! ```
-//!
-//! or `ERYX_STORE_S3_WASM` naming one built elsewhere.
+//! The plugins are built on first use, which needs `rustup target add
+//! wasm32-wasip3`, unless `ERYX_STORE_PLUGINS` names a directory of ones
+//! built elsewhere.
 
 #![cfg(feature = "plugin")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use eryx_disk::{
-    Device, Disk, DiskOptions, Geometry, Hash, ObjectError, ObjectStore, PluginPolicy, StorePlugin,
+    AddressFilter, Device, Disk, DiskOptions, Geometry, Hash, ObjectError, ObjectStore, OpenError,
+    PluginPolicy, StorePlugin,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn component() -> Vec<u8> {
-    let path = std::env::var("ERYX_STORE_S3_WASM").unwrap_or_else(|_| {
-        concat!(
+/// The plugin `name` (`s3`, `misbehaving`) of crates/eryx-store-plugins:
+/// from `ERYX_STORE_PLUGINS` if it is set, or built once per process.
+fn component(name: &str) -> Vec<u8> {
+    static BUILT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let dir = BUILT.get_or_init(|| {
+        if let Ok(dir) = std::env::var("ERYX_STORE_PLUGINS") {
+            return dir.into();
+        }
+        let target = "wasm32-wasip3";
+        let manifest = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../eryx-store-plugins/target/wasm32-wasip3/release/eryx_store_s3.wasm"
-        )
-        .to_string()
+            "/../eryx-store-plugins/Cargo.toml"
+        );
+        let target_dir =
+            std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("eryx-store-plugins");
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(["build", "--quiet", "--release", "--locked", "--workspace"])
+            .args(["--target", target, "--manifest-path", manifest])
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .status()
+            .expect("running cargo");
+        assert!(
+            status.success(),
+            "building the store plugins failed; is the {target} target installed?"
+        );
+        target_dir.join(target).join("release")
     });
-    std::fs::read(&path).unwrap_or_else(|e| {
-        panic!(
-            "{path}: {e}: build it with `cargo build --target wasm32-wasip3 --release` \
-             in crates/eryx-store-plugins"
-        )
-    })
+    let path = dir.join(format!("eryx_store_{name}.wasm"));
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-fn client() -> reqwest::Client {
+fn client() -> reqwest::ClientBuilder {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap()
 }
 
 /// What the test store saw and holds.
@@ -165,7 +175,7 @@ fn object(seed: u8, len: usize) -> (Hash, Bytes) {
 }
 
 async fn plugin(policy: PluginPolicy) -> (StorePlugin, Arc<Server>, String) {
-    let plugin = StorePlugin::new(&component(), client(), policy).unwrap();
+    let plugin = StorePlugin::new(&component("s3"), client(), policy).unwrap();
     let server = Arc::new(Server::default());
     let endpoint = serve(server.clone()).await;
     (plugin, server, endpoint)
@@ -276,8 +286,100 @@ async fn a_bad_config_is_refused_without_quoting_it() {
         .open(config("ftp://example.com", "t/"))
         .await
         .unwrap_err();
+    assert!(matches!(error, OpenError::Refused(_)), "{error:?}");
+    assert_eq!(error.to_string(), "s3: endpoint is not a service URL");
+}
+
+/// No loopback, private or link-local address, as a server's policy says:
+/// not as an address in the URL, nor as what a name resolves to.
+#[tokio::test]
+async fn an_address_the_policy_does_not_allow_is_not_reached() {
+    let policy = PluginPolicy {
+        addresses: Some(AddressFilter(Arc::new(|ip: IpAddr| !ip.is_loopback()))),
+        ..PluginPolicy::default()
+    };
+    let (plugin, server, endpoint) = plugin(policy).await;
+    let by_name = endpoint.replace("127.0.0.1", "localhost");
+    for endpoint in [endpoint, by_name] {
+        let objects = plugin.open(config(&endpoint, "t/")).await.unwrap();
+        let (hash, data) = object(1, 10);
+        let error = objects.put(&hash, data).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "object store: PUT: the host refused the request",
+            "{endpoint}"
+        );
+    }
+    assert!(server.seen.lock().unwrap().is_empty());
+}
+
+/// The misbehaving plugin, with tight limits.
+fn misbehaving() -> StorePlugin {
+    let policy = PluginPolicy {
+        max_memory: 32 << 20,
+        call_timeout: Duration::from_millis(500),
+        ..PluginPolicy::default()
+    };
+    StorePlugin::new(&component("misbehaving"), client(), policy).unwrap()
+}
+
+#[tokio::test]
+async fn a_plugin_that_fails_to_open_is_stopped() {
+    let plugin = misbehaving();
+    let open = async |mode: &str| plugin.open(mode.as_bytes().to_vec()).await.unwrap_err();
+
+    // Its refusal, cut to a line.
+    let refused = open("refuse-long").await;
+    assert!(matches!(&refused, OpenError::Refused(words) if words == "refused"));
+    let started = Instant::now();
     assert_eq!(
-        error.to_string(),
-        "object store: s3: endpoint is not a service URL"
+        open("open-loop").await.to_string(),
+        "the store plugin took too long"
     );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let trapped = open("open-trap").await;
+    assert!(matches!(trapped, OpenError::Failed(_)), "{trapped:?}");
+    let trapped = trapped.to_string();
+    assert!(
+        trapped.starts_with("the store plugin trapped: ")
+            && trapped.len() <= 520
+            && !trapped.contains('\n')
+    );
+}
+
+#[tokio::test]
+async fn a_plugin_that_misbehaves_fails_only_its_store() {
+    let plugin = misbehaving();
+    let (hash, data) = object(1, 10);
+    let fine = plugin.open(b"hold".to_vec()).await.unwrap();
+    fine.put(&hash, data.clone()).await.unwrap();
+
+    for mode in ["loop", "grow", "trap"] {
+        let store = plugin.open(mode.as_bytes().to_vec()).await.unwrap();
+        let started = Instant::now();
+        let error = store.get(&hash).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "object store: the store plugin stopped",
+            "{mode}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "{mode}");
+        // And it isn't called again.
+        assert!(store.put(&hash, data.clone()).await.is_err(), "{mode}");
+    }
+
+    // What it says of an object is cut to a line; an answer for the wrong
+    // number of objects is no answer.
+    let long = plugin.open(b"long-error".to_vec()).await.unwrap();
+    assert_eq!(
+        long.get(&hash).await.unwrap_err().to_string(),
+        "object store: it failed"
+    );
+    let short = plugin.open(b"short".to_vec()).await.unwrap();
+    assert_eq!(
+        short.get(&hash).await.unwrap_err().to_string(),
+        "object store: the store plugin answered for the wrong number of objects"
+    );
+    // The other store, on the same plugin, never noticed.
+    assert_eq!(fine.get(&hash).await.unwrap(), data);
 }

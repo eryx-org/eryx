@@ -33,7 +33,7 @@ use eryx::VolumeMount;
 use eryx::vfs::VfsError;
 use eryx_disk::{
     Cache, Device as _, DirObjects, DiskError, DiskOptions, Geometry, Hash, Layer, ObjectStore,
-    Outcome, StorePlugin,
+    OpenError, Outcome, StorePlugin,
 };
 use eryx_vfs::{GuestFs, GuestFsMount, GuestFsOptions, GuestFsUsage};
 use tokio::sync::Mutex;
@@ -120,7 +120,6 @@ impl Default for DiskLimits {
 #[derive(Debug)]
 pub struct DiskService {
     fs: GuestFs,
-    client: reqwest::Client,
     cache: Option<Cache>,
     store_dir: Option<PathBuf>,
     /// The store plugins, by kind, with the kind as a metrics label.
@@ -134,31 +133,15 @@ impl DiskService {
     ///
     /// A guest that asks for more than a disk and the time was refused
     /// already, when it was compiled ([`GuestFs::new`]).
-    ///
-    /// # Errors
-    ///
-    /// If the HTTP client the stores are reached with can't be made.
-    pub fn new(fs: GuestFs) -> Result<Self, String> {
-        // reqwest is built without a TLS provider and makes no client until
-        // the process has one.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let client = reqwest::Client::builder()
-            // A signature is for one host: a redirect leads to a request
-            // that isn't signed, and maybe somewhere the objects shouldn't
-            // go.
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| format!("the disks' HTTP client: {e}"))?;
-        Ok(Self {
+    #[must_use]
+    pub fn new(fs: GuestFs) -> Self {
+        Self {
             fs,
-            client,
             cache: None,
             store_dir: None,
             plugins: HashMap::new(),
             limits: DiskLimits::default(),
-        })
+        }
     }
 
     /// Set the limits on each request's disks.
@@ -194,18 +177,23 @@ impl DiskService {
         self
     }
 
-    /// The HTTP client stores are reached with: give it to a
-    /// [`StorePlugin`] too.
-    #[must_use]
-    pub fn client(&self) -> &reqwest::Client {
-        &self.client
-    }
-
     /// The limits on each request's disks.
     #[must_use]
     pub fn limits(&self) -> &DiskLimits {
         &self.limits
     }
+}
+
+/// The HTTP client a store plugin's requests are sent with, for
+/// [`StorePlugin::new`] (which adds that it follows no redirect and reaches
+/// only the addresses its policy allows).
+pub fn plugin_client() -> reqwest::ClientBuilder {
+    // reqwest is built without a TLS provider and makes no client until the
+    // process has one.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(REQUEST_TIMEOUT)
 }
 
 /// Where a disk's objects are, or a layer's.
@@ -214,6 +202,8 @@ enum Store {
     Server(String),
     /// Where a plugin reaches, with the request's config for it.
     Plugin(&'static str, StorePlugin, Vec<u8>),
+    /// A plugin's store, opened ([`open_stores`]).
+    Opened(&'static str, Arc<dyn ObjectStore>),
 }
 
 impl Store {
@@ -221,7 +211,7 @@ impl Store {
     fn label(&self) -> &'static str {
         match self {
             Self::Server(_) => "server",
-            Self::Plugin(label, ..) => label,
+            Self::Plugin(label, ..) | Self::Opened(label, _) => label,
         }
     }
 }
@@ -397,6 +387,42 @@ pub fn check(
         });
     }
     Ok(specs)
+}
+
+/// Open the plugins' stores of [`check`]ed disks, so that a config a plugin
+/// refuses is refused with the request, before its code runs. The run uses
+/// the stores opened here.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` with the plugin's words for a config it refuses, and
+/// `UNAVAILABLE` if the plugin fails.
+pub async fn open_stores(specs: &mut [DiskSpec]) -> Result<(), Status> {
+    for spec in specs {
+        let path = spec.path.clone();
+        let layers = spec.layers.iter_mut().enumerate();
+        let stores = std::iter::once((None, &mut spec.store))
+            .chain(layers.map(|(i, layer)| (Some(i), &mut layer.store)));
+        for (layer, store) in stores {
+            let Store::Plugin(label, plugin, config) = store else {
+                continue;
+            };
+            let at = match layer {
+                Some(i) => format!("disks: disk {path:?}: layer {i}: store"),
+                None => format!("disks: disk {path:?}: store"),
+            };
+            match plugin.open(std::mem::take(config)).await {
+                Ok(objects) => *store = Store::Opened(label, Arc::new(objects)),
+                Err(OpenError::Refused(words)) => {
+                    return Err(Status::invalid_argument(format!("{at}: {words}")));
+                }
+                Err(OpenError::Failed(words)) => {
+                    return Err(Status::unavailable(format!("{at}: {words}")));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A request's store that a plugin of the server's reaches.
@@ -611,11 +637,12 @@ impl Disks {
 /// The objects in `store`.
 async fn objects_in(service: &DiskService, store: &Store) -> Result<Arc<dyn ObjectStore>, String> {
     match store {
+        Store::Opened(_, objects) => Ok(Arc::clone(objects)),
         Store::Plugin(_, plugin, config) => Ok(Arc::new(
             plugin
                 .open(config.clone())
                 .await
-                .map_err(|e| e.to_string())?,
+                .map_err(|e| format!("object store: {e}"))?,
         )),
         Store::Server(name) => {
             // `check` refuses a server store on a server without the

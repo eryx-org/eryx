@@ -1318,6 +1318,7 @@ name = "eryx-server"
 version = "0.17.1"
 dependencies = [
  "async-trait",
+ "bytes",
  "clap",
  "dashmap",
  "eryx",

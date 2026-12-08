@@ -278,6 +278,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "eryx-store-misbehaving"
+version = "0.0.0"
+dependencies = [
+ "eryx-store-http",
+]
+
+[[package]]
 name = "eryx-store-s3"
 version = "0.0.0"
 dependencies = [

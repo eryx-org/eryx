@@ -25,6 +25,7 @@ plugin = [
     "dep:wasmtime",
     "dep:wasmtime-wasi",
     "dep:wasmtime-wasi-http",
+    "tokio/net",
 ]
 
 # CI checks eryx's feature powerset with `cargo check-all-features -- -p eryx`,
@@ -47,7 +48,7 @@ hex.workspace = true
 http = { workspace = true, optional = true }
 http-body = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
-# A plugin's requests are sent with the caller's client.
+# A plugin's requests are sent with a client the caller configures.
 reqwest = { workspace = true, optional = true, features = ["stream"] }
 sha2.workspace = true
 thiserror.workspace = true
