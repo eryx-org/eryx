@@ -12,12 +12,13 @@ mod common;
 use std::sync::atomic::Ordering;
 
 use common::{
-    Client, ObjectServer, disk, disks_service, exchange, hex_hash, python, server_layer,
-    server_store, start, start_with, stdout,
+    Client, ObjectServer, disk, disks_service, disks_service_with_policy, exchange, hex_hash,
+    plugin_store, python, s3_plugin_store, server_layer, server_store, start, start_with, stdout,
 };
 use eryx_server::disks::DiskLimits;
 use eryx_server::proto::eryx::v1::{
-    Capability, ExecuteRequest, FailureKind, GetInfoRequest, Language, Mount, S3Store, disk,
+    Capability, DiskLayer, ExecuteRequest, FailureKind, GetInfoRequest, Language, Mount,
+    PluginStore, disk, disk_layer,
 };
 
 /// Files written in one run are there in the next, which opens the root the
@@ -201,24 +202,98 @@ async fn the_shell_works_in_a_disk() {
     assert!(!second.result.disks[0].changed);
 }
 
-/// With S3 credentials the server signs for itself, and the objects are
-/// where the credentials' prefix says.
+/// Through the Cloud Storage and Azure plugins: a disk in Azure made from a
+/// version in Cloud Storage, each request carrying its store's credential.
 #[tokio::test]
-async fn the_server_signs_with_s3_credentials() {
+async fn disks_live_in_cloud_storage_and_azure() {
     let store = ObjectServer::start().await;
     let channel = start().await;
-    let s3 = || {
-        Some(disk::Store::S3(S3Store {
-            endpoint: store.base.clone(),
-            region: "eu-west-1".to_string(),
-            bucket: "disks".to_string(),
-            prefix: "tenant 7/home/".to_string(),
-            access_key_id: "AKIDEXAMPLE".to_string(),
-            secret_access_key: "not-a-real-secret".to_string(),
-            session_token: "a-session-token".to_string(),
-            path_style: true,
-        }))
+    let gcs = || plugin_store("gcs", &store.gcs("base"));
+
+    let first = exchange(
+        channel.clone(),
+        python(
+            "open('/mnt/home/a.txt', 'w').write('kept in gcs')",
+            vec![disk("/mnt/home", &[], Some(disk::Store::Plugin(gcs())))],
+        ),
+    )
+    .await;
+    stdout(&first.result);
+    let base = first.result.disks[0].root.clone();
+    assert!(store.has("base", &base));
+    let seen = store.seen();
+    assert!(!seen.is_empty());
+    for request in &seen {
+        // The token, sent as it came, and nothing in the URL.
+        assert_eq!(
+            request.authorization.as_deref(),
+            Some("Bearer ya29.a-test-token"),
+            "{request:?}"
+        );
+        assert!(request.query.is_empty(), "{request:?}");
+    }
+
+    let on_azure = |root: &[u8]| {
+        let mut on_azure = disk(
+            "/mnt/home",
+            root,
+            Some(disk::Store::Plugin(plugin_store(
+                "azure",
+                &store.azure("tenant 3/home"),
+            ))),
+        );
+        on_azure.layers = vec![DiskLayer {
+            root: base.clone(),
+            store: Some(disk_layer::Store::Plugin(gcs())),
+            cache_key: String::new(),
+        }];
+        on_azure
     };
+    let second = exchange(
+        channel.clone(),
+        python(
+            "print(open('/mnt/home/a.txt').read())\n\
+             open('/mnt/home/b.txt', 'w').write('kept in azure')",
+            vec![on_azure(&base)],
+        ),
+    )
+    .await;
+    assert_eq!(stdout(&second.result), "kept in gcs\n");
+    let root = second.result.disks[0].root.clone();
+    assert!(store.has("tenant 3/home", &root));
+    let to_azure: Vec<_> = store
+        .seen()
+        .into_iter()
+        .filter(|request| request.path.starts_with("/disks/tenant 3/home/"))
+        .collect();
+    assert!(to_azure.iter().any(|request| request.method == "PUT"));
+    for request in &to_azure {
+        // The SAS, as it was sent, and no token.
+        assert_eq!(
+            request.query, "sv=2025-07-05&sr=d&sp=rw&sig=bm90LWEtc2lnbmF0dXJl",
+            "{request:?}"
+        );
+        assert_eq!(request.authorization, None);
+    }
+
+    let third = exchange(
+        channel,
+        python(
+            "print(open('/mnt/home/a.txt').read(), open('/mnt/home/b.txt').read())",
+            vec![on_azure(&root)],
+        ),
+    )
+    .await;
+    assert_eq!(stdout(&third.result), "kept in gcs kept in azure\n");
+}
+
+/// Through the S3 plugin, each request is signed with the credentials the
+/// client sent, and the objects are where the credentials' prefix says.
+#[tokio::test]
+async fn the_s3_plugin_signs_with_the_clients_credentials() {
+    let store = ObjectServer::start().await;
+    let channel = start().await;
+    let s3 = || store.store("tenant 7/home");
 
     let first = exchange(
         channel.clone(),
@@ -260,7 +335,7 @@ async fn the_server_signs_with_s3_credentials() {
 
     // Credentials the store doesn't take: the disk can't be opened, and
     // neither the status' text nor the result quotes a URL or a key.
-    store.state.refuse_s3.store(true, Ordering::Relaxed);
+    store.state.refuse.store(true, Ordering::Relaxed);
     let refused = exchange(
         channel,
         python("print('ran')", vec![disk("/mnt/home", &left.root, s3())]),
@@ -278,6 +353,75 @@ async fn the_server_signs_with_s3_credentials() {
         "the disk could not be opened: object store: GET: HTTP 403"
     );
     assert_eq!(result.disks[0].root, left.root);
+}
+
+/// A store plugin is the operator's: it reaches only the hosts the
+/// operator allows, and a config it refuses fails the run, not the server.
+#[tokio::test]
+async fn a_store_plugin_reaches_only_what_it_is_let() {
+    let store = ObjectServer::start().await;
+    let channel = start().await;
+    let first = exchange(
+        channel.clone(),
+        python(
+            "open('/mnt/home/a.txt', 'w').write('x')",
+            vec![disk("/mnt/home", &[], store.store("t"))],
+        ),
+    )
+    .await;
+    let root = first.result.disks[0].root.clone();
+    assert!(first.result.disks[0].changed);
+
+    // A config the plugin refuses is refused with the request, in the
+    // plugin's words, which don't quote it; for a layer as for a disk.
+    let mut config = store.s3("t");
+    config["endpoint"] = "ftp://elsewhere".into();
+    let bad = || Some(disk::Store::Plugin(s3_plugin_store(&config)));
+    let status = Client::new(channel.clone())
+        .refused(python(
+            "print('ran')",
+            vec![disk("/mnt/home", &root, bad())],
+        ))
+        .await;
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        status.message(),
+        "disks: disk \"/mnt/home\": store: s3: endpoint is not a service URL"
+    );
+    let mut layered = disk("/mnt/home", &root, store.store("t"));
+    layered.layers = vec![DiskLayer {
+        root: root.clone(),
+        store: Some(disk_layer::Store::Plugin(s3_plugin_store(&config))),
+        cache_key: String::new(),
+    }];
+    let status = Client::new(channel)
+        .refused(python("print('ran')", vec![layered]))
+        .await;
+    assert_eq!(
+        status.message(),
+        "disks: disk \"/mnt/home\": layer 0: store: s3: endpoint is not a service URL"
+    );
+
+    // A plugin whose policy doesn't allow the store's host never reaches it.
+    let fenced = start_with(disks_service_with_policy(eryx_disk::PluginPolicy {
+        allowed_hosts: vec!["*.amazonaws.com".to_string()],
+        ..eryx_disk::PluginPolicy::default()
+    }))
+    .await;
+    let before = store.seen().len();
+    let refused = exchange(
+        fenced,
+        python(
+            "print('ran')",
+            vec![disk("/mnt/home", &root, store.store("t"))],
+        ),
+    )
+    .await;
+    assert_eq!(
+        refused.result.disks[0].error,
+        "the disk could not be opened: object store: GET: the host refused the request"
+    );
+    assert_eq!(store.seen().len(), before);
 }
 
 /// A server that keeps disks itself: objects in a directory, named by
@@ -415,14 +559,9 @@ async fn bad_disks_are_refused() {
     };
     // A store a request can name; nothing is fetched from it here.
     let s3 = || {
-        Some(disk::Store::S3(S3Store {
-            endpoint: "https://s3.example.com".into(),
-            region: "r".into(),
-            bucket: "b".into(),
-            access_key_id: "k".into(),
-            secret_access_key: "s".into(),
-            ..S3Store::default()
-        }))
+        Some(disk::Store::Plugin(s3_plugin_store(&serde_json::json!({
+            "endpoint": "https://s3.example.com",
+        }))))
     };
     let ok = |path: &str| disk(path, &[], s3());
     let with = |edit: &dyn Fn(&mut eryx_server::proto::eryx::v1::Disk)| {
@@ -517,31 +656,14 @@ async fn bad_disks_are_refused() {
         ),
         (
             with(&|v| {
-                v.store = Some(disk::Store::S3(S3Store {
-                    endpoint: "https://s3.example.com".into(),
-                    region: "r".into(),
-                    bucket: "b".into(),
-                    access_key_id: "k".into(),
-                    ..S3Store::default()
+                v.store = Some(disk::Store::Plugin(PluginStore {
+                    kind: "ftp".into(),
+                    config: Vec::new(),
                 }));
             }),
             vec![],
-            "disks: disk \"/mnt/v\": s3.secret_access_key is required",
-        ),
-        (
-            with(&|v| {
-                v.store = Some(disk::Store::S3(S3Store {
-                    endpoint: "s3.example.com/bucket".into(),
-                    region: "r".into(),
-                    bucket: "b".into(),
-                    access_key_id: "k".into(),
-                    secret_access_key: "s".into(),
-                    ..S3Store::default()
-                }));
-            }),
-            vec![],
-            "disks: disk \"/mnt/v\": s3.endpoint must be the service's URL, http or https, \
-             without a path",
+            "disks: disk \"/mnt/v\": plugin.kind \"ftp\" isn't a store plugin this server \
+             has (--disk-store-plugin)",
         ),
         (
             with(&|v| v.layers = vec![server_layer(&[1; 32], "base", "")]),

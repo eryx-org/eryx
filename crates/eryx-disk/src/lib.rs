@@ -21,9 +21,11 @@
 //!   changes is stored in the disk's own store.
 //! - [`Cache`] is a local, bounded copy of objects that can be deleted at any
 //!   time.
-//! - [`HttpObjects`] reaches a store over URLs that carry their own
-//!   authorization: ones a [`UrlSigner`] of the caller's hands out, or ones
-//!   [`S3Signer`] signs from credentials the caller sent.
+//! - [`StorePlugin`] reaches a store through a WebAssembly component that
+//!   exports `eryx:object-store/objects` (`wit/object-store.wit`), such as
+//!   those in `crates/eryx-store-plugins`. It only moves bytes: which objects, and whether what
+//!   came back is what was asked for, are decided here. [`DirObjects`] keeps
+//!   them in a directory.
 //!
 //! # Manifest format
 //!
@@ -51,19 +53,15 @@
 mod cache;
 mod device;
 mod disk;
-#[cfg(feature = "http")]
-mod http;
 mod manifest;
 mod objects;
-#[cfg(feature = "http")]
-mod s3;
+#[cfg(feature = "plugin")]
+mod plugin;
 
 pub use cache::Cache;
 pub use device::{Device, DeviceError, Geometry, MemoryDevice};
 pub use disk::{Disk, DiskError, DiskOptions, Layer, Outcome, Stats, Trace};
-#[cfg(feature = "http")]
-pub use http::{HttpObjects, SignedRequest, UrlSigner};
 pub use manifest::Manifest;
 pub use objects::{Access, DirObjects, Hash, MemoryObjects, ObjectError, ObjectRef, ObjectStore};
-#[cfg(feature = "http")]
-pub use s3::{S3Config, S3Signer};
+#[cfg(feature = "plugin")]
+pub use plugin::{AddressFilter, OpenError, PluginObjects, PluginPolicy, StorePlugin};

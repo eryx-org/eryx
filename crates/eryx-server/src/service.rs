@@ -771,12 +771,13 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             &self.limits.mount_roots,
         )
         .map_err(|e| Status::invalid_argument(format!("mounts: {e}")))?;
-        let disk_specs = crate::disks::check(
+        let mut disk_specs = crate::disks::check(
             &execute_req.disks,
             &mount_defs,
             &self.limits.mount_roots,
             self.disks.as_deref(),
         )?;
+        crate::disks::open_stores(&mut disk_specs).await?;
         let result_variable = execute_req.result_variable;
         let callback_namespace = execute_req.callback_namespace;
         let scrub_result = execute_req.scrub_result;

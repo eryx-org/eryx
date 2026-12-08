@@ -372,6 +372,47 @@ struct Args {
     #[arg(long, env = "ERYX_DISK_STORE_DIR", value_name = "DIR")]
     disk_store_dir: Option<PathBuf>,
 
+    /// A store plugin, as KIND=PATH: a component that exports
+    /// `eryx:object-store/objects` (crates/eryx-disk/wit/object-store.wit),
+    /// such as those in crates/eryx-store-plugins. Requests keep disks in
+    /// its store with `Disk.plugin.kind` KIND. Repeat for more kinds (in the
+    /// environment, separate them with commas). The server image has them
+    /// as `s3`, `gcs` and `azure`.
+    #[arg(
+        long,
+        env = "ERYX_DISK_STORE_PLUGIN",
+        value_name = "KIND=PATH",
+        value_delimiter = ','
+    )]
+    disk_store_plugin: Vec<String>,
+
+    /// The hosts a store plugin may make requests of, as
+    /// KIND=HOST[,HOST...]: a name, or `*.` and a suffix
+    /// (`s3=*.amazonaws.com`). Without it, a plugin may reach any host
+    /// with a public address. Repeat for more kinds (in the environment,
+    /// separate them with semicolons). The server image sets one for each
+    /// of its kinds, for its cloud's service: set your own for another
+    /// store, such as one that speaks S3's protocol.
+    #[arg(
+        long,
+        env = "ERYX_DISK_STORE_PLUGIN_HOSTS",
+        value_name = "KIND=HOSTS",
+        value_delimiter = ';'
+    )]
+    disk_store_plugin_hosts: Vec<String>,
+
+    /// Networks a store plugin may reach although they aren't public
+    /// (CIDRs, comma-separated), such as a store on a private network. A
+    /// plugin's requests go only to public addresses otherwise, as a
+    /// request's network does by default, whatever its host resolves to.
+    #[arg(
+        long,
+        env = "ERYX_DISK_STORE_PLUGIN_NETWORKS",
+        value_name = "CIDRS",
+        value_delimiter = ','
+    )]
+    disk_store_plugin_networks: Vec<String>,
+
     /// Let requests set `network_config.allow_plaintext_secrets`, which sends
     /// real secret values over unencrypted connections. Without it, such
     /// requests are rejected and secrets are only substituted over TLS.
@@ -1173,7 +1214,7 @@ async fn disk_service(args: &Args) -> Result<Option<DiskService>, Box<dyn std::e
         stage_bytes: args.disk_stage_bytes,
         timeout: Duration::from_millis(args.disk_timeout_ms),
     };
-    let mut disks = DiskService::new(fs)?;
+    let mut disks = DiskService::new(fs);
     if let Some(dir) = &args.disk_cache_dir {
         let cache = eryx_disk::Cache::new(dir, args.disk_cache_bytes)
             .map_err(|e| format!("--disk-cache-dir: failed to open {}: {e}", dir.display()))?;
@@ -1183,6 +1224,49 @@ async fn disk_service(args: &Args) -> Result<Option<DiskService>, Box<dyn std::e
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("--disk-store-dir: failed to create {}: {e}", dir.display()))?;
         disks = disks.with_store_dir(dir);
+    }
+    let mut hosts: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
+    for flag in &args.disk_store_plugin_hosts {
+        let (kind, list) = flag
+            .split_once('=')
+            .ok_or_else(|| format!("--disk-store-plugin-hosts {flag:?}: not KIND=HOSTS"))?;
+        hosts.insert(kind, list.split(',').map(str::to_string).collect());
+    }
+    let networks = args
+        .disk_store_plugin_networks
+        .iter()
+        .map(|cidr| {
+            cidr.parse::<eryx::IpNet>()
+                .map_err(|e| format!("--disk-store-plugin-networks: invalid CIDR {cidr:?}: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let reachable = eryx::NetConfig::default().with_allowed_networks(networks);
+    let addresses =
+        eryx_disk::AddressFilter(std::sync::Arc::new(move |ip| reachable.allows_address(ip)));
+    for flag in &args.disk_store_plugin {
+        let (kind, path) = flag
+            .split_once('=')
+            .ok_or_else(|| format!("--disk-store-plugin {flag:?}: not KIND=PATH"))?;
+        let component = std::fs::read(path)
+            .map_err(|e| format!("--disk-store-plugin: failed to read {path}: {e}"))?;
+        let policy = eryx_disk::PluginPolicy {
+            allowed_hosts: hosts.remove(kind).unwrap_or_default(),
+            addresses: Some(addresses.clone()),
+            max_response_bytes: eryx_server::disks::MAX_OBJECT_BYTES,
+            ..eryx_disk::PluginPolicy::default()
+        };
+        let plugin = tokio::task::spawn_blocking(move || {
+            eryx_disk::StorePlugin::new(&component, eryx_server::disks::plugin_client(), policy)
+        })
+        .await?
+        .map_err(|e| format!("--disk-store-plugin {kind}: can't be used: {e:#}"))?;
+        tracing::info!(kind, path, "store plugin");
+        disks = disks.with_store_plugin(kind, plugin);
+    }
+    if let Some(kind) = hosts.keys().next() {
+        return Err(
+            format!("--disk-store-plugin-hosts {kind}: no such --disk-store-plugin").into(),
+        );
     }
     tracing::info!(
         ?limits,
@@ -1616,6 +1700,22 @@ mod tests {
             (256 << 20, 1 << 20)
         );
         assert_eq!((args.disk_timeout_ms, args.disk_cache_bytes), (1000, 4096));
+        // A kind's hosts are comma-separated, kinds semicolon-separated, as
+        // the image's ERYX_DISK_STORE_PLUGIN_HOSTS has them.
+        let plugins = parse(&[
+            "--disk-store-plugin-hosts",
+            "s3=*.amazonaws.com,minio;gcs=storage.googleapis.com",
+            "--disk-store-plugin-networks",
+            "10.1.0.0/16,fd00::/8",
+        ]);
+        assert_eq!(
+            plugins.disk_store_plugin_hosts,
+            ["s3=*.amazonaws.com,minio", "gcs=storage.googleapis.com"]
+        );
+        assert_eq!(
+            plugins.disk_store_plugin_networks,
+            ["10.1.0.0/16", "fd00::/8"]
+        );
 
         // A server whose build found the disk filesystem serves disks
         // with it; the rest is for one that didn't.

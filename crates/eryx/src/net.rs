@@ -889,6 +889,21 @@ impl NetConfig {
         &self.allowed_networks
     }
 
+    /// Whether `ip` is an address this config lets a connection reach: not
+    /// in `blocked_networks`, or in `allowed_networks`. An address matches
+    /// a network in its own form or as the IPv4 address it stands for, so
+    /// `::ffff:10.0.0.1` is in `10.0.0.0/8`. Host patterns
+    /// (`internal_hosts`) aren't considered: this is the address alone.
+    #[must_use]
+    pub fn allows_address(&self, ip: IpAddr) -> bool {
+        let embedded = embedded_ipv4(ip);
+        let matches = |nets: &[IpNet]| {
+            nets.iter()
+                .any(|n| n.contains(&ip) || embedded.is_some_and(|v4| n.contains(&v4)))
+        };
+        !matches(&self.blocked_networks) || matches(&self.allowed_networks)
+    }
+
     /// Host patterns allowed to resolve into `blocked_networks`.
     ///
     /// For trusted names that are routed internally on purpose (e.g. a

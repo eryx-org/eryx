@@ -44,8 +44,14 @@ crates/
 ├── eryx-precompile/       # CLI tool for AOT compilation
 ├── eryx-vfs/              # Virtual filesystem for WASM
 ├── eryx-disk/             # Disks: numbered opaque chunks in an object
-│                          # store (S3, a directory). Host side only, and
-│                          # never reads what a sandbox wrote. docs/disks.md
+│                          # store (a store plugin, a directory). Host side
+│                          # only, and never reads what a sandbox wrote.
+│                          # docs/disks.md
+├── eryx-store-plugins/    # The store plugins (s3, gcs, azure, and http,
+│                          # what they share): wasm32-wasip3 components
+│                          # exporting eryx-disk's wit/object-store.wit.
+│                          # Their own workspace, like the fs guest; CI
+│                          # lints them in the `store-plugin-lint` job
 ├── eryx-diskfs/           # The filesystem kept on a disk: paths, inodes,
 │                          # layout. Plain Rust, tested natively. Its version
 │                          # is its own (0.0.0), not the workspace's: the

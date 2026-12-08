@@ -92,6 +92,11 @@ ARTIFACTS = {
     "disk-fs": [
         "-m", "crates/eryx-guest-fs/Cargo.toml", "--target", "wasm32-unknown-unknown",
     ],
+    # The store plugins (S3, Cloud Storage, Azure), which the server image
+    # ships beside the server.
+    "store-plugins": [
+        "-m", "crates/eryx-store-plugins/Cargo.toml", "--workspace", "--target", "wasm32-wasip3",
+    ],
     # Built by eryx-build from upstream source: see CLIS.
     "coreutils": None,
 }
@@ -129,6 +134,7 @@ STD = {
     "runtime-shell": (STABLE, ["wasm32-wasip3", "wasm32-wasip2"]),
     "eryx-bundler": (STABLE, ["wasm32-wasip2"]),
     "disk-fs": (STABLE, ["wasm32-unknown-unknown"]),
+    "store-plugins": (STABLE, ["wasm32-wasip3"]),
     # eryx-build's Rust lane.
     "coreutils": (STABLE, ["wasm32-wasip2"]),
 }

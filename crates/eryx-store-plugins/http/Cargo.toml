@@ -1,0 +1,16 @@
+[package]
+name = "eryx-store-http"
+description = "What eryx's store plugins share: the objects interface, and GETs and PUTs over the host's wasi:http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+wasip3.workspace = true
+wit-bindgen.workspace = true

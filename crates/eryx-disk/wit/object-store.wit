@@ -1,0 +1,38 @@
+package eryx:object-store@0.1.0;
+
+/// Where a disk's objects are kept: bytes under the SHA-256 of their bytes.
+///
+/// The host decides which objects to fetch and store, checks every fetched
+/// object against its hash, and caches them. A plugin only moves bytes to and
+/// from its store, over the `wasi:http` the host gives it.
+interface objects {
+  /// The SHA-256 of an object's bytes, which is also its name: 32 bytes.
+  type hash = list<u8>;
+
+  variant error {
+    /// The store has no object of that hash.
+    not-found,
+    /// The store failed. The host logs this and doesn't pass it on: it may
+    /// quote what the plugin was configured with.
+    failed(string),
+  }
+
+  /// One store, opened with the config a request gave for it.
+  resource store {
+    /// Open a store. `config` is the request's, in whatever form this kind
+    /// of store wants. The refusal goes back to the client, so it must not
+    /// quote `config`.
+    open: static func(config: list<u8>) -> result<store, string>;
+
+    /// Fetch each object, in the same order.
+    get-many: async func(hashes: list<hash>) -> list<result<list<u8>, error>>;
+
+    /// Store each object, in the same order. An object never changes once
+    /// stored, so storing one that is already there succeeds.
+    put-many: async func(objects: list<tuple<hash, list<u8>>>) -> list<result<_, error>>;
+  }
+}
+
+world store-plugin {
+  export objects;
+}

@@ -23,7 +23,7 @@ eryx = { workspace = true, features = ["embedded", "environment", "unstable-vfs"
 # Disks (ExecuteRequest.disks): the filesystem guest a disk's descriptors
 # are routed to, and the chunks it keeps, in S3 or on the server's disk.
 eryx-vfs.workspace = true
-eryx-disk = { workspace = true, features = ["http"] }
+eryx-disk = { workspace = true, features = ["plugin"] }
 hex.workspace = true
 hmac.workspace = true
 metrics.workspace = true

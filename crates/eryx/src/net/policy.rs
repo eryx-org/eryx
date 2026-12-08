@@ -40,10 +40,9 @@ use super::credential::Credential;
 use super::egress::{self, Egress, Forward};
 use super::response::{self, CARRY_GRACE, CLOSED, RequestKind, SentRequest, UNSOLICITED};
 use super::{
-    Body, IpNet, MAX_HEADER_LEN, NetConfig, TcpError, TlsError, embedded_ipv4, find_header_end,
-    host_matches_pattern, is_absolute_form, is_http2, read_buf_len, request_authorities,
-    request_body, request_line, request_matches_rules, request_start, same_host, strip_port,
-    switches_protocols,
+    Body, MAX_HEADER_LEN, NetConfig, TcpError, TlsError, find_header_end, host_matches_pattern,
+    is_absolute_form, is_http2, read_buf_len, request_authorities, request_body, request_line,
+    request_matches_rules, request_start, same_host, strip_port, switches_protocols,
 };
 use crate::secrets::SecretConfig;
 
@@ -245,12 +244,7 @@ impl NetPolicy {
     /// address it stands for, so `::ffff:10.0.0.0/104` and `10.0.0.0/8` both
     /// match `::ffff:10.0.0.1`.
     pub(super) fn is_ip_allowed(&self, ip: IpAddr) -> bool {
-        let embedded = embedded_ipv4(ip);
-        let matches = |nets: &[IpNet]| {
-            nets.iter()
-                .any(|n| n.contains(&ip) || embedded.is_some_and(|v4| n.contains(&v4)))
-        };
-        !matches(&self.config.blocked_networks) || matches(&self.config.allowed_networks)
+        self.config.allows_address(ip)
     }
 
     /// Whether `host` may connect to `ip` on `port`: an internal host may

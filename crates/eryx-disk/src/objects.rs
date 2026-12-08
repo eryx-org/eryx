@@ -81,8 +81,9 @@ pub trait ObjectStore: Send + Sync + 'static {
 
     /// These objects are about to be fetched or stored.
     ///
-    /// A store that needs a round trip to authorize requests (signing URLs)
-    /// makes it here, once for the batch. The default does nothing.
+    /// A store that does better with a batch than one object at a time
+    /// learns of it here. The default, and every store in this crate, does
+    /// nothing.
     async fn prepare(&self, _access: Access, _objects: &[ObjectRef]) -> Result<(), ObjectError> {
         Ok(())
     }
