@@ -744,6 +744,18 @@ async fn feed(
     };
     let mut buf = vec![0; 64 * 1024];
     loop {
+        // Read only once the child wants input (the host completes a
+        // zero-length write then): what a child never reads stays in `file`
+        // for the next command, as with a shared descriptor
+        // (`while read x; do cmd; done < file`). A child that reads some
+        // still takes the whole chunk: `head -n1` in that loop eats the
+        // rest, where bash would seek the file back.
+        if !matches!(
+            stdin.write(Vec::new()).await.0,
+            wit_bindgen::StreamResult::Complete(_)
+        ) {
+            return;
+        }
         match file.read(&mut buf) {
             Ok(0) => return,
             Ok(n) => {
