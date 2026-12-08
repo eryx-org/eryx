@@ -59,6 +59,23 @@ brush-builtins = { git = "https://github.com/sd2k/brush", rev = "9c6e8981", defa
     "builtin.shopt",
     "builtin.wait",
     "builtin.jobs",
+    "builtin.mapfile",
+    "builtin.pushd",
+    "builtin.popd",
+    "builtin.dirs",
+    "builtin.builtin",
+    "builtin.enable",
+    "builtin.caller",
+    "builtin.times",
+    "builtin.help",
+    # WASI has no permission bits: the shell keeps the mask, nothing applies it.
+    # The mask is process-wide: subshells share it and snapshots don't keep it.
+    "builtin.umask",
+    # Left out: `ulimit` is unix-only in brush (rlimit), so its feature
+    # registers nothing on WASI; `compgen` and the other completion builtins
+    # are for interactive shells, and add ~90 KB. `hash` is left out too:
+    # host commands live only in brush's command hash table
+    # (`register_builtins`), so `hash -r` would forget them.
 ] }
 # `preserve_order`: positional callback arguments are typed by the property
 # at their position, in the order the host serialized the schema.
