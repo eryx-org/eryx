@@ -6,7 +6,7 @@
 //! wasm32-wasip3`, unless `ERYX_STORE_PLUGINS` names a directory of ones
 //! built elsewhere.
 //!
-//! The ignored tests, Tom's from #1326, run a plugin against the service
+//! The ignored tests run a plugin against the service
 //! itself, with credentials narrowed to a prefix as a client makes them,
 //! and check that they reach nothing beside it:
 //!
@@ -356,7 +356,9 @@ async fn an_address_the_policy_does_not_allow_is_not_reached() {
     };
     let (plugin, server, endpoint) = plugin(policy).await;
     let by_name = endpoint.replace("127.0.0.1", "localhost");
-    for endpoint in [endpoint, by_name] {
+    // 127.0.0.1 as one number, which reqwest connects to as it is.
+    let by_number = endpoint.replace("127.0.0.1", "2130706433");
+    for endpoint in [endpoint, by_name, by_number] {
         let objects = plugin.open(config(&endpoint, "t/")).await.unwrap();
         let (hash, data) = object(1, 10);
         let error = objects.put(&hash, data).await.unwrap_err();
@@ -441,7 +443,7 @@ async fn a_plugin_that_misbehaves_fails_only_its_store() {
 }
 
 // ============================================================================
-// Against the services themselves (ignored): Tom's, from #1326
+// Against the services themselves (ignored)
 // ============================================================================
 
 fn var(name: &str) -> String {

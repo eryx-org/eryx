@@ -1,5 +1,5 @@
 //! A store plugin that misbehaves as its config asks: what eryx-disk's
-//! tests hold the host's limits to. Not one to use. After Tom's in #1324.
+//! tests hold the host's limits to. Not one to use.
 //!
 //! Its config is one word:
 //!

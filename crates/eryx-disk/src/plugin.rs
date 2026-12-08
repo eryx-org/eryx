@@ -385,8 +385,12 @@ impl WasiHttpHooks for Gate {
     ) -> Box<dyn Future<Output = Result<(http::Response<HttpBody>, Sent), HttpError>> + Send> {
         let (client, policy) = (self.client.clone(), Arc::clone(&self.policy));
         Box::new(async move {
-            let host = request.uri().host().unwrap_or_default();
-            // A host that is an address isn't resolved: check it here.
+            // Parsed as reqwest will: it reads `2130706433` or `0x7f.1` as
+            // an address, which is never resolved, so checked here.
+            let Ok(url) = reqwest::Url::parse(&request.uri().to_string()) else {
+                return Err(HttpError::HttpRequestUriInvalid);
+            };
+            let host = url.host_str().unwrap_or_default();
             let address = host.trim_start_matches('[').trim_end_matches(']').parse();
             if !policy.allows(host) || address.is_ok_and(|ip| !policy.allows_address(ip)) {
                 return Err(HttpError::HttpRequestDenied);
@@ -395,7 +399,6 @@ impl WasiHttpHooks for Gate {
             // ponytail: the body is collected before it is sent; objects are
             // a chunk at most (1 MiB), stream it if plugins send more.
             let body = body.collect().await?.to_bytes();
-            let url = parts.uri.to_string();
             let mut outgoing = client.request(parts.method, url).body(body);
             for (name, value) in &parts.headers {
                 if name != http::header::HOST {

@@ -202,10 +202,11 @@ COPY --from=builder /usr/local/bin/eryx-precompile /usr/local/bin/eryx-precompil
 # Store plugins for ExecuteRequest.disks: S3, Cloud Storage and Azure Blob
 # Storage as store kinds "s3", "gcs" and "azure". Set
 # ERYX_DISK_STORE_PLUGIN (KIND=PATH, comma-separated) to add or replace them.
-# Each is kept to its cloud's hosts: set ERYX_DISK_STORE_PLUGIN_HOSTS
-# (KIND=HOSTS, semicolon-separated) for another store, such as one that
-# speaks S3's protocol, and ERYX_DISK_STORE_PLUGIN_NETWORKS for one at an
-# address that isn't public.
+# Each is kept to its cloud's hosts by ERYX_DISK_STORE_PLUGIN_HOSTS
+# (KIND=HOSTS, semicolon-separated), which may name only kinds that are
+# loaded: set it too when you drop one, or for another store, such as one
+# that speaks S3's protocol. ERYX_DISK_STORE_PLUGIN_NETWORKS is for one at
+# an address that isn't public.
 COPY --from=builder /usr/local/lib/eryx/store-plugins /usr/local/lib/eryx/store-plugins
 ENV ERYX_DISK_STORE_PLUGIN="s3=/usr/local/lib/eryx/store-plugins/s3.wasm,gcs=/usr/local/lib/eryx/store-plugins/gcs.wasm,azure=/usr/local/lib/eryx/store-plugins/azure.wasm" \
   ERYX_DISK_STORE_PLUGIN_HOSTS="s3=*.amazonaws.com;gcs=storage.googleapis.com;azure=*.blob.core.windows.net"

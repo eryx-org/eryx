@@ -73,8 +73,10 @@ const MAX_CACHE_KEY: usize = 256;
 /// Layers one disk may have. Each one's list of objects is read as the
 /// disk opens and held while it is mounted.
 const MAX_LAYERS: usize = 4;
-/// The longest one request to a store may take.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest one request to a store may take: short enough that a store
+/// plugin's tries at one (three) fit in its call's time, so a stalled request
+/// fails that object rather than stopping the plugin.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// What one call into a disk's filesystem may take beyond
 /// [`DiskLimits::timeout`]: enough that when a disk takes too long to
 /// open or to store, it is that limit which is reported, and not a

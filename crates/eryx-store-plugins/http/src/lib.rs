@@ -234,7 +234,7 @@ fn transport(e: &ErrorCode) -> String {
 ///
 /// If it isn't one. The refusal names a missing field (the plugin's name
 /// for it, not the config's) and quotes nothing of the config: serde's own
-/// words can, and the config holds credentials. After Tom's in #1326.
+/// words can, and the config holds credentials.
 pub fn config<C: serde::de::DeserializeOwned>(name: &str, config: &[u8]) -> Result<C, String> {
     serde_json::from_slice(config).map_err(|e| {
         let (line, column) = (e.line(), e.column());

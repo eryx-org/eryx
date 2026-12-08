@@ -114,14 +114,18 @@ hands the server for that:
 | **The server's directory** (`server`) | The objects | Its own directory | Storage that outlives the server |
 
 Each cloud narrows a credential to a prefix in its own way, and each plugin
-takes the credential in the form its store issues it (this table and what
-follows are Tom's, from #1326):
+takes the credential in the form its store issues it:
 
 | Plugin | What the client sends | How it is narrowed to the prefix | What the plugin does with it |
 | --- | --- | --- | --- |
 | `s3`: AWS, and stores that speak S3 | Temporary credentials (STS) | A session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` | Signs each request (Signature Version 4) |
 | `gcs`: Google Cloud Storage | An OAuth 2.0 access token, downscoped | A Credential Access Boundary: `roles/storage.objectUser` on the bucket, on the condition `resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX')` | Sends it as `Authorization: Bearer` (the XML API) |
 | `azure`: Azure Blob Storage | A user delegation SAS | Its scope: the prefix's directory (`sr=d`, with `sdd` its number of path segments) and the permissions `rw` | Makes it each blob's query |
+
+A directory SAS (`sr=d`) needs an account with a hierarchical namespace
+(Data Lake Storage). On a flat account a SAS covers a container or one
+blob, so a container's SAS reaches every tenant's disks in it: give each
+tenant a container there.
 
 Shorter ways don't keep a tenant to its prefix. Cloud Storage takes S3's
 signatures too, made with HMAC keys, but an HMAC key belongs to an account,

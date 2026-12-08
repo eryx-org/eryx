@@ -80,7 +80,13 @@ impl Target for S3 {
 impl S3 {
     fn new(config: Config) -> Result<Self, String> {
         let mut endpoint = Endpoint::parse("s3", &config.endpoint, false)?;
-        if config.bucket.is_empty() || config.bucket.contains('/') {
+        // What S3 allows in a name (and `_`, which old buckets have): it
+        // becomes part of a host or a path.
+        let named = config
+            .bucket
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c));
+        if !named || !eryx_store_http::plain_name(&config.bucket) {
             return Err("s3: bucket is not a bucket's name".to_string());
         }
         let path = if config.path_style {
@@ -267,7 +273,7 @@ mod tests {
             });
             assert!(result.is_err(), "{endpoint}");
         }
-        for bucket in ["", "a/b"] {
+        for bucket in ["", "a/b", "..", "a@b", "a#b"] {
             let result = S3::new(Config {
                 bucket: bucket.to_string(),
                 ..config()

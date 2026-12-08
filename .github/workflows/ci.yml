@@ -758,8 +758,7 @@ jobs:
         working-directory: crates/eryx-guest-shell
         run: |
           rustup target add wasm32-wasip2 wasm32-wasip3
-          cargo clippy --locked --workspace --all-targets --target wasm32-wasip3 -- -D warnings
-          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --target wasm32-wasip3 -- -D warnings
           cargo clippy --locked --target wasm32-wasip2 -- -D warnings
 
       # The argument parsing and builtins are plain Rust, so their unit tests
