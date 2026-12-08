@@ -1226,6 +1226,9 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                 // inbound stream failing or the response stream being dropped.
                 // If the client is gone, abandon execution and release the
                 // sandbox promptly instead of waiting for timeouts to expire.
+                // Outside the execution, so that a client that went away
+                // still has its commands logged.
+                let command_tally = eryx::CommandTally::default();
                 let execution = AssertUnwindSafe(async {
                     // The disks first: the code starts with its files
                     // there, or not at all.
@@ -1235,8 +1238,14 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                             Err(error) => return disks_failed(error),
                         }
                     }
-                    execute_with_session(&mut sandbox, &params, &server_tx_result, &cancel_exec)
-                        .await
+                    execute_with_session(
+                        &mut sandbox,
+                        &params,
+                        &server_tx_result,
+                        &cancel_exec,
+                        &command_tally,
+                    )
+                    .await
                 })
                 .catch_unwind();
                 let (result_msg, disconnected) = tokio::select! {
@@ -1288,7 +1297,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                         // can fail the run
                         let disconnected = disconnected
                             || result_msg.failure_kind == FailureKind::Cancelled as i32;
-                        record_result(Some(&result_msg), disconnected, language);
+                        record_result(Some(&result_msg), disconnected, language, &command_tally);
                         result_msg.capabilities = capabilities;
                         let msg = ServerMessage {
                             message: Some(server_message::Message::ExecuteResult(Box::new(
@@ -1299,7 +1308,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                         let _ = server_tx_result.send(msg).await;
                     }
                     Err(_) => {
-                        record_result(None, false, language);
+                        record_result(None, false, language, &command_tally);
                         tracing::error!("execution panicked");
                         // Without this the stream would end with OK status and no
                         // ExecuteResult.
@@ -1442,9 +1451,26 @@ impl Drop for InFlight {
 /// changes, which can fail it), with its resource use and a shell script's
 /// exit status, and mark the request's span as failed unless it succeeded or
 /// suspended. `None` is a panic; `disconnected`, a client that went away.
-fn record_result(result: Option<&ExecuteResult>, disconnected: bool, language: eryx::Language) {
+/// Logs it too, in one line with its trace id.
+fn record_result(
+    result: Option<&ExecuteResult>,
+    disconnected: bool,
+    language: eryx::Language,
+    commands: &eryx::CommandTally,
+) {
     let span = tracing::Span::current();
+    let trace_id = {
+        use opentelemetry::trace::TraceContextExt as _;
+        let context = span.context();
+        let span_context = context.span().span_context().clone();
+        if span_context.is_valid() {
+            span_context.trace_id().to_string()
+        } else {
+            String::new()
+        }
+    };
     let Some(result) = result else {
+        tracing::error!(%trace_id, %language, status = "panic", "execution finished");
         span.record("otel.status_description", "panic");
         metrics::counter!(
             crate::metrics::EXECUTIONS_TOTAL,
@@ -1468,6 +1494,20 @@ fn record_result(result: Option<&ExecuteResult>, disconnected: bool, language: e
         "failure_kind" => crate::metrics::failure_kind_label(kind),
     )
     .increment(1);
+    let stats = result.stats.unwrap_or_default();
+    tracing::info!(
+        %trace_id,
+        %language,
+        status,
+        failure_kind = crate::metrics::failure_kind_label(kind),
+        duration_ms = stats.duration_ms,
+        exit_code = ?result.exit_code,
+        peak_memory_bytes = stats.peak_memory_bytes,
+        fuel_consumed = stats.fuel_consumed,
+        callback_invocations = stats.callback_invocations,
+        failed_commands = %describe_commands(&failed_commands(&commands.outcomes())),
+        "execution finished"
+    );
     if !matches!(kind, FailureKind::Unspecified | FailureKind::Suspended) {
         // Only the kind: the error text may come from the script
         span.record(
@@ -1492,6 +1532,30 @@ fn record_result(result: Option<&ExecuteResult>, disconnected: bool, language: e
         metrics::counter!(crate::metrics::SHELL_EXECUTIONS_TOTAL, "exit_class" => exit_class)
             .increment(1);
     }
+}
+
+/// `outcomes` for a log line: `rg:nonzero_exit=2 jq:killed=1`.
+fn describe_commands(outcomes: &[&eryx::CommandOutcome]) -> String {
+    let described: Vec<String> = outcomes
+        .iter()
+        .map(|o| format!("{}:{}={}", o.command, o.outcome.label(), o.count))
+        .collect();
+    described.join(" ")
+}
+
+/// How many of a run's failed commands its log line names.
+const FAILED_COMMANDS: usize = 5;
+
+/// The first [`FAILED_COMMANDS`] of `outcomes` (most frequent first) that
+/// weren't successes, with every other failure before non-zero exits: a
+/// common `grep` finding nothing mustn't push out a single trap.
+fn failed_commands(outcomes: &[eryx::CommandOutcome]) -> Vec<&eryx::CommandOutcome> {
+    use eryx::CommandOutcomeKind as K;
+    let mut failed: Vec<_> = outcomes.iter().filter(|o| o.outcome != K::Ok).collect();
+    // Stable, so each group keeps the tally's order.
+    failed.sort_by_key(|o| o.outcome == K::NonzeroExit);
+    failed.truncate(FAILED_COMMANDS);
+    failed
 }
 
 /// The result reported when the client disconnects before execution finishes.
@@ -1788,6 +1852,7 @@ async fn execute_with_session(
     params: &SessionParams<'_>,
     server_tx: &mpsc::Sender<ServerMessage>,
     cancel: &CancellationToken,
+    command_tally: &eryx::CommandTally,
 ) -> ExecuteResult {
     let start = Instant::now();
 
@@ -2083,6 +2148,7 @@ async fn execute_with_session(
     for credential in &params.credentials {
         builder = builder.with_credential(credential.clone());
     }
+    builder = builder.with_command_tally(command_tally.clone());
     let exec_result = builder.run().await;
 
     // Wait for callback handler to finish.
@@ -2498,6 +2564,30 @@ mod tests {
         use crate::proto::eryx::v1::Capability;
         let defined: Vec<Capability> = (1..).map_while(|n| Capability::try_from(n).ok()).collect();
         assert_eq!(super::CAPABILITIES.to_vec(), defined);
+    }
+
+    /// The log line names the first five failures, in the tally's order but
+    /// with non-zero exits last, and never a success.
+    #[test]
+    fn the_log_line_names_the_most_frequent_failed_commands() {
+        let counted =
+            |command: &str, outcome, count| eryx::CommandOutcome::new(command, outcome, count);
+        use eryx::CommandOutcomeKind as K;
+        let tally = [
+            counted("sort", K::Ok, 9),
+            counted("rg", K::NonzeroExit, 7),
+            counted("grep", K::NonzeroExit, 5),
+            counted("jq", K::Killed, 3),
+            counted("not_found", K::NotFound, 2),
+            counted("ls", K::NonzeroExit, 1),
+            counted("cat", K::Trap, 1),
+            counted("wc", K::OutOfFuel, 1),
+        ];
+        let failed = super::failed_commands(&tally);
+        assert_eq!(
+            super::describe_commands(&failed),
+            "jq:killed=3 not_found:not_found=2 cat:trap=1 wc:out_of_fuel=1 rg:nonzero_exit=7"
+        );
     }
 
     use super::*;

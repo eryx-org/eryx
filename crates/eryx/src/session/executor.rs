@@ -367,6 +367,7 @@ pub struct SessionExecuteBuilder<'a> {
     fuel_limit: Option<u64>,
     cancellation_token: Option<CancellationToken>,
     child_net: Option<crate::process::ChildNet>,
+    command_tally: crate::process::CommandTally,
     allowed_commands: Option<Vec<String>>,
     command_options: HashMap<String, crate::process::CommandOptions>,
     credentials: Vec<Arc<crate::net::Credential>>,
@@ -402,6 +403,7 @@ impl<'a> SessionExecuteBuilder<'a> {
             fuel_limit: None,
             cancellation_token: None,
             child_net: None,
+            command_tally: crate::process::CommandTally::default(),
             allowed_commands: None,
             command_options: HashMap::new(),
             credentials: Vec::new(),
@@ -422,6 +424,14 @@ impl<'a> SessionExecuteBuilder<'a> {
         S: Into<String>,
     {
         self.allowed_commands = Some(names.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Count how this execution's child commands end in `tally`, a fresh
+    /// one for each execution, to read once [`run`](Self::run) returns.
+    #[must_use]
+    pub fn with_command_tally(mut self, tally: crate::process::CommandTally) -> Self {
+        self.command_tally = tally;
         self
     }
 
@@ -582,6 +592,7 @@ impl<'a> SessionExecuteBuilder<'a> {
                 self.fuel_limit,
                 self.cancellation_token,
                 self.child_net,
+                self.command_tally,
                 self.allowed_commands.as_deref(),
                 &self.command_options,
                 &self.credentials,
@@ -1731,6 +1742,7 @@ impl SessionExecutor {
         per_execute_fuel_limit: Option<u64>,
         cancellation_token: Option<CancellationToken>,
         child_net: Option<crate::process::ChildNet>,
+        command_tally: crate::process::CommandTally,
         allowed_commands: Option<&[String]>,
         command_options: &HashMap<String, crate::process::CommandOptions>,
         credentials: &[Arc<crate::net::Credential>],
@@ -1796,6 +1808,7 @@ impl SessionExecutor {
             state.set_net_tx(net_tx);
             state.child_net = child_net.map(|net| std::sync::Arc::new(std::sync::Mutex::new(net)));
             state.commands = commands;
+            state.child_budget.outcomes = command_tally;
             state.set_output_tx(output_tx);
             state.set_callbacks(callback_infos);
             state.stream_budget = StreamBudget::default();

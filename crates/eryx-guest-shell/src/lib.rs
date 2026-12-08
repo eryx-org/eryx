@@ -42,7 +42,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use brush_core::extensions::{
-    DefaultErrorFormatter, ProcessLauncher, ShellExtensionsImpl, TaskSpawner,
+    DefaultErrorFormatter, ErrorFormatter, ProcessLauncher, ShellExtensionsImpl, TaskSpawner,
 };
 use brush_core::openfiles::OpenFiles;
 use brush_core::processes::{ChildProcess, LaunchRequest};
@@ -54,7 +54,7 @@ use brush_core::{
 
 /// brush with external commands launched as eryx child components, and its
 /// concurrent tasks on a `LocalSet` the component's executor drives.
-type Ext = ShellExtensionsImpl<DefaultErrorFormatter, EryxLauncher, LocalSpawner>;
+type Ext = ShellExtensionsImpl<EryxErrorFormatter, EryxLauncher, LocalSpawner>;
 type Shell = brush_core::Shell<Ext>;
 
 /// Where host commands appear to live. Nothing is there: the shell finds them
@@ -501,6 +501,44 @@ impl Guest for Sandbox {
 }
 
 export!(Sandbox);
+
+/// brush's own error messages, after telling the host about a command that
+/// wasn't found.
+#[derive(Clone, Default)]
+struct EryxErrorFormatter;
+
+impl ErrorFormatter for EryxErrorFormatter {
+    fn format_error(
+        &self,
+        error: &error::Error,
+        shell: &brush_core::Shell<impl ShellExtensions>,
+    ) -> String {
+        if let error::ErrorKind::CommandNotFound(name) = error.kind() {
+            report_not_found(name);
+        }
+        DefaultErrorFormatter.format_error(error, shell)
+    }
+}
+
+/// Tell the host the script ran `name`, which isn't a command, so that it
+/// counts it as the host counts a command spawning one (the
+/// `eryx_commands_total` metric, and the execution's command outcomes).
+/// brush looks a bare name up itself and never asks the host, so ask it to
+/// spawn the name, which it refuses before anything runs. A host command of
+/// that name would run instead, so it's never asked for one: brush finds
+/// those in its command table, but this mustn't rely on that.
+fn report_not_found(name: &str) {
+    use eryx::process::process::Child;
+    if eryx::process::process::list_commands()
+        .iter()
+        .any(|c| c == name)
+    {
+        return;
+    }
+    let (_stdin, stdin_rx) = wit_stream::new::<u8>();
+    // Refused as not found: there's nothing to do with the result.
+    drop(Child::spawn(name, &[], &[], "/", stdin_rx));
+}
 
 /// Launches external commands as eryx child components, streaming the
 /// shell's file descriptors to and from them, and `sh`/`bash` as nested

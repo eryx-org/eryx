@@ -4,6 +4,11 @@
 use std::path::{Path, PathBuf};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // prost doesn't print these, and the lines below replace cargo's default
+    // of rerunning on any change in the package, so without them editing a
+    // proto never regenerates its code.
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=proto");
     tonic_prost_build::configure()
         // Box the large oneof variants so the small variants (e.g.
         // `CallbackResponse`) don't pay the size of the large ones. This is an

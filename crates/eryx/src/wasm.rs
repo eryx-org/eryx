@@ -2401,6 +2401,7 @@ pub struct ExecuteBuilder<'a> {
     fuel_limit: Option<u64>,
     child_limits: crate::process::ChildLimits,
     child_net: Option<crate::process::ChildNet>,
+    command_tally: crate::process::CommandTally,
     allowed_commands: Option<Vec<String>>,
     command_options: HashMap<String, crate::process::CommandOptions>,
     credentials: Vec<Arc<crate::net::Credential>>,
@@ -2454,6 +2455,7 @@ impl<'a> ExecuteBuilder<'a> {
             fuel_limit: None,
             child_limits: crate::process::ChildLimits::default(),
             child_net: None,
+            command_tally: crate::process::CommandTally::default(),
             allowed_commands: None,
             command_options: HashMap::new(),
             credentials: Vec::new(),
@@ -2639,6 +2641,12 @@ impl<'a> ExecuteBuilder<'a> {
         self
     }
 
+    /// Count how this execution's commands end in `tally`.
+    pub(crate) fn with_command_tally(mut self, tally: crate::process::CommandTally) -> Self {
+        self.command_tally = tally;
+        self
+    }
+
     /// Let this execution spawn only the named host-registered commands
     /// (shell only): the guest lists just those, and any other spawn fails
     /// with `command-not-found`. An empty list allows none; names that aren't
@@ -2696,6 +2704,7 @@ impl<'a> ExecuteBuilder<'a> {
                 self.fuel_limit,
                 self.child_limits,
                 self.child_net,
+                self.command_tally,
                 self.allowed_commands.as_deref(),
                 &self.command_options,
                 &self.credentials,
@@ -4382,6 +4391,7 @@ impl Executor {
         fuel_limit: Option<u64>,
         child_limits: crate::process::ChildLimits,
         child_net: Option<crate::process::ChildNet>,
+        command_tally: crate::process::CommandTally,
         allowed_commands: Option<&[String]>,
         command_options: &HashMap<String, crate::process::CommandOptions>,
         credentials: &[Arc<crate::net::Credential>],
@@ -4510,8 +4520,9 @@ impl Executor {
             )?)
         };
 
-        let child_budget =
+        let mut child_budget =
             crate::process::ChildBudget::new(child_limits, Some(fd_output.stderr.clone()));
+        child_budget.outcomes = command_tally;
         let mut memory_tracker = MemoryTracker::new(memory_limit);
         memory_tracker.set_children(child_budget.memory());
         let state = ExecutorState {

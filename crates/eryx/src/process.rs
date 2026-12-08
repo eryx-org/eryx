@@ -62,7 +62,9 @@ use crate::wasm::ExecutorState;
 mod cached;
 mod count;
 mod footprint;
-pub use count::register_command_metrics;
+pub use count::{
+    CommandOutcome, CommandTally, Outcome as CommandOutcomeKind, register_command_metrics,
+};
 mod imports;
 mod pipe;
 mod piped;
@@ -588,6 +590,8 @@ pub(crate) struct ChildBudget {
     /// the run was dropped before its final charge (see [`Owed`]). The
     /// execution's guest is charged it on its next spawn or charge.
     owed_fuel: Arc<AtomicU64>,
+    /// How the execution's commands ended, however deep.
+    pub(crate) outcomes: count::CommandTally,
 }
 
 impl Default for ChildBudget {
@@ -610,6 +614,7 @@ impl ChildBudget {
             spawn_wait: limits.spawn_wait.unwrap_or(DEFAULT_CHILD_SPAWN_WAIT),
             stderr,
             owed_fuel: Arc::default(),
+            outcomes: count::CommandTally::default(),
         }
     }
 
@@ -1620,7 +1625,7 @@ impl Spawner {
             #[cfg(any(feature = "unstable-vfs", feature = "shell"))]
             vfs,
         )
-        .inspect_err(|e| count::refused(&name, registered, e))
+        .inspect_err(|e| count::refused(&name, registered, e, &self.budget.outcomes))
     }
 
     /// Set up a child running `cmd`: its command, environment, proxy, live
@@ -3012,7 +3017,8 @@ impl ChildRun {
     /// Run the child to completion, returning its exit code and the fuel it
     /// burned, and count how it ended (`killed` if it's dropped first).
     async fn run(self) -> (Result<i32, String>, u64) {
-        let mut counted = count::Run::new(&self.argv[0], self.spawned);
+        let tally = self._args.budget.outcomes.clone();
+        let mut counted = count::Run::new(&self.argv[0], self.spawned, tally);
         let (code, fuel_used, outcome) = self.run_uncounted().await;
         counted.outcome = outcome;
         (code, fuel_used)

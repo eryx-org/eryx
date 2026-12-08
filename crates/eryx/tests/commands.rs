@@ -3533,3 +3533,31 @@ async fn a_commands_missing_mount_fails_it() {
         "{out}"
     );
 }
+
+/// A bare name the shell can't find counts as `not_found` under the name it
+/// ran, once per attempt, however its stderr is redirected; a path, or
+/// anything else not shaped like a command's name, counts as `not_found`.
+#[tokio::test]
+async fn names_the_shell_cannot_find_are_counted() {
+    let sandbox = shell().with_command("upper", test_cmd()).build().unwrap();
+    let out = sandbox
+        .execute("bc; bc 2>/dev/null; echo x | bc; './$(oops)'; upper </dev/null; true")
+        .await
+        .unwrap();
+    let counted: Vec<_> = out
+        .stats
+        .command_outcomes
+        .iter()
+        .map(|o| (o.command.as_str(), o.outcome.label(), o.count))
+        .collect();
+    assert_eq!(
+        counted,
+        [
+            ("bc", "not_found", 3),
+            ("not_found", "not_found", 1),
+            ("upper", "ok", 1)
+        ],
+        "{}",
+        out.stderr_utf8().unwrap()
+    );
+}

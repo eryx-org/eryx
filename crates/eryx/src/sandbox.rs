@@ -448,11 +448,13 @@ impl Sandbox {
 
         // Execute the Python code using the builder API. A configured handler
         // always enables tracing, even if result collection was disabled.
+        let command_tally = crate::process::CommandTally::default();
         let mut execute_builder = self
             .executor
             .execute(code)
             .with_preamble(self.preamble.as_str())
-            .with_callbacks(&callbacks, callback_tx);
+            .with_callbacks(&callbacks, callback_tx)
+            .with_command_tally(command_tally.clone());
         if let Some(token) = &options.cancellation {
             execute_builder = execute_builder.with_cancellation(token.clone());
         }
@@ -616,6 +618,7 @@ impl Sandbox {
                         fuel_consumed: output.fuel_consumed,
                         network_bytes_sent: traffic.sent,
                         network_bytes_received: traffic.received,
+                        command_outcomes: command_tally.outcomes(),
                     },
                 })
             }
@@ -627,6 +630,7 @@ impl Sandbox {
                         callback_invocations,
                         network_bytes_sent: traffic.sent,
                         network_bytes_received: traffic.received,
+                        command_outcomes: command_tally.outcomes(),
                         ..stats
                     }),
                     None => error,
@@ -4228,6 +4232,16 @@ pub struct ExecuteStats {
     /// Bytes the execution received over the network, as the guest and its
     /// child processes read them.
     pub network_bytes_received: u64,
+    /// How the execution's child commands ended (shell commands, nested
+    /// shells, `python3`, however deep), with how many ended each way, most
+    /// frequent first: the same `command` and `outcome` as
+    /// `eryx_commands_total` counts, except that a name that wasn't found is
+    /// kept if it looks like a command's (see
+    /// [`CommandOutcome::command`](crate::process::CommandOutcome::command)).
+    /// Empty when it ran none. A command still
+    /// running when the execution returns (a background job it never waited
+    /// for) is counted only by the metric, once it ends.
+    pub command_outcomes: Vec<crate::process::CommandOutcome>,
 }
 
 /// Resource limits for sandbox execution.
@@ -4677,6 +4691,7 @@ mod tests {
                 fuel_consumed: Some(50000),
                 network_bytes_sent: 0,
                 network_bytes_received: 0,
+                command_outcomes: Vec::new(),
             },
         };
 
@@ -4703,6 +4718,7 @@ mod tests {
                 fuel_consumed: Some(12345),
                 network_bytes_sent: 0,
                 network_bytes_received: 0,
+                command_outcomes: Vec::new(),
             },
         };
 
@@ -4725,6 +4741,7 @@ mod tests {
             fuel_consumed: Some(100000),
             network_bytes_sent: 0,
             network_bytes_received: 0,
+            command_outcomes: Vec::new(),
         };
 
         let debug = format!("{:?}", stats);
@@ -4742,6 +4759,7 @@ mod tests {
             fuel_consumed: Some(5000),
             network_bytes_sent: 0,
             network_bytes_received: 0,
+            command_outcomes: Vec::new(),
         };
 
         let cloned = stats.clone();
@@ -4760,6 +4778,7 @@ mod tests {
             fuel_consumed: None,
             network_bytes_sent: 0,
             network_bytes_received: 0,
+            command_outcomes: Vec::new(),
         };
 
         assert!(stats.peak_memory_bytes.is_none());
@@ -5042,6 +5061,7 @@ mod tests {
             fuel_consumed: Some(0),
             network_bytes_sent: 0,
             network_bytes_received: 0,
+            command_outcomes: Vec::new(),
         };
 
         assert_eq!(stats.duration, Duration::ZERO);
@@ -5066,6 +5086,7 @@ mod tests {
                 fuel_consumed: None,
                 network_bytes_sent: 0,
                 network_bytes_received: 0,
+                command_outcomes: Vec::new(),
             },
         };
 
@@ -5105,6 +5126,7 @@ mod tests {
                 fuel_consumed: Some(25000),
                 network_bytes_sent: 0,
                 network_bytes_received: 0,
+                command_outcomes: Vec::new(),
             },
         };
 
