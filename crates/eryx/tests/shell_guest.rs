@@ -1133,6 +1133,35 @@ ls -A /tmp
     );
 }
 
+/// A `<(...)` that fills the VFS quota fails on its own: its command reads
+/// what fitted, the script goes on, and the temporary file is removed.
+#[tokio::test]
+async fn a_process_substitution_past_the_vfs_quota_fails_alone() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder
+        .with_resource_limits(eryx::ResourceLimits::default().with_max_vfs_bytes(64 * 1024))
+        .build()
+        .unwrap();
+    let out = sandbox
+        .execute(
+            r#"
+head -1 <(seq 1 1000000); echo "seq rc=$?"
+head -c 3 <(printf '%*s' 200000 x | tr ' ' y); echo " printf rc=$?"
+ls -A /tmp; echo after
+"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "1\nseq rc=0\nyyy printf rc=0\nafter\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// `timeout` stops a CPU-bound guest child: Python spinning never waits,
 /// but the host still polls the shell, whose timer kills it.
 ///
