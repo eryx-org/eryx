@@ -926,6 +926,51 @@ async fn the_shell_tmp_survives_a_session_reset() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "kept\n");
 }
 
+/// Globs under `dir`: a trailing `/` matches only directories, and with
+/// `globstar`, `**` matches any depth, none included.
+const GLOB_SCRIPT: &str = r#"
+mkdir -p "$D/d/sub" "$D/a/b/c"
+: > "$D/d/app.log"; : > "$D/a/x.py"; : > "$D/a/b/y.py"; : > "$D/a/b/c/z.py"
+cd "$D/d" && for x in */; do echo "dir:$x"; done
+[ -e app.log/ ] || echo "app.log/ missing"
+cd "$D" && shopt -s globstar && echo a/**/*.py
+"#;
+
+const GLOB_EXPECTED: &str = "dir:sub/\napp.log/ missing\na/b/c/z.py a/b/y.py a/x.py\n";
+
+#[tokio::test]
+async fn globs_match_like_bash_in_tmp() {
+    let Some(executor) = shell_executor() else {
+        return;
+    };
+    let out = SessionExecutor::new(executor, &[])
+        .await
+        .unwrap()
+        .execute(format!("D=/tmp/globs\n{GLOB_SCRIPT}"))
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), GLOB_EXPECTED);
+}
+
+#[cfg(feature = "unstable-vfs")]
+#[tokio::test]
+async fn globs_match_like_bash_in_a_host_volume() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let host = tempfile::tempdir().unwrap();
+    let sandbox = builder
+        .with_volume(eryx::VolumeMount::new(host.path(), "/work"))
+        .build()
+        .unwrap();
+    let out = sandbox
+        .execute(&format!("D=/work\n{GLOB_SCRIPT}"))
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), GLOB_EXPECTED);
+}
+
 /// A single-file volume at the top level doesn't hide the root: `/` still
 /// lists, `/dev` is still there, and the file is served.
 #[cfg(feature = "unstable-vfs")]

@@ -964,9 +964,14 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                     return Err(crate::VfsError::NotDirectory(vfs_desc.path.clone()).into());
                 }
                 let full_path = vfs_desc.resolve_path(&path)?;
+                // Resolving drops a trailing `/`, which names a directory.
+                let must_be_dir = path.ends_with('/');
                 let storage = self.ctx.storage_for(vfs_desc).clone();
                 Ok(op(async move {
                     let meta = storage.stat(&full_path).await?;
+                    if must_be_dir && !meta.is_dir {
+                        return Err(crate::VfsError::NotDirectory(full_path).into());
+                    }
                     Ok(vfs_metadata_to_stat(&meta))
                 }))
             }
@@ -1074,7 +1079,9 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                 }
 
                 let full_path = vfs_desc.resolve_path(&path)?;
-                let is_directory = oflags.contains(types::OpenFlags::DIRECTORY);
+                // Resolving drops a trailing `/`, which names a directory.
+                let is_directory =
+                    oflags.contains(types::OpenFlags::DIRECTORY) || path.ends_with('/');
 
                 // The requested file access must be within what the preopen
                 // grants.
