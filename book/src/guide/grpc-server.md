@@ -83,8 +83,8 @@ Every flag also has an environment variable, so the server is easy to configure 
 | `--disk-cache-dir` | `ERYX_DISK_CACHE_DIR` | *(none)* | Directory to keep disks' chunks in between runs, for requests that give a `cache_key`. It holds tenants' file data (compressed, not encrypted), kept apart by key, and can be deleted at any time. Without it nothing of a disk stays on the server once its run ends. |
 | `--disk-cache-bytes` | `ERYX_DISK_CACHE_BYTES` | `4294967296` (4 GiB) | Most bytes `--disk-cache-dir` may hold, all disks together; the least recently used chunks go first. |
 | `--disk-store-dir` | `ERYX_DISK_STORE_DIR` | *(none)* | Directory to keep disks themselves in, for requests whose disk has a `server` store. For a server that runs alone; without it such requests are refused. |
-| `--disk-store-plugin` | `ERYX_DISK_STORE_PLUGIN` | *(none; the image: `s3=/usr/local/lib/eryx/store-plugins/s3.wasm`)* | A [store plugin](#store-plugins), as `KIND=PATH`, for requests whose disk has a `plugin` store of that kind. Repeat for more kinds; in the environment, separate them with commas. |
-| `--disk-store-plugin-hosts` | | *(any host)* | The hosts a store plugin may reach, as `KIND=HOST[,HOST...]`: a name, or `*.` and a suffix (`s3=*.amazonaws.com`). |
+| `--disk-store-plugin` | `ERYX_DISK_STORE_PLUGIN` | *(none; the image: `s3`, `gcs` and `azure`, in `/usr/local/lib/eryx/store-plugins/`)* | A [store plugin](#store-plugins), as `KIND=PATH`, for requests whose disk has a `plugin` store of that kind. Repeat for more kinds; in the environment, separate them with commas. |
+| `--disk-store-plugin-hosts` | | *(any host)* | The hosts a store plugin may reach, as `KIND=HOST[,HOST...]`: a name, or `*.` and a suffix (`s3=*.amazonaws.com`, `gcs=storage.googleapis.com`, `azure=*.blob.core.windows.net`). |
 | `--allow-plaintext-secrets` | `ERYX_ALLOW_PLAINTEXT_SECRETS` | *(off)* | Let requests set `network_config.allow_plaintext_secrets`, which sends real secret values over unencrypted connections. Off by default: such requests are rejected with `INVALID_ARGUMENT`, so secrets are only substituted over TLS. See [Plain HTTP](./secrets.md#plain-http). |
 | `--egress-proxy` | `ERYX_EGRESS_PROXY` | *(off)* | Send every request's network through this HTTP proxy (`http://host:port` or `https://host:port`), which decides what it may reach: see [Egress through a proxy](#egress-through-a-proxy). Not with `--shell-command-tunnels`. |
 | `--egress-proxy-ca` | `ERYX_EGRESS_PROXY_CA` | *(none)* | PEM CA certificates to trust for an `https://` `--egress-proxy`, besides the system roots. |
@@ -415,9 +415,21 @@ A disk's objects are in one of two places, set by the `store` each `Disk` names.
 
 With `plugin`, a store plugin of the server's keeps the objects: a WebAssembly component the operator gives the server with `--disk-store-plugin KIND=PATH`, which exports `eryx:object-store/objects` ([`crates/eryx-disk/wit/object-store.wit`](https://github.com/eryx-org/eryx/blob/main/crates/eryx-disk/wit/object-store.wit)). The request names its `kind` and gives its `config`, which the server passes on unread. A plugin only moves objects to and from its store, over HTTP the server makes for it: the server chooses which objects, checks each one fetched against its hash, and lets the plugin reach only the hosts `--disk-store-plugin-hosts` names. It runs apart from the sandbox and its filesystem, and sees hashes and bytes, never a path. A config the plugin refuses fails the run before its code starts.
 
-The server image has [`eryx-store-s3`](https://github.com/eryx-org/eryx/tree/main/crates/eryx-store-s3) as kind `s3`, for S3 and stores that speak its protocol. Its config is JSON: `endpoint`, `region`, `bucket`, `prefix`, `access_key_id`, `secret_access_key`, an optional `session_token`, and `path_style` for stores other than AWS's. It signs each request with those credentials: nothing is asked of the client during the run. An object's key is `prefix` followed by its hash in hex. There is no presigned URL for a prefix, only for one object, so credentials are how a part of a bucket is handed over.
+The server image has [the plugins](https://github.com/eryx-org/eryx/tree/main/crates/eryx-store-plugins) for S3, Cloud Storage and Azure Blob Storage, as the kinds `s3`, `gcs` and `azure`. Each takes JSON, and keeps an object under `prefix` followed by its hash in hex:
 
-The credentials are then all that keeps the plugin to the disk's part of the bucket, so make them temporary and scope them to the prefix. With AWS, assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else. Credentials minted for a tenant can serve each of its runs while they last. They travel in the request like [secrets](./secrets.md) do, in plaintext unless the connection has [TLS](#transport-security-tls--mtls).
+| Kind | Config | Each request |
+| --- | --- | --- |
+| `s3`: S3, and stores that speak its protocol | `endpoint`, `region`, `bucket`, `prefix`, `access_key_id`, `secret_access_key`, an optional `session_token`, and `path_style` for stores other than AWS's | Signed with the credentials (Signature Version 4) |
+| `gcs`: Cloud Storage | `bucket`, `prefix`, `access_token`, and `endpoint` for one other than `https://storage.googleapis.com` | Carries the token as `Authorization: Bearer` (the XML API) |
+| `azure`: Azure Blob Storage | `endpoint` (`https://ACCOUNT.blob.core.windows.net`), `container`, `prefix`, and `sas_token`: a shared access signature's query string | Has the SAS as its query, as it was sent |
+
+Nothing is asked of the client during the run. There is no presigned URL for a prefix, only for one object, so a credential is how a part of a bucket is handed over, and it is then all that keeps the plugin to the disk's part of the bucket: make it short-lived and narrow it to the prefix, which each cloud does its own way.
+
+- **S3**: assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else.
+- **Cloud Storage**: downscope an access token with a Credential Access Boundary (Google's Security Token Service): `inRole:roles/storage.objectUser` on `//storage.googleapis.com/projects/_/buckets/BUCKET`, on the condition `resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX')`. Cloud Storage counts storing an object again as deleting it, which `roles/storage.objectCreator` doesn't allow. Its HMAC keys, which `s3` could sign with, belong to an account and can't be narrowed per tenant.
+- **Azure**: a user delegation SAS for the prefix's directory (`sr=d`, with `sdd` its number of path segments, 2 for `tenants/12/`) with the permissions `rw`.
+
+End a prefix with `/`: Azure's SAS covers whole path segments, and elsewhere `tenant-1` would reach `tenant-10/` too. A credential minted for a tenant can serve each of its runs while it lasts. It travels in the request like [secrets](./secrets.md) do, in plaintext unless the connection has [TLS](#transport-security-tls--mtls).
 
 #### Layers
 
@@ -435,7 +447,7 @@ disks: [{
 
 The result's `root` is a version of the disk's own, which holds only what changed; open it next time with the same `layers`. A version made from a layer needs it: opened without it, what the version has of the layer is missing, and reading it fails as a store that lost it does.
 
-- A layer is only read. With `s3`, its credentials need `s3:GetObject` and nothing more.
+- A layer is only read. Its credential needs to read its prefix and nothing more: `s3:GetObject`, `roles/storage.objectViewer`, a SAS with `sp=r`. It can be in another store than the disk, in another cloud.
 - Its `cache_key` keeps its chunks in the server's cache apart from the disk's. Disks of many tenants made from one layer can share one key for it: what they read of it is the same, and what each of them writes is under its own key.
 - A disk can have up to four layers. An object is read from the first one whose version names it, so a layer that was itself made from another comes after it.
 - A new disk (no `root`) can't have layers: open the layer's own root, as above.
@@ -623,7 +635,7 @@ Such a server takes no other network policy: a request's `network_config` may se
 
   | Metric | Type | Labels | What |
   |--------|------|--------|------|
-  | `eryx_disk_opens_total` | counter | `store`: `server`, or a store plugin's kind (`s3`); `result`: `ok`, `error` | Disks opened before a run's code started, and those that couldn't be. |
+  | `eryx_disk_opens_total` | counter | `store`: `server`, or a store plugin's kind (`s3`, `gcs`, `azure`); `result`: `ok`, `error` | Disks opened before a run's code started, and those that couldn't be. |
   | `eryx_disk_open_duration_seconds` | histogram | | How long a request's disks took to open and mount, all together. |
   | `eryx_disk_store_duration_seconds` | histogram | | How long a request's disks took to store their changes after the code finished. |
   | `eryx_disk_store_failures_total` | counter | `store` | Disks whose changes couldn't be stored, which fails their run. |

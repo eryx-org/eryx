@@ -59,7 +59,7 @@ and an edit uploads a few chunks.
 | Crate | Where it runs | What it is |
 | --- | --- | --- |
 | `eryx-disk` | host | A disk: chunks by index, kept in an object store under their hash. Versions, versions made from another store's (layers), a local cache, read-ahead, and store plugins (`StorePlugin`). No paths. |
-| `eryx-store-s3` | its own Wasmtime | A store plugin for S3: a component that exports `eryx:object-store/objects` and moves objects to and from S3 over the host's `wasi:http`. |
+| `eryx-store-plugins` | its own Wasmtime | The store plugins for S3, Cloud Storage and Azure Blob Storage: components that export `eryx:object-store/objects` and move objects to and from their store over the host's `wasi:http`. What they share (the export, the requests, what an error says) is their `http` crate. |
 | `eryx-diskfs` | sandbox | The filesystem kept on a disk. Plain Rust, no `unsafe`; tested natively. |
 | `eryx-guest-fs` | sandbox | `eryx-diskfs` as a component that imports a disk and a clock and exports `wasi:filesystem`. |
 | `eryx-vfs` | host | `GuestFsMount`: runs a filesystem guest under Wasmtime on a `Device`, and has the hybrid VFS route a mount's descriptors to the guest's. It passes the sandbox's paths on unread, and knows nothing of chunks. |
@@ -74,9 +74,10 @@ and an edit uploads a few chunks.
                                        |                           | stored under their hash
                                                                    |
                                              a store plugin  <-----+ get-many/put-many(hash),
-                                             (S3, ...): hashes     | checked against the hash
-                                             and bytes, over the   |
-                                             host's wasi:http      |
+                                             (S3, GCS, Azure):     | checked against the hash
+                                             hashes and bytes,     |
+                                             over the host's       |
+                                             wasi:http             |
 ```
 
 Each component has a Wasmtime of its own and imports nothing of the
@@ -109,16 +110,34 @@ hands the server for that:
 
 | | What the server holds | What it can reach | What it costs |
 | --- | --- | --- | --- |
-| **Scoped credentials** (`plugin`, kind `s3`) | Temporary credentials, in the plugin's config | Whatever their policy allows: the disk's prefix, if the client scoped them | A call to the store's token service for each tenant, reused while they last, and a role to assume |
+| **Scoped credentials** (`plugin`: `s3`, `gcs`, `azure`) | A short-lived credential, in the plugin's config | What the store lets that credential reach: the disk's prefix, if the client narrowed it | One credential for each tenant, from the cloud's own service, reused while it lasts |
 | **The server's directory** (`server`) | The objects | Its own directory | Storage that outlives the server |
 
-**One URL can't do it.** An S3 presigned URL is a signature over one method
-and one key: there is no presigned prefix, and a URL signed for `tenant-1/`
-opens nothing under it. (A POST policy can cover a prefix, but only for
-uploads.) Access to a part of a bucket is delegated object by object, which
-costs a round trip to the client for every batch of objects a run fetches
-or stores, or with credentials whose policy names the prefix. The S3
-plugin takes credentials: a run costs the client nothing while it goes.
+Each cloud narrows a credential to a prefix in its own way, and each plugin
+takes the credential in the form its store issues it:
+
+| Plugin | What the client sends | How it is narrowed to the prefix | What the plugin does with it |
+| --- | --- | --- | --- |
+| `s3`: AWS, and stores that speak S3 | Temporary credentials (STS) | A session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` | Signs each request (Signature Version 4) |
+| `gcs`: Google Cloud Storage | An OAuth 2.0 access token, downscoped | A Credential Access Boundary: `roles/storage.objectUser` on the bucket, on the condition `resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX')` | Sends it as `Authorization: Bearer` (the XML API) |
+| `azure`: Azure Blob Storage | A user delegation SAS | Its scope: the prefix's directory (`sr=d`, with `sdd` its number of path segments) and the permissions `rw` | Makes it each blob's query |
+
+Shorter ways don't keep a tenant to its prefix. Cloud Storage takes S3's
+signatures too, made with HMAC keys, but an HMAC key belongs to an account,
+lives until it is deleted, and can't be narrowed per tenant. Azure has no
+S3 API at all. End a prefix with `/` everywhere: Azure's covers whole path
+segments, and on S3 and Cloud Storage `tenant-1` would reach `tenant-10/`
+too.
+
+**One URL can't do it.** A presigned URL, S3's or a Cloud Storage signed
+URL, is a signature over one method and one key: there is no presigned
+prefix, and a URL signed for `tenant-1/` opens nothing under it. (A POST
+policy can cover a prefix, but only for uploads.) Access to a part of a
+bucket is delegated object by object, which costs a round trip to the
+client for every batch of objects a run fetches or stores, or with a
+credential that names the prefix. An Azure SAS is the second kind, for all
+that it is written as a query string. The plugins take credentials: a run
+costs the client nothing while it goes.
 
 **The store enforces the prefix.** The server holds the credentials for as
 long as they live, and the store can't check that an object is what its
@@ -144,9 +163,11 @@ stores only what its runs changed.
   with the layer. Open every later version with the same layers: what it
   has of them is nowhere else. An object is read from the first layer whose
   version names it, so a layer made from another comes after it.
-- A layer is only read. With S3, credentials for one need `s3:GetObject`
-  on its prefix and nothing else, and every tenant can be given the same ones, and
-  the same `cache_key`: what they read of it is the same.
+- A layer is only read. Credentials for one need to read its prefix and
+  nothing else (`s3:GetObject`, `roles/storage.objectViewer`, a SAS with
+  `sp=r`), and every tenant can be given the same ones, and the same
+  `cache_key`: what they read of it is the same. A layer can be in another
+  store than the disk, in another cloud.
 
 ## Using it from Rust
 
@@ -237,9 +258,18 @@ A store plugin is a WebAssembly component that exports
 [`eryx:object-store/objects`](../crates/eryx-disk/wit/object-store.wit): a
 `store` opened with the request's config, and `get-many` and `put-many` of
 objects by hash. It is what knows a kind of store (S3's URLs and
-signatures, `eryx-store-s3`), so the host knows none: no cloud's code, SDK
-or credentials format is in eryx-disk or eryx-server, and another store is
-another plugin, not another release of either.
+signatures, Cloud Storage's token, Azure's SAS), so the host knows none: no
+cloud's code, SDK or credentials format is in eryx-disk or eryx-server, and
+another store is another plugin, not another release of either.
+
+Each plugin in `crates/eryx-store-plugins` (`s3`, `gcs`, `azure`) is only
+what its store adds to what their `http` crate shares: where an object is,
+and what authorizes a request for it (an `HttpStore`). The crate has the
+export, each call's requests made together over `wasi:http` and made again
+when the store may have failed by chance (a 5xx, a 429), and what goes
+wrong, in words that never quote a request or the store's answer, as
+either can carry the credential. Each config is JSON, and a refusal of one
+names a missing field and quotes nothing of it.
 
 - **The host decides which objects.** A plugin is only asked for hashes the
   disk chose, and every object it returns is checked against its hash
@@ -448,11 +478,17 @@ next run installs again from that store, downloading nothing
 
 - `eryx-disk`: the disk against a store that counts, fails or lies; layers,
   each with its own store and cache; the manifest format byte for byte.
-  `tests/plugin.rs` runs the S3 plugin against a store in the test: a disk
-  in it, requests at once, a host the policy refuses, a config refused
-  without being quoted. One test makes the same calls with the
-  same lengths and different bytes twice, and requires the host to do
-  exactly the same both times.
+  `tests/plugin.rs` runs each store plugin against a store in the test: a
+  disk in it, what each request carries, requests at once, a host the
+  policy refuses, a store that refuses, a config refused without being
+  quoted. Ignored by default, it runs each against its service: S3 (which
+  checks signatures), Cloud Storage with tokens it has downscoped to a
+  prefix, and Azure Blob Storage or Azurite; it checks that the credential
+  reaches nothing beside what it was made for. One test makes the same
+  calls with the same lengths and different bytes twice, and requires the
+  host to do exactly the same both times.
+- `eryx-store-plugins`: each plugin's requests and the configs it refuses,
+  natively; S3's signing against AWS's published example.
 - `eryx-diskfs`: each operation, open files outliving their names, and the
   filesystem against a model of one under random operations, with syncs,
   remounts and runs cut off at their last flush in between
@@ -466,9 +502,10 @@ next run installs again from that store, downloading nothing
   on a disk, links included, across runs; git cloning into one and pnpm
   installing into one (ignored by default).
 - `eryx-server` (`tests/disks.rs`): over gRPC, with the test as the client
-  and as an object store that takes only requests signed for it, reached
-  through the S3 plugin. Each store,
-  across runs; a disk made from a layer; links across runs and mounts; a
+  and as an object store that takes only requests signed for it, or that
+  carry its Cloud Storage token or Azure SAS, reached through the plugins.
+  Each store, across runs; a disk made from a layer, and one in Azure made
+  from a layer in Cloud Storage; links across runs and mounts; a
   store that fails or hands out other bytes; failed, suspended and timed-out
   runs; the cache and the hot list; the shipped binary with its flags.
   `tests/disks_s3.rs` (ignored by default) clones a repository into a disk
