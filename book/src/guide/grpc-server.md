@@ -18,6 +18,8 @@ The plain tags (`latest`, `X.Y.Z`, `X.Y`) are the image with every guest languag
 
 The image sets `ENTRYPOINT ["eryx-server"]` and listens on `[::]:50051` (metrics on `9090`); it's built from `crates/eryx-server/Dockerfile`. It runs as the unprivileged user `eryx` (UID/GID `10001`), so it works under Kubernetes' `runAsNonRoot`. The embedded runtime and stdlib are extracted at startup to `$XDG_CACHE_HOME/eryx` or `~/.cache/eryx`, falling back to `$TMPDIR/eryx-<uid>` when those can't be created. With a read-only root filesystem, mount a writable `/tmp` (or set `XDG_CACHE_HOME` to a writable directory).
 
+The image also has the `eryx-precompile` of the same build at `/usr/local/bin/eryx-precompile`. A `.cwasm` only loads in the eryx and wasmtime that compiled it, so an image built `FROM` this one, with packages preinitialized (`eryx-precompile compile --preinit --site-packages ...`) or commands precompiled, can use it and needs no release download. That works for the images built from `main` too (tagged `main` and with the commit's short hash), which have no release.
+
 To build from source instead, the server is the `eryx-server` binary in the `eryx-server` crate. Build it with the `embedded` and `preinit` features so the runtime and stdlib are baked in:
 
 ```bash
