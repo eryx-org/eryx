@@ -47,6 +47,7 @@ use brush_core::extensions::{
 use brush_core::openfiles::OpenFiles;
 use brush_core::processes::{ChildProcess, LaunchRequest};
 use brush_core::tasks::TaskHandle;
+use brush_core::traps::TrapSignal;
 use brush_core::{
     ExecutionContext, ExecutionParameters, ExecutionResult, ShellExtensions, SourceInfo, builtins,
     error,
@@ -321,8 +322,7 @@ fn take_result(shell: &mut Shell) -> String {
 /// First line of every snapshot: what wrote the serialized `Shell`. Bump the
 /// brush part with the brush pin in Cargo.toml when the pin changes what
 /// brush serializes, and the version when the guest's own state changes.
-/// (85210c63 and ed2d9a0c changed only jobs and file tests, which aren't
-/// serialized.)
+/// (85210c63, ed2d9a0c and 9c6e8981 changed nothing brush serializes.)
 const STATE_FORMAT: &str = "eryx-shell-state/1 brush@25210fd6";
 
 /// Start of a `restore-state` error for a snapshot in another state format,
@@ -383,13 +383,25 @@ impl Guest for Sandbox {
             }
         }
         let (status, stopped) = run_local(async {
-            let status = shell
+            let mut status = shell
                 .run_string(
                     code,
                     &SourceInfo::default(),
                     &ExecutionParameters::default(),
                 )
                 .await;
+            // The code ends as a script does, so its EXIT trap runs (and an
+            // `exit` there is its status), before the implicit `wait` below
+            // so that it can stop jobs. It's used up: a session's next
+            // execution doesn't run it again.
+            match shell.on_exit().await {
+                Ok(Some(code)) => status = Ok(ExecutionResult::new(code)),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = shell.display_error(&mut shell.stderr(), &e);
+                }
+            }
+            shell.traps_mut().remove_handlers(TrapSignal::Exit);
             // Jobs can't outlive the execution (the guest only runs during
             // one), so it ends with an implicit `wait`.
             let time_left = eryx::process::execution::time_left();
@@ -708,6 +720,9 @@ fn spawn_child(
         Err(e) => return Err(std::io::Error::other(format!("{name}: {}", e.name()))),
     };
     let mut files = request.open_files;
+    // Our own messages about the child go where its stderr does, so that
+    // `2>/dev/null` or `2>&1` applies to them too.
+    let stderr_file = files.try_fd(OpenFiles::STDERR_FD).cloned();
     // The pumps and the wait run as tasks of their own, concurrently with
     // each other and the rest of the pipeline.
     // In the job's task tree, so that `kill` stops them, and cancelling the
@@ -717,21 +732,46 @@ fn spawn_child(
     let (_, err) = jobs::spawn_local(drain(stderr, files.remove_fd(OpenFiles::STDERR_FD)));
     let (_, wait) = jobs::spawn_local(async move { child.wait().await });
     Ok(ChildProcess::from_future(async move {
+        // A local, not a capture, so it's dropped (closing a pipe it may
+        // be) when this returns, not whenever the future is.
+        let mut stderr_file = stderr_file;
         let code = match wait.await.map_err(std::io::Error::other)? {
             Ok(code) => u8::try_from(code & 0xff).unwrap_or(1),
             // It crashed (e.g. trapped, or failed to grow its memory):
             // a failed command, as a process killed by SIGABRT would be.
             Err(e) => {
-                eprintln!("{name}: {}", e.name());
+                complain(&mut stderr_file, format_args!("{name}: {}", e.name()));
                 134
             }
         };
         // Its stdin is no use once it has exited.
         feed.abort();
-        out.await.map_err(std::io::Error::other)??;
-        err.await.map_err(std::io::Error::other)??;
+        let out = out.await.map_err(std::io::Error::other)?;
+        let err = err.await.map_err(std::io::Error::other)?;
+        // Its output couldn't be written (a redirect to a full disk): the
+        // command fails, as a process whose own write failed would, rather
+        // than the error ending the script. The pump has dropped the
+        // stream, so the child saw its writes fail and stopped.
+        if let Err(e) = out.and(err) {
+            complain(&mut stderr_file, format_args!("{name}: write error: {e}"));
+            return Ok(ExecutionResult::new(code.max(1)));
+        }
         Ok(ExecutionResult::new(code))
     }))
+}
+
+/// Write the shell's own message about a child to the child's stderr.
+fn complain(
+    stderr: &mut Option<brush_core::openfiles::OpenFile>,
+    message: std::fmt::Arguments<'_>,
+) {
+    use std::io::Write as _;
+    match stderr {
+        Some(file) => {
+            let _ = writeln!(file, "{message}");
+        }
+        None => eprintln!("{message}"),
+    }
 }
 
 /// Copy `file` into a child's stdin until either ends.
@@ -745,6 +785,18 @@ async fn feed(
     };
     let mut buf = vec![0; 64 * 1024];
     loop {
+        // Read only once the child wants input (the host completes a
+        // zero-length write then): what a child never reads stays in `file`
+        // for the next command, as with a shared descriptor
+        // (`while read x; do cmd; done < file`). A child that reads some
+        // still takes the whole chunk: `head -n1` in that loop eats the
+        // rest, where bash would seek the file back.
+        if !matches!(
+            stdin.write(Vec::new()).await.0,
+            wit_bindgen::StreamResult::Complete(_)
+        ) {
+            return;
+        }
         match file.read(&mut buf) {
             Ok(0) => return,
             Ok(n) => {
@@ -787,6 +839,8 @@ async fn drain(
                 // A reader that went away (`| head`) is not this command's
                 // failure: drop the stream, so the child sees a broken pipe.
                 Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+                // Anything else (ENOSPC) is the command's failure; see
+                // `spawn_child`.
                 Err(e) => return Err(e),
             }
             // Let the reader catch up before reading more from the child. A

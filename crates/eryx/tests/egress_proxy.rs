@@ -185,6 +185,7 @@ print('tls:', fetch('https://api.example.com/a?b=c'))
 print('plain:', fetch('http://api.example.com:8080/plain'))
 print('post:', fetch('https://API.Example.com.:8443/post', data=b'hello', method='POST'))
 print('loopback:', fetch('http://127.0.0.1:9/x'))
+print('unescaped:', fetch('https://api.example.com/runs?created=>=2026-12-01'))
 "
         ),
     )
@@ -206,10 +207,17 @@ print('loopback:', fetch('http://127.0.0.1:9/x'))
         out.contains("loopback: 200 GET http://127.0.0.1:9/x HTTP/1.1"),
         "{out}"
     );
+    // As written: clients send characters RFC 3986 wants escaped.
+    assert!(
+        out.contains(
+            "unescaped: 200 GET https://api.example.com/runs?created=>=2026-12-01 HTTP/1.1"
+        ),
+        "{out}"
+    );
     assert!(!out.contains("egress-token"), "{out}");
 
     let requests = seen.lock().unwrap().clone();
-    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert_eq!(requests.len(), 5, "{requests:?}");
     for head in &requests {
         assert_eq!(
             head.to_ascii_lowercase()

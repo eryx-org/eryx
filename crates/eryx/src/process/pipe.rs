@@ -45,6 +45,7 @@ pub(super) fn pipe(capacity: usize) -> (Writer, Reader) {
             buf: BytesMut::new(),
             writers: 1,
             readers: 1,
+            wanted: false,
             readable: Vec::new(),
             writable: Vec::new(),
         }),
@@ -62,9 +63,21 @@ struct State {
     /// Live handles of each end.
     writers: usize,
     readers: usize,
+    /// Whether a reader found the pipe empty since the last write: it wants
+    /// input. A child's stdin is fed only then, so the shell's stdin isn't
+    /// drained into a child that never reads it (`while read` loops).
+    wanted: bool,
     /// Tasks waiting for data (or end of file), and for space (or no reader).
     readable: Vec<Waker>,
     writable: Vec<Waker>,
+}
+
+/// A reader found the pipe empty: wake a writer waiting for it to want input.
+fn want(state: &mut State) {
+    if !state.wanted {
+        state.wanted = true;
+        wake(&mut state.writable);
+    }
 }
 
 fn wake(wakers: &mut Vec<Waker>) {
@@ -109,6 +122,9 @@ impl Shared {
             register(&mut state.writable, cx);
             return Poll::Pending;
         }
+        if n > 0 {
+            state.wanted = false;
+        }
         state.buf.extend_from_slice(&data[..n]);
         wake(&mut state.readable);
         Poll::Ready(Some(n))
@@ -122,6 +138,7 @@ impl Shared {
             if state.writers == 0 || out.is_empty() {
                 return Poll::Ready(0);
             }
+            want(&mut state);
             register(&mut state.readable, cx);
             return Poll::Pending;
         }
@@ -188,6 +205,20 @@ impl Writer {
 
     pub(super) fn poll_write(&self, cx: &Context<'_>, data: &[u8]) -> Poll<Option<usize>> {
         self.0.poll_write(cx, data)
+    }
+
+    /// Wait for a reader to want input: `true` once one finds the pipe
+    /// empty, `false` once there's no reader.
+    pub(super) fn poll_wanted(&self, cx: &Context<'_>) -> Poll<bool> {
+        let mut state = self.0.state();
+        if state.readers == 0 {
+            return Poll::Ready(false);
+        }
+        if state.wanted {
+            return Poll::Ready(true);
+        }
+        register(&mut state.writable, cx);
+        Poll::Pending
     }
 }
 
@@ -292,6 +323,7 @@ impl Pollable for Reader {
             if state.writers == 0 || !state.buf.is_empty() {
                 Poll::Ready(())
             } else {
+                want(&mut state);
                 register(&mut state.readable, cx);
                 Poll::Pending
             }
@@ -304,11 +336,11 @@ impl InputStream for Reader {
     fn read(&mut self, size: usize) -> StreamResult<Bytes> {
         let mut state = self.0.state();
         if state.buf.is_empty() {
-            return if state.writers == 0 {
-                Err(StreamError::Closed)
-            } else {
-                Ok(Bytes::new())
-            };
+            if state.writers == 0 {
+                return Err(StreamError::Closed);
+            }
+            want(&mut state);
+            return Ok(Bytes::new());
         }
         let n = size.min(state.buf.len());
         let data = state.buf.split_to(n).freeze();

@@ -116,6 +116,49 @@ result='{"sum": 3}'
     assert_eq!(out.result.as_deref(), Some("{\"sum\": 3}"));
 }
 
+/// `$$` and `BASHPID` are a fixed 1 (std's process ID panics on wasm), so
+/// temp names built from them work.
+#[tokio::test]
+async fn pid_variables_expand() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+
+    let out = sandbox
+        .execute("f=/tmp/out.$$; echo hi > \"$f\"; read -r l < \"$f\"; echo \"$l $$ $BASHPID $f\"")
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), "hi 1 1 /tmp/out.1\n");
+}
+
+/// printf formats an argument that isn't a number as far as it can (0, or
+/// 3 for 3.5), says so on stderr and returns 1, as bash does, instead of
+/// panicking for want of an argv[0] to name itself by.
+#[tokio::test]
+async fn printf_invalid_number_fails_and_continues() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+
+    let out = sandbox
+        .execute(
+            "printf '%d\\n' abc; echo \"rc=$?\"; printf '%d\\n' ''; echo \"rc=$?\"; \
+             printf '%d\\n' 3.5; echo \"rc=$?\"; printf '%.2f\\n' abc; echo \"rc=$?\"; \
+             printf '%d\\n' 7; echo \"rc=$?\"; sh -c \"printf '%d\\n' x\"; echo \"rc=$?\"",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "0\nrc=1\n0\nrc=1\n3\nrc=1\n0.00\nrc=1\n7\nrc=0\n0\nrc=1\n"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("'abc'"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 5, "{stderr}");
+}
+
 /// `cd` says which directory it couldn't change to and why, as bash does,
 /// and still changes to one that's there.
 #[tokio::test]
@@ -926,6 +969,51 @@ async fn the_shell_tmp_survives_a_session_reset() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "kept\n");
 }
 
+/// Globs under `dir`: a trailing `/` matches only directories, and with
+/// `globstar`, `**` matches any depth, none included.
+const GLOB_SCRIPT: &str = r#"
+mkdir -p "$D/d/sub" "$D/a/b/c"
+: > "$D/d/app.log"; : > "$D/a/x.py"; : > "$D/a/b/y.py"; : > "$D/a/b/c/z.py"
+cd "$D/d" && for x in */; do echo "dir:$x"; done
+[ -e app.log/ ] || echo "app.log/ missing"
+cd "$D" && shopt -s globstar && echo a/**/*.py
+"#;
+
+const GLOB_EXPECTED: &str = "dir:sub/\napp.log/ missing\na/b/c/z.py a/b/y.py a/x.py\n";
+
+#[tokio::test]
+async fn globs_match_like_bash_in_tmp() {
+    let Some(executor) = shell_executor() else {
+        return;
+    };
+    let out = SessionExecutor::new(executor, &[])
+        .await
+        .unwrap()
+        .execute(format!("D=/tmp/globs\n{GLOB_SCRIPT}"))
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), GLOB_EXPECTED);
+}
+
+#[cfg(feature = "unstable-vfs")]
+#[tokio::test]
+async fn globs_match_like_bash_in_a_host_volume() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let host = tempfile::tempdir().unwrap();
+    let sandbox = builder
+        .with_volume(eryx::VolumeMount::new(host.path(), "/work"))
+        .build()
+        .unwrap();
+    let out = sandbox
+        .execute(&format!("D=/work\n{GLOB_SCRIPT}"))
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), GLOB_EXPECTED);
+}
+
 /// A single-file volume at the top level doesn't hide the root: `/` still
 /// lists, `/dev` is still there, and the file is served.
 #[cfg(feature = "unstable-vfs")]
@@ -1091,6 +1179,93 @@ async fn python3_writes_large_output_whole() {
     assert!(stdout.contains("out\n"), "{stdout}");
     assert!(
         out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A process substitution given as an argument reaches child commands,
+/// builtins and `python3` as a file: `/dev/fd/63` is the shell's own, which
+/// no child can open. `<(...)` runs first, `>(...)` once its command is done,
+/// and the temporary files go afterwards.
+#[tokio::test]
+async fn process_substitutions_are_files_children_can_open() {
+    let Some(builder) = python_shell() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+    let out = sandbox
+        .execute(
+            r#"
+comm -3 <(printf 'a\nb\n') <(printf 'a\nc\n')
+cat <(echo one) <(echo two)
+wc -l < <(seq 3); n=$(wc -l <(seq 4)); echo "${n%% *}"
+paste -d, <(printf '1\n2\n') <(printf 'x\ny\n')
+source <(echo 'sourced=yes'); echo "sourced=$sourced"
+echo teed | tee >(tr a-z A-Z) >/dev/null
+seq 1 100000 | md5sum; md5sum < <(seq 1 100000); cat <(seq 1 100000) | md5sum
+python3 <(echo 'print("py")')
+echo <(true) | grep -c '^/tmp/'
+ls -A /tmp
+"#,
+        )
+        .await
+        .unwrap();
+    // `ls -A /tmp` lists nothing: the temporary files are gone.
+    let sum = "dea9193b768319cbb4ff1a137ac03113  -\n";
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        format!("b\n\tc\none\ntwo\n3\n4\n1,x\n2,y\nsourced=yes\nTEED\n{sum}{sum}{sum}py\n1\n"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A `<(...)` that fills the VFS quota fails on its own: its command reads
+/// what fitted, the script goes on, and the temporary file is removed.
+#[tokio::test]
+async fn a_process_substitution_past_the_vfs_quota_fails_alone() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder
+        .with_resource_limits(eryx::ResourceLimits::default().with_max_vfs_bytes(64 * 1024))
+        .build()
+        .unwrap();
+    let out = sandbox
+        .execute(
+            r#"
+head -1 <(seq 1 1000000); echo "seq rc=$?"
+n=$(cat <(seq 1 1000000) | wc -c); [ "$n" -lt 6888896 ] && echo truncated
+head -c 3 <(printf '%*s' 200000 x | tr ' ' y); echo " printf rc=$?"
+ls -A /tmp; echo after
+"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "1\nseq rc=0\ntruncated\nyyy printf rc=0\nafter\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A `<(...)` whose command then fails to start, here on a redirection,
+/// still has its temporary file removed.
+#[tokio::test]
+async fn a_process_substitution_is_removed_when_its_command_fails_to_start() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+    let out = sandbox
+        .execute("cat <(echo data) < /missing; ls -A /tmp; echo after")
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "after\n",
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1762,6 +1937,33 @@ async fn background_builtin_pipelines_run_and_can_be_killed() {
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
 }
 
+/// A command in a `while read` loop that never reads stdin leaves the rest
+/// of the loop's input alone, whether the loop reads a file, a pipe or a
+/// process substitution, and in a command substitution too.
+#[tokio::test]
+async fn commands_in_a_read_loop_leave_its_stdin_alone() {
+    let sandbox = python_shell().unwrap().build().unwrap();
+    let out = sandbox
+        .execute(
+            r#"
+printf '1\n2\n3\n' > /tmp/in.txt; echo x > /tmp/f.txt
+while read -r id; do head -n1 /tmp/f.txt >/dev/null; echo "file $id"; done < /tmp/in.txt
+cat /tmp/in.txt | while read -r id; do head -n1 /tmp/f.txt >/dev/null; echo "pipe $id"; done
+while read -r id; do x=$(head -n1 /tmp/f.txt); echo "subst $id $x"; done < <(cat /tmp/in.txt)
+while read -r id; do python3 -c pass; echo "py $id"; done < /tmp/in.txt
+while read -r id; do cat; echo "cat $id"; done < /tmp/in.txt
+"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "file 1\nfile 2\nfile 3\npipe 1\npipe 2\npipe 3\n\
+         subst 1 x\nsubst 2 x\nsubst 3 x\npy 1\npy 2\npy 3\n2\n3\ncat 1\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
 /// A session's next execution starts with no jobs: the last one waited for
 /// its own.
 #[tokio::test]
@@ -1942,4 +2144,221 @@ seq 10 | xargs -s 4 echo; echo "too_long=$?"
         "{stderr}"
     );
     assert_eq!(stderr, "xargs: argument line too long\n");
+}
+
+/// `mapfile` and `readarray` read lines into an array: from a file, a
+/// process substitution or a pipe, with or without `-t`, `-n` and `-s`.
+#[tokio::test]
+async fn mapfile_reads_lines_into_an_array() {
+    let (stdout, stderr) = run_shell(
+        r#"
+printf 'a\nb c\n\nd\n' > /tmp/f
+mapfile -t lines < /tmp/f; echo "${#lines[@]} [${lines[1]}] [${lines[2]}]"
+mapfile raw < /tmp/f; printf '<%s>' "${raw[@]}"; echo
+mapfile -t sub < <(printf 'x\ny\n'); echo "${#sub[@]} ${sub[*]}"
+readarray -t ra < /tmp/f; echo "${#ra[@]} ${ra[3]}"
+printf '1\n2\n3\n' | { mapfile -t piped; echo "${piped[*]}"; }
+mapfile -t -s 1 -n 2 some < /tmp/f; echo "${#some[@]} ${some[0]}"
+mapfile -t < /tmp/f; echo "${MAPFILE[0]}"
+"#,
+    )
+    .await;
+    assert_eq!(
+        stdout, "4 [b c] []\n<a\n><b c\n><\n><d\n>\n2 x y\n4 d\n1 2 3\n2 b c\na\n",
+        "{stderr}"
+    );
+    assert_eq!(stderr, "");
+}
+
+/// `pushd`, `popd` and `dirs` keep a directory stack, and move the shell's
+/// working directory as `cd` would.
+#[tokio::test]
+async fn pushd_popd_and_dirs_keep_a_directory_stack() {
+    let (stdout, stderr) = run_shell(
+        r#"
+mkdir -p /tmp/a/b; cd /
+pushd /tmp/a >/dev/null; echo "$PWD"
+pushd b >/dev/null; echo "$PWD"; dirs -l -v
+popd >/dev/null; echo "$PWD"
+pushd >/dev/null; echo "swapped $PWD"
+popd >/dev/null; popd; echo "empty=$?"
+pushd /nope 2>/dev/null; echo "missing=$? $PWD"
+"#,
+    )
+    .await;
+    assert_eq!(
+        stdout,
+        "/tmp/a\n/tmp/a/b\n 0  /tmp/a/b\n 1  /tmp/a\n 2  /\n/tmp/a\nswapped /\nempty=1\nmissing=1 /tmp/a\n",
+        "{stderr}"
+    );
+    assert_eq!(stderr, "error: popd: directory stack is empty\n");
+}
+
+/// `umask` reports and keeps a mask, octal or symbolic, though nothing in
+/// the sandbox applies it (WASI has no permission bits).
+#[tokio::test]
+async fn umask_keeps_a_mask() {
+    let (stdout, stderr) = run_shell(
+        r#"
+umask; umask -S
+umask 077; umask; umask -p
+umask g+rx,o=r; umask -S; umask
+umask 8; echo "bad=$?"
+"#,
+    )
+    .await;
+    assert_eq!(
+        stdout, "0022\nu=rwx,g=rx,o=rx\n0077\numask 0077\nu=rwx,g=rx,o=r\n0023\nbad=1\n",
+        "{stderr}"
+    );
+    assert_eq!(stderr, "umask: 8: octal number out of range\n");
+}
+
+/// The less common builtins: `builtin`, `enable`, `caller`, `times` and
+/// `help`. Not `hash`, whose `-r` would forget the host commands.
+#[tokio::test]
+async fn introspection_builtins_are_available() {
+    let (stdout, stderr) = run_shell(
+        r#"
+echo() { builtin echo "fn:$*"; }; echo hi; unset -f echo
+enable -n test; test 1 2>/dev/null; echo "disabled=$?"; enable test; test 1; echo "enabled=$?"
+inner() { caller 0 | { read -r line name _; echo "$name"; }; }; outer() { inner; }; outer
+# No `hash`: `hash -r` would forget the host commands, like `cat`.
+hash -r 2>/dev/null; echo "hash=$?"; echo still | cat
+times | { read -r shell _; echo "${shell%%m*}m"; }
+help mapfile | { read -r first; echo "$first"; }
+"#,
+    )
+    .await;
+    assert_eq!(
+        stdout,
+        "fn:hi\ndisabled=127\nenabled=0\nouter\nhash=127\nstill\n0m\nRead lines from standard input into an indexed array variable.\n",
+        "{stderr}"
+    );
+}
+
+/// Stdout of `code`, and its exit status (0 for a success).
+async fn run_status(sandbox: &Sandbox, code: &str) -> (String, i32) {
+    match sandbox.execute(code).await {
+        Ok(out) => (out.stdout_utf8().unwrap().to_owned(), 0),
+        Err(err) => {
+            let ErrorKind::ScriptFailed { exit_code, .. } = err.kind() else {
+                panic!("expected a script failure, got {err:?}");
+            };
+            let stdout = String::from_utf8_lossy(err.stdout().unwrap_or_default());
+            (stdout.into_owned(), exit_code.unwrap())
+        }
+    }
+}
+
+/// The EXIT trap runs however the execution ends, as bash's does however the
+/// shell ends, and in subshells and command substitutions; once an execution
+/// has run it, the next doesn't run it again.
+#[tokio::test]
+async fn exit_traps_run_however_the_shell_ends() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+    for (code, stdout, status) in [
+        ("trap 'echo cleanup' EXIT; echo body", "body\ncleanup\n", 0),
+        ("trap 'echo c' EXIT; exit 3", "c\n", 3),
+        ("set -e; trap 'echo c $?' EXIT; false; echo no", "c 1\n", 1),
+        ("trap 'exit 5' EXIT; true", "", 5),
+        (
+            "(trap 'echo sub' EXIT; echo in); echo out",
+            "in\nsub\nout\n",
+            0,
+        ),
+        (
+            "(set -e; trap 'echo se' EXIT; false; echo no); echo $?",
+            "se\n1\n",
+            0,
+        ),
+        ("(trap 'exit 4' EXIT; true); echo $?", "4\n", 0),
+        (
+            "x=$(trap 'echo cs' EXIT; echo v); echo \"$x\"",
+            "v\ncs\n",
+            0,
+        ),
+        ("echo \"trap 'echo n' EXIT; echo m\" | sh", "m\nn\n", 0),
+        (
+            "trap 'echo x' INT TERM HUP QUIT USR1 USR2 PIPE EXIT; echo b",
+            "b\nx\n",
+            0,
+        ),
+        (
+            "trap 'echo t' SIGTERM 15; trap -p TERM",
+            "trap -- 'echo t' SIGTERM\n",
+            0,
+        ),
+    ] {
+        assert_eq!(
+            run_status(&sandbox, code).await,
+            (stdout.to_owned(), status),
+            "{code}"
+        );
+    }
+
+    // In a session the EXIT trap runs at the end of the execution that set
+    // it, as the end of a script, and isn't left for the next.
+    let mut session = SessionExecutor::new(shell_executor().unwrap(), &[])
+        .await
+        .unwrap();
+    let out = session
+        .execute("trap 'echo bye' EXIT; echo one")
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(out.stdout, b"one\nbye\n");
+    let out = session.execute("echo two").run().await.unwrap();
+    assert_eq!(out.stdout, b"two\n");
+}
+
+/// RETURN traps run as a function or sourced script returns, and ERR traps
+/// for a failed command.
+#[tokio::test]
+async fn return_and_err_traps_run() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+    for (code, expected) in [
+        (
+            "f() { trap 'echo ret' RETURN; echo f; return 3; }; f; echo after $?",
+            "f\nret\nafter 3\n",
+        ),
+        // A function doesn't see its caller's RETURN trap (without set -T).
+        (
+            "f() { trap 'echo ret $FUNCNAME' RETURN; g; echo f; }; g() { echo g; }; f",
+            "g\nf\nret f\n",
+        ),
+        (
+            "echo 'echo in' > /tmp/s.sh; trap 'echo ret' RETURN; . /tmp/s.sh; echo after",
+            "in\nret\nafter\n",
+        ),
+        (
+            "trap 'echo err $?' ERR; false; echo after",
+            "err 1\nafter\n",
+        ),
+        (
+            "trap 'echo err' ERR; f() { false; }; f; echo after",
+            "err\nafter\n",
+        ),
+    ] {
+        assert_eq!(
+            run_status(&sandbox, code).await,
+            (expected.to_owned(), 0),
+            "{code}"
+        );
+    }
+    // An `exit` in a RETURN trap exits the shell.
+    assert_eq!(
+        run_status(
+            &sandbox,
+            "f() { trap 'exit 7' RETURN; echo body; }; f; echo after"
+        )
+        .await,
+        ("body\n".to_owned(), 7)
+    );
 }

@@ -3209,6 +3209,10 @@ impl ChildRun {
             .stderr(self.stderr)
             .allow_ip_name_lookup(false)
             .allow_udp(false);
+        // A shell needs an argv[0] (see `add_shell_env`).
+        if executor.language() == crate::Language::Shell {
+            wasi.args(&self.argv);
+        }
         let vfs = match crate::session::executor::command_vfs_context(executor, self.vfs) {
             Ok(vfs) => vfs,
             Err(e) => {
@@ -3292,9 +3296,16 @@ impl<D> StreamConsumer<D> for PipeConsumer {
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let mut src = src.as_direct(store);
         let buf = src.remaining()?;
-        // A zero-length write asks whether the pipe is writable; say yes.
+        // A zero-length write waits for the child to want input: the shell
+        // feeds a child its stdin only then, so a child that never reads it
+        // leaves it for the next command.
         if buf.is_empty() {
-            return Poll::Ready(Ok(StreamResult::Completed));
+            return match self.0.poll_wanted(cx) {
+                Poll::Ready(true) => Poll::Ready(Ok(StreamResult::Completed)),
+                Poll::Ready(false) => Poll::Ready(Ok(StreamResult::Dropped)),
+                Poll::Pending if finish => Poll::Ready(Ok(StreamResult::Cancelled)),
+                Poll::Pending => Poll::Pending,
+            };
         }
         match self.0.poll_write(cx, buf) {
             Poll::Ready(Some(n)) => {

@@ -79,6 +79,21 @@ async fn pipelines_spawn_child_components() {
     assert_eq!(out.stdout_utf8().unwrap(), "HI\nLO\nx=SUB\n");
 }
 
+/// `mapfile` reads a child's output whole, from a process substitution or a
+/// pipe, waiting for lines the child hasn't written yet.
+#[tokio::test]
+async fn mapfile_reads_a_childs_output() {
+    let sandbox = shell().with_command("upper", test_cmd()).build().unwrap();
+    let out = sandbox
+        .execute(
+            "mapfile -t a < <(printf '%s\\n' x{1..5000} | upper); echo \"${#a[@]} ${a[0]} ${a[4999]}\"\n\
+             printf 'p\\nq\\n' | upper | { readarray -t b; echo \"${b[*]}\"; }",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), "5000 X1 X5000\nP Q\n");
+}
+
 /// The shell's commands are counted by registered name and outcome: a
 /// trapping command apart from one exiting non-zero, and a spawn of a name
 /// that isn't registered as `not_found`, without the name. (The shell finds
@@ -661,6 +676,57 @@ async fn pipelines_stream_between_children() {
         .await
         .unwrap();
     assert_eq!(out.stdout_utf8().unwrap(), "y\ny\n20000000\n");
+}
+
+/// A child's output redirected past the VFS quota fails that command, with
+/// ENOSPC on its stderr, and the script carries on, as on a full disk; the
+/// file stays within the quota, and the message follows the command's
+/// stderr. A builtin writing past it fails the same way.
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn a_redirect_past_the_quota_fails_the_command_not_the_script() {
+    let sandbox = shell()
+        .with_command("tc", test_cmd())
+        .with_resource_limits(ResourceLimits::default().with_max_vfs_bytes(256 * 1024))
+        .build()
+        .unwrap();
+    let out = sandbox
+        .execute(
+            r#"
+head -c 1M /dev/zero > /tmp/big || echo "head failed $?"
+head -c 1M /dev/zero 2>/dev/null > /tmp/big || echo "quiet head failed $?"
+tc yes > /tmp/big || echo "tc failed $?"
+wc -c < /tmp/big
+rm /tmp/big
+for i in {1..64}; do printf '%*s' 8192 x; done > /tmp/b || echo "printf failed"
+echo after
+"#,
+        )
+        .await
+        .unwrap();
+    let stdout = out.stdout_utf8().unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 6, "{out:?}");
+    assert_eq!(
+        lines[..3],
+        ["head failed 1", "quiet head failed 1", "tc failed 1"],
+        "{out:?}"
+    );
+    let size: u64 = lines[3].trim().parse().unwrap();
+    assert!(size <= 256 * 1024, "{size}");
+    assert_eq!(lines[4..], ["printf failed", "after"], "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .matches("head: write error: No space left on device")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("tc: write error: No space left on device"),
+        "{stderr}"
+    );
 }
 
 /// A child's output pump waits for the next stage to catch up, so a fast
@@ -1841,7 +1907,8 @@ async fn nested_spawns_stop_at_the_depth_limit() {
 /// A child that spawns runs `sh` and `bash` (as git does for aliases and
 /// hooks): the embedded shell as a command, with the args, stdin, env and
 /// directory it's given, exiting with its script's status. It runs the
-/// commands its spawner may, and waits for its background jobs.
+/// commands its spawner may, and waits for its background jobs. Its printf
+/// can name itself by its argv[0] when an argument isn't a number.
 #[tokio::test]
 async fn spawning_children_run_sh_and_bash() {
     let sandbox = shell().with_command("tc", spawning_cmd()).build().unwrap();
@@ -1858,13 +1925,14 @@ cd /tmp && FOO=bar tc spawn sh -c 'echo "$FOO $(pwd)"'
 tc spawn sh -c 'echo hi | tc; tc exit 3; echo "inner=$?"'
 tc spawn sh -c '{ sleep 0.1; echo late; } & echo early'
 tc spawn sh -c 'nope'; echo "status=$?"
+tc spawn sh -c 'printf "%d\n" x; echo "rc=$?"'
 "#,
     )
     .await;
     assert_eq!(
         out,
-        "3\nme a\nstatus=7\na-b\nstatus=4\nfrom stdin\nbar /tmp\nHI\ninner=3\nearly\nlate\nstatus=127\n\
-         bye\nerror: command not found: nope\n"
+        "3\nme a\nstatus=7\na-b\nstatus=4\nfrom stdin\nbar /tmp\nHI\ninner=3\nearly\nlate\nstatus=127\n0\nrc=1\n\
+         bye\nerror: command not found: nope\nsh: 'x': expected a numeric value\n"
     );
 }
 
