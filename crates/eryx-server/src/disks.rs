@@ -12,7 +12,8 @@
 //!
 //! - A store plugin of the operator's (`--disk-store-plugin`), with the
 //!   config the client sent: a WebAssembly component that moves objects to
-//!   and from its store, such as eryx-store-s3 for S3 ([`StorePlugin`]).
+//!   and from its store, such as those for S3, Cloud Storage and Azure Blob Storage in
+//!   crates/eryx-store-plugins ([`StorePlugin`]).
 //! - A directory of the server's own (`--disk-store-dir`).
 //!
 //! A disk can be made from layers: versions in stores of their own, read

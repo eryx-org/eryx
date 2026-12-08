@@ -248,19 +248,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
-name = "eryx-store-s3"
+name = "eryx-store-azure"
 version = "0.0.0"
 dependencies = [
- "aws-credential-types",
- "aws-sigv4",
+ "eryx-store-http",
+ "serde",
+ "url",
+]
+
+[[package]]
+name = "eryx-store-gcs"
+version = "0.0.0"
+dependencies = [
+ "eryx-store-http",
+ "serde",
+]
+
+[[package]]
+name = "eryx-store-http"
+version = "0.0.0"
+dependencies = [
  "futures",
  "hex",
- "http",
  "serde",
  "serde_json",
  "url",
  "wasip3",
  "wit-bindgen 0.63.0",
+]
+
+[[package]]
+name = "eryx-store-s3"
+version = "0.0.0"
+dependencies = [
+ "aws-credential-types",
+ "aws-sigv4",
+ "eryx-store-http",
+ "http",
+ "serde",
+ "url",
 ]
 
 [[package]]

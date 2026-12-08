@@ -12,12 +12,13 @@ mod common;
 use std::sync::atomic::Ordering;
 
 use common::{
-    Client, ObjectServer, disk, disks_service, disks_service_with_s3_plugin, exchange, hex_hash,
-    python, s3_plugin_store, server_layer, server_store, start, start_with, stdout,
+    Client, ObjectServer, disk, disks_service, disks_service_with_policy, exchange, hex_hash,
+    plugin_store, python, s3_plugin_store, server_layer, server_store, start, start_with, stdout,
 };
 use eryx_server::disks::DiskLimits;
 use eryx_server::proto::eryx::v1::{
-    Capability, ExecuteRequest, FailureKind, GetInfoRequest, Language, Mount, PluginStore, disk,
+    Capability, DiskLayer, ExecuteRequest, FailureKind, GetInfoRequest, Language, Mount,
+    PluginStore, disk, disk_layer,
 };
 
 /// Files written in one run are there in the next, which opens the root the
@@ -201,6 +202,91 @@ async fn the_shell_works_in_a_disk() {
     assert!(!second.result.disks[0].changed);
 }
 
+/// Through the Cloud Storage and Azure plugins: a disk in Azure made from a
+/// version in Cloud Storage, each request carrying its store's credential.
+#[tokio::test]
+async fn disks_live_in_cloud_storage_and_azure() {
+    let store = ObjectServer::start().await;
+    let channel = start().await;
+    let gcs = || plugin_store("gcs", &store.gcs("base"));
+
+    let first = exchange(
+        channel.clone(),
+        python(
+            "open('/mnt/home/a.txt', 'w').write('kept in gcs')",
+            vec![disk("/mnt/home", &[], Some(disk::Store::Plugin(gcs())))],
+        ),
+    )
+    .await;
+    stdout(&first.result);
+    let base = first.result.disks[0].root.clone();
+    assert!(store.has("base", &base));
+    let seen = store.seen();
+    assert!(!seen.is_empty());
+    for request in &seen {
+        // The token, sent as it came, and nothing in the URL.
+        assert_eq!(
+            request.authorization.as_deref(),
+            Some("Bearer ya29.a-test-token"),
+            "{request:?}"
+        );
+        assert!(request.query.is_empty(), "{request:?}");
+    }
+
+    let on_azure = |root: &[u8]| {
+        let mut on_azure = disk(
+            "/mnt/home",
+            root,
+            Some(disk::Store::Plugin(plugin_store(
+                "azure",
+                &store.azure("tenant 3/home"),
+            ))),
+        );
+        on_azure.layers = vec![DiskLayer {
+            root: base.clone(),
+            store: Some(disk_layer::Store::Plugin(gcs())),
+            cache_key: String::new(),
+        }];
+        on_azure
+    };
+    let second = exchange(
+        channel.clone(),
+        python(
+            "print(open('/mnt/home/a.txt').read())\n\
+             open('/mnt/home/b.txt', 'w').write('kept in azure')",
+            vec![on_azure(&base)],
+        ),
+    )
+    .await;
+    assert_eq!(stdout(&second.result), "kept in gcs\n");
+    let root = second.result.disks[0].root.clone();
+    assert!(store.has("tenant 3/home", &root));
+    let to_azure: Vec<_> = store
+        .seen()
+        .into_iter()
+        .filter(|request| request.path.starts_with("/disks/tenant 3/home/"))
+        .collect();
+    assert!(to_azure.iter().any(|request| request.method == "PUT"));
+    for request in &to_azure {
+        // The SAS, as it was sent, and no token.
+        assert_eq!(
+            request.query, "sv=2025-07-05&sr=d&sp=rw&sig=bm90LWEtc2lnbmF0dXJl",
+            "{request:?}"
+        );
+        assert_eq!(request.authorization, None);
+    }
+
+    let third = exchange(
+        channel,
+        python(
+            "print(open('/mnt/home/a.txt').read(), open('/mnt/home/b.txt').read())",
+            vec![on_azure(&root)],
+        ),
+    )
+    .await;
+    assert_eq!(stdout(&third.result), "kept in gcs kept in azure\n");
+}
+
 /// Through the S3 plugin, each request is signed with the credentials the
 /// client sent, and the objects are where the credentials' prefix says.
 #[tokio::test]
@@ -249,7 +335,7 @@ async fn the_s3_plugin_signs_with_the_clients_credentials() {
 
     // Credentials the store doesn't take: the disk can't be opened, and
     // neither the status' text nor the result quotes a URL or a key.
-    store.state.refuse_s3.store(true, Ordering::Relaxed);
+    store.state.refuse.store(true, Ordering::Relaxed);
     let refused = exchange(
         channel,
         python("print('ran')", vec![disk("/mnt/home", &left.root, s3())]),
@@ -308,7 +394,7 @@ async fn a_store_plugin_reaches_only_what_it_is_let() {
     );
 
     // A plugin whose policy doesn't allow the store's host never reaches it.
-    let fenced = start_with(disks_service_with_s3_plugin(eryx_disk::PluginPolicy {
+    let fenced = start_with(disks_service_with_policy(eryx_disk::PluginPolicy {
         allowed_hosts: vec!["*.amazonaws.com".to_string()],
         ..eryx_disk::PluginPolicy::default()
     }))
@@ -562,12 +648,12 @@ async fn bad_disks_are_refused() {
         (
             with(&|v| {
                 v.store = Some(disk::Store::Plugin(PluginStore {
-                    kind: "gcs".into(),
+                    kind: "ftp".into(),
                     config: Vec::new(),
                 }));
             }),
             vec![],
-            "disks: disk \"/mnt/v\": plugin.kind \"gcs\" isn't a store plugin this server \
+            "disks: disk \"/mnt/v\": plugin.kind \"ftp\" isn't a store plugin this server \
              has (--disk-store-plugin)",
         ),
         (

@@ -21,7 +21,8 @@ names or file metadata here.
   store a plugin reaches (`StorePlugin`, feature `plugin`, on by default):
   a WebAssembly component that exports `eryx:object-store/objects`
   ([`wit/object-store.wit`](wit/object-store.wit)) and moves objects to and
-  from its store over `wasi:http`, such as `eryx-store-s3` for S3. The
+  from its store over `wasi:http`, such as those in `crates/eryx-store-plugins` for S3, Cloud Storage and
+  Azure Blob Storage. The
   host decides which objects, checks each one fetched against its hash, and
   decides which hosts a plugin may reach. A plugin runs in a Wasmtime of
   its own, apart from the sandbox and its filesystem: it sees hashes and

@@ -145,9 +145,9 @@ COPY --from=runtime /build/crates/eryx-runtime/*.cwasm crates/eryx-runtime/
 # ExecuteRequest.disks) is built first, from source: it is plain Rust for
 # wasm32-unknown-unknown, with a lock of its own. The server's build script
 # embeds what ERYX_DISK_FS_WASM names, and fails if it isn't there. So is
-# the S3 store plugin (crates/eryx-store-s3, wasm32-wasip3, a lock of its
-# own), which the image ships beside the server and names as store kind
-# "s3" (ERYX_DISK_STORE_PLUGIN below).
+# the store plugins (crates/eryx-store-plugins, wasm32-wasip3, a lock of
+# their own), which the image ships beside the server as store kinds "s3",
+# "gcs" and "azure" (ERYX_DISK_STORE_PLUGIN below).
 #
 # eryx-precompile is built last, on its own as its releases are (cargo-dist's
 # precise builds: the server's features mustn't leak into it), so that it is
@@ -162,10 +162,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
   && cargo build --release --locked --target wasm32-unknown-unknown \
   --manifest-path crates/eryx-guest-fs/Cargo.toml --target-dir target/disk-fs \
   && cargo build --release --locked --target wasm32-wasip3 \
-  --manifest-path crates/eryx-store-s3/Cargo.toml --target-dir target/store-s3 \
+  --manifest-path crates/eryx-store-plugins/Cargo.toml --workspace \
+  --target-dir target/store-plugins \
   && mkdir -p /usr/local/lib/eryx/store-plugins \
-  && cp target/store-s3/wasm32-wasip3/release/eryx_store_s3.wasm \
-  /usr/local/lib/eryx/store-plugins/s3.wasm \
+  && for kind in s3 gcs azure; do \
+  cp target/store-plugins/wasm32-wasip3/release/eryx_store_$kind.wasm \
+  /usr/local/lib/eryx/store-plugins/$kind.wasm || exit 1; done \
   && features= && for lang in ${ERYX_LANGUAGES//,/ }; do \
   [ "$lang" = python ] || features+=",eryx-server/$lang"; \
   done \
@@ -196,11 +198,12 @@ COPY --from=builder /usr/local/bin/eryx-server /usr/local/bin/eryx-server
 # precompile their runtime and commands with this rather than a release's
 # download, and a build from main has one too.
 COPY --from=builder /usr/local/bin/eryx-precompile /usr/local/bin/eryx-precompile
-# Store plugins for ExecuteRequest.disks: S3 as store kind "s3". Set
+# Store plugins for ExecuteRequest.disks: S3, Cloud Storage and Azure Blob
+# Storage as store kinds "s3", "gcs" and "azure". Set
 # ERYX_DISK_STORE_PLUGIN (KIND=PATH, comma-separated) to add or replace them,
 # and --disk-store-plugin-hosts to keep one to its service's hosts.
 COPY --from=builder /usr/local/lib/eryx/store-plugins /usr/local/lib/eryx/store-plugins
-ENV ERYX_DISK_STORE_PLUGIN="s3=/usr/local/lib/eryx/store-plugins/s3.wasm"
+ENV ERYX_DISK_STORE_PLUGIN="s3=/usr/local/lib/eryx/store-plugins/s3.wasm,gcs=/usr/local/lib/eryx/store-plugins/gcs.wasm,azure=/usr/local/lib/eryx/store-plugins/azure.wasm"
 
 ENV ERYX_LISTEN_ADDR="[::]:50051"
 

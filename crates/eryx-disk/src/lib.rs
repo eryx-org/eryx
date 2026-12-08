@@ -23,7 +23,7 @@
 //!   time.
 //! - [`StorePlugin`] reaches a store through a WebAssembly component that
 //!   exports `eryx:object-store/objects` (`wit/object-store.wit`), such as
-//!   `eryx-store-s3`. It only moves bytes: which objects, and whether what
+//!   those in `crates/eryx-store-plugins`. It only moves bytes: which objects, and whether what
 //!   came back is what was asked for, are decided here. [`DirObjects`] keeps
 //!   them in a directory.
 //!

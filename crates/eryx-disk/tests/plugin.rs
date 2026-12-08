@@ -1,10 +1,10 @@
-//! `StorePlugin` with the S3 plugin (crates/eryx-store-s3), against a store
+//! `StorePlugin` with the S3 plugin (crates/eryx-store-plugins/s3), against a store
 //! that speaks enough of S3 for a disk.
 //!
 //! Needs the plugin built first:
 //!
 //! ```text
-//! (cd crates/eryx-store-s3 && cargo build --target wasm32-wasip3 --release)
+//! (cd crates/eryx-store-plugins && cargo build --target wasm32-wasip3 --release)
 //! cargo test -p eryx-disk --features plugin --test plugin
 //! ```
 //!
@@ -28,14 +28,14 @@ fn component() -> Vec<u8> {
     let path = std::env::var("ERYX_STORE_S3_WASM").unwrap_or_else(|_| {
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../eryx-store-s3/target/wasm32-wasip3/release/eryx_store_s3.wasm"
+            "/../eryx-store-plugins/target/wasm32-wasip3/release/eryx_store_s3.wasm"
         )
         .to_string()
     });
     std::fs::read(&path).unwrap_or_else(|e| {
         panic!(
             "{path}: {e}: build it with `cargo build --target wasm32-wasip3 --release` \
-             in crates/eryx-store-s3"
+             in crates/eryx-store-plugins"
         )
     })
 }

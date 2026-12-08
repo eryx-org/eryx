@@ -9,7 +9,7 @@ exclude = [
     "crates/eryx-guest-shell",
     "crates/eryx-bundler",
     "crates/eryx-guest-fs",
-    "crates/eryx-store-s3",
+    "crates/eryx-store-plugins",
 ]
 
 # Dev tools (install via cargo or mise):

@@ -59,7 +59,7 @@ and an edit uploads a few chunks.
 | Crate | Where it runs | What it is |
 | --- | --- | --- |
 | `eryx-disk` | host | A disk: chunks by index, kept in an object store under their hash. Versions, versions made from another store's (layers), a local cache, read-ahead, and store plugins (`StorePlugin`). No paths. |
-| `eryx-store-s3` | its own Wasmtime | A store plugin for S3: a component that exports `eryx:object-store/objects` and moves objects to and from S3 over the host's `wasi:http`. |
+| `eryx-store-plugins` | its own Wasmtime | Store plugins for S3, Cloud Storage and Azure Blob Storage: components that export `eryx:object-store/objects` and move objects to and from their store over the host's `wasi:http`, on what they share (`eryx-store-http`). |
 | `eryx-diskfs` | sandbox | The filesystem kept on a disk. Plain Rust, no `unsafe`; tested natively. |
 | `eryx-guest-fs` | sandbox | `eryx-diskfs` as a component that imports a disk and a clock and exports `wasi:filesystem`. |
 | `eryx-vfs` | host | `GuestFsMount`: runs a filesystem guest under Wasmtime on a `Device`, and has the hybrid VFS route a mount's descriptors to the guest's. It passes the sandbox's paths on unread, and knows nothing of chunks. |
@@ -237,7 +237,8 @@ A store plugin is a WebAssembly component that exports
 [`eryx:object-store/objects`](../crates/eryx-disk/wit/object-store.wit): a
 `store` opened with the request's config, and `get-many` and `put-many` of
 objects by hash. It is what knows a kind of store (S3's URLs and
-signatures, `eryx-store-s3`), so the host knows none: no cloud's code, SDK
+signatures, `eryx-store-s3`; a token, `eryx-store-gcs`; a SAS,
+`eryx-store-azure`), so the host knows none: no cloud's code, SDK
 or credentials format is in eryx-disk or eryx-server, and another store is
 another plugin, not another release of either.
 

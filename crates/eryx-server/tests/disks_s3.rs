@@ -26,7 +26,7 @@ mod common;
 
 use std::time::Instant;
 
-use common::{ServerProcess, disk, exchange, s3_plugin_component, s3_plugin_store};
+use common::{ServerProcess, disk, exchange, s3_plugin_store, store_plugin_component};
 use eryx_server::proto::eryx::v1::{
     ChildNetwork, Disk, ExecuteRequest, ExecuteResult, Language, NetworkConfig, ResourceLimits,
     child_network, disk as store,
@@ -65,7 +65,7 @@ async fn server(cache: &std::path::Path) -> ServerProcess {
     let git = format!("git={}", var("ERYX_TEST_GIT_WASM"));
     // Not in the cache's directory, which holds only the cache's files.
     let plugin = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("eryx-store-s3.wasm");
-    std::fs::write(&plugin, s3_plugin_component()).unwrap();
+    std::fs::write(&plugin, store_plugin_component("s3")).unwrap();
     let plugin = format!("s3={}", plugin.display());
     ServerProcess::start(&[
         "--disk-store-plugin",

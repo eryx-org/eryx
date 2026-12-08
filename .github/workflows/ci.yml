@@ -134,7 +134,7 @@ jobs:
               - 'crates/eryx-disk/**'
               - 'crates/eryx-diskfs/**'
               - 'crates/eryx-guest-fs/**'
-              - 'crates/eryx-store-s3/**'
+              - 'crates/eryx-store-plugins/**'
               - 'crates/eryx-guest-python/**'
               - 'crates/eryx-guest-js/**'
               - 'crates/eryx-guest-call/**'
@@ -758,7 +758,8 @@ jobs:
         working-directory: crates/eryx-guest-shell
         run: |
           rustup target add wasm32-wasip2 wasm32-wasip3
-          cargo clippy --locked --target wasm32-wasip3 -- -D warnings
+          cargo clippy --locked --workspace --all-targets --target wasm32-wasip3 -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --target wasm32-wasip2 -- -D warnings
 
       # The argument parsing and builtins are plain Rust, so their unit tests
@@ -793,7 +794,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
 
-  # The S3 store plugin: its own workspace, built for wasm32-wasip3, like the
+  # The store plugins: their own workspace, built for wasm32-wasip3, like the
   # filesystem guest. The tests that run it as a plugin are in Test.
   store-plugin-lint:
     name: Store plugin lint
@@ -810,19 +811,20 @@ jobs:
       - uses: ./.github/actions/setup-rust
 
       - name: Check formatting
-        working-directory: crates/eryx-store-s3
+        working-directory: crates/eryx-store-plugins
         run: cargo fmt --check
 
       - name: Clippy
-        working-directory: crates/eryx-store-s3
+        working-directory: crates/eryx-store-plugins
         run: |
           rustup target add wasm32-wasip3
-          cargo clippy --locked --target wasm32-wasip3 -- -D warnings
+          cargo clippy --locked --workspace --all-targets --target wasm32-wasip3 -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      # Its signing, natively: nothing in it calls WASI.
+      # Their requests and signing, natively: none of it calls WASI.
       - name: Test
-        working-directory: crates/eryx-store-s3
-        run: cargo test --locked
+        working-directory: crates/eryx-store-plugins
+        run: cargo test --locked --workspace
 
   # The JavaScript bundler (rolldown as a WASI command), its own workspace,
   # embedded by eryx's `env-pack` feature: builds with --all-features need

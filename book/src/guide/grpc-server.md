@@ -415,9 +415,19 @@ A disk's objects are in one of two places, set by the `store` each `Disk` names.
 
 With `plugin`, a store plugin of the server's keeps the objects: a WebAssembly component the operator gives the server with `--disk-store-plugin KIND=PATH`, which exports `eryx:object-store/objects` ([`crates/eryx-disk/wit/object-store.wit`](https://github.com/eryx-org/eryx/blob/main/crates/eryx-disk/wit/object-store.wit)). The request names its `kind` and gives its `config`, which the server passes on unread. A plugin only moves objects to and from its store, over HTTP the server makes for it: the server chooses which objects, checks each one fetched against its hash, and lets the plugin reach only the hosts `--disk-store-plugin-hosts` names. It runs apart from the sandbox and its filesystem, and sees hashes and bytes, never a path. A config the plugin refuses fails the run before its code starts.
 
-The server image has [`eryx-store-s3`](https://github.com/eryx-org/eryx/tree/main/crates/eryx-store-s3) as kind `s3`, for S3 and stores that speak its protocol. Its config is JSON: `endpoint`, `region`, `bucket`, `prefix`, `access_key_id`, `secret_access_key`, an optional `session_token`, and `path_style` for stores other than AWS's. It signs each request with those credentials: nothing is asked of the client during the run. An object's key is `prefix` followed by its hash in hex. There is no presigned URL for a prefix, only for one object, so credentials are how a part of a bucket is handed over.
+The server image has the plugins of [`crates/eryx-store-plugins`](https://github.com/eryx-org/eryx/tree/main/crates/eryx-store-plugins) as three kinds. Each takes a JSON config, and in each an object's name is `prefix` followed by its hash in hex:
 
-The credentials are then all that keeps the plugin to the disk's part of the bucket, so make them temporary and scope them to the prefix. With AWS, assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else. Credentials minted for a tenant can serve each of its runs while they last. They travel in the request like [secrets](./secrets.md) do, in plaintext unless the connection has [TLS](#transport-security-tls--mtls).
+| Kind | Store | Config | What it sends |
+| --- | --- | --- | --- |
+| `s3` | S3, and stores that speak its protocol | `endpoint`, `region`, `bucket`, `prefix`, `access_key_id`, `secret_access_key`, an optional `session_token`, and `path_style` for stores other than AWS's | each request signed with the credentials (SigV4, in the query) |
+| `gcs` | Cloud Storage (XML API) | `bucket`, `prefix`, `access_token`, and an optional `endpoint` (a regional or private endpoint's, or an emulator's) | the token as `Authorization: Bearer` |
+| `azure` | Azure Blob Storage | `endpoint` (`https://ACCOUNT.blob.core.windows.net`), `container`, `prefix`, `sas_token` (a SAS's query string) | the SAS on each blob's URL, as it was sent |
+
+The credential is all that keeps the plugin to the disk's part of the store, so make it temporary and scope it to the prefix. Credentials minted for a tenant can serve each of its runs while they last.
+
+- **S3:** assume a role with a session policy that allows `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::BUCKET/PREFIX*` and nothing else. There is no presigned URL for a prefix, only for one object.
+- **Cloud Storage:** downscope an OAuth 2.0 access token with a Credential Access Boundary on the bucket whose condition is `resource.name.startsWith('projects/_/buckets/BUCKET/objects/PREFIX')`, with `roles/storage.objectUser` (`roles/storage.objectViewer` for a layer): Cloud Storage counts storing an object again as deleting it, which `roles/storage.objectCreator` doesn't allow. HMAC keys can't be narrowed to a prefix.
+- **Azure:** a user delegation SAS for the prefix as a directory (`sr=d`, `sdd` its depth), with `sp=rw` (`r` for a layer). A SAS for a directory covers whole parts of a path, so end the prefix with `/`. They travel in the request like [secrets](./secrets.md) do, in plaintext unless the connection has [TLS](#transport-security-tls--mtls).
 
 #### Layers
 
@@ -435,7 +445,7 @@ disks: [{
 
 The result's `root` is a version of the disk's own, which holds only what changed; open it next time with the same `layers`. A version made from a layer needs it: opened without it, what the version has of the layer is missing, and reading it fails as a store that lost it does.
 
-- A layer is only read. With `s3`, its credentials need `s3:GetObject` and nothing more.
+- A layer is only read. Its credentials need to read its prefix and nothing more: `s3:GetObject`, `roles/storage.objectViewer`, or a SAS with `sp=r`. Its store can be of another kind than the disk's.
 - Its `cache_key` keeps its chunks in the server's cache apart from the disk's. Disks of many tenants made from one layer can share one key for it: what they read of it is the same, and what each of them writes is under its own key.
 - A disk can have up to four layers. An object is read from the first one whose version names it, so a layer that was itself made from another comes after it.
 - A new disk (no `root`) can't have layers: open the layer's own root, as above.

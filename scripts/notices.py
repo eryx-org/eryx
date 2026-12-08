@@ -92,9 +92,10 @@ ARTIFACTS = {
     "disk-fs": [
         "-m", "crates/eryx-guest-fs/Cargo.toml", "--target", "wasm32-unknown-unknown",
     ],
-    # The S3 store plugin, which the server image ships beside the server.
-    "store-s3": [
-        "-m", "crates/eryx-store-s3/Cargo.toml", "--target", "wasm32-wasip3",
+    # The store plugins (S3, Cloud Storage, Azure), which the server image
+    # ships beside the server.
+    "store-plugins": [
+        "-m", "crates/eryx-store-plugins/Cargo.toml", "--workspace", "--target", "wasm32-wasip3",
     ],
     # Built by eryx-build from upstream source: see CLIS.
     "coreutils": None,

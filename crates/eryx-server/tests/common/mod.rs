@@ -60,17 +60,17 @@ pub fn fs_component() -> &'static [u8] {
     })
 }
 
-/// The S3 store plugin (crates/eryx-store-s3), built once per process:
-/// what `--disk-store-plugin` takes.
-pub fn s3_plugin_component() -> &'static [u8] {
-    static COMPONENT: OnceLock<Vec<u8>> = OnceLock::new();
-    COMPONENT.get_or_init(|| {
+/// The store plugins of crates/eryx-store-plugins, built once per process,
+/// by kind (`s3`, `gcs`, `azure`): what `--disk-store-plugin` takes.
+pub fn store_plugin_component(kind: &str) -> &'static [u8] {
+    static COMPONENTS: OnceLock<HashMap<&'static str, Vec<u8>>> = OnceLock::new();
+    let components = COMPONENTS.get_or_init(|| {
         let target = "wasm32-wasip3";
         let manifest =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eryx-store-s3/Cargo.toml");
-        let target_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("eryx-store-s3");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eryx-store-plugins/Cargo.toml");
+        let target_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("eryx-store-plugins");
         let status = std::process::Command::new(env!("CARGO"))
-            .args(["build", "--quiet", "--release", "--locked"])
+            .args(["build", "--quiet", "--release", "--locked", "--workspace"])
             .args(["--target", target, "--manifest-path"])
             .arg(&manifest)
             .env("CARGO_TARGET_DIR", &target_dir)
@@ -78,26 +78,50 @@ pub fn s3_plugin_component() -> &'static [u8] {
             .expect("running cargo");
         assert!(
             status.success(),
-            "building the S3 store plugin failed; is the {target} target installed?"
+            "building the store plugins failed; is the {target} target installed?"
         );
-        std::fs::read(target_dir.join(target).join("release/eryx_store_s3.wasm")).unwrap()
+        STORE_PLUGINS
+            .iter()
+            .map(|&kind| {
+                let file = format!("release/eryx_store_{kind}.wasm");
+                (
+                    kind,
+                    std::fs::read(target_dir.join(target).join(file)).unwrap(),
+                )
+            })
+            .collect()
+    });
+    &components[kind]
+}
+
+/// The kinds of store plugin the server image ships.
+pub const STORE_PLUGINS: [&str; 3] = ["s3", "gcs", "azure"];
+
+/// What serves disks, with every store plugin under `policy`.
+pub fn disks_service_with_policy(policy: eryx_disk::PluginPolicy) -> DiskService {
+    let disks = DiskService::new(fs()).unwrap();
+    STORE_PLUGINS.iter().fold(disks, |disks, &kind| {
+        let plugin = eryx_disk::StorePlugin::new(
+            store_plugin_component(kind),
+            disks.client().clone(),
+            policy.clone(),
+        )
+        .unwrap();
+        disks.with_store_plugin(kind, plugin)
     })
 }
 
-/// What serves disks, with the S3 plugin as store kind "s3" under `policy`.
-pub fn disks_service_with_s3_plugin(policy: eryx_disk::PluginPolicy) -> DiskService {
-    let disks = DiskService::new(fs()).unwrap();
-    let plugin =
-        eryx_disk::StorePlugin::new(s3_plugin_component(), disks.client().clone(), policy).unwrap();
-    disks.with_store_plugin("s3", plugin)
-}
-
-/// A store the S3 plugin (kind "s3") reaches with `config`.
-pub fn s3_plugin_store(config: &serde_json::Value) -> PluginStore {
+/// A store the plugin of `kind` reaches with `config`.
+pub fn plugin_store(kind: &str, config: &serde_json::Value) -> PluginStore {
     PluginStore {
-        kind: "s3".to_string(),
+        kind: kind.to_string(),
         config: config.to_string().into_bytes(),
     }
+}
+
+/// A store the S3 plugin reaches with `config`.
+pub fn s3_plugin_store(config: &serde_json::Value) -> PluginStore {
+    plugin_store("s3", config)
 }
 
 /// The disk filesystem guest, compiled once per process.
@@ -175,7 +199,7 @@ impl ServerProcess {
 /// What serves disks, with the default limits, no cache and no store of
 /// its own, and the S3 plugin as store kind "s3".
 pub fn disks_service() -> DiskService {
-    disks_service_with_s3_plugin(eryx_disk::PluginPolicy::default())
+    disks_service_with_policy(eryx_disk::PluginPolicy::default())
 }
 
 /// A server that serves disks.
@@ -424,6 +448,8 @@ pub struct Seen {
     /// The path, decoded.
     pub path: String,
     pub query: String,
+    /// The `Authorization` header, if it had one.
+    pub authorization: Option<String>,
 }
 
 /// What the store holds and saw.
@@ -434,7 +460,7 @@ pub struct StoreState {
     /// Answer this many requests with a 503 first.
     pub fail: AtomicU64,
     /// Refuse every request, as a store does credentials it doesn't take.
-    pub refuse_s3: AtomicBool,
+    pub refuse: AtomicBool,
     /// Milliseconds to wait before answering a `GET`, and a `PUT`.
     pub slow_gets: AtomicU64,
     pub slow_puts: AtomicU64,
@@ -501,6 +527,28 @@ impl ObjectServer {
             "secret_access_key": "not-a-real-secret", // pragma: allowlist secret
             "session_token": "a-session-token",
             "path_style": true,
+        })
+    }
+
+    /// The Cloud Storage plugin's config for this store, with a token for the
+    /// objects under `prefix/` (which it takes without checking it).
+    pub fn gcs(&self, prefix: &str) -> serde_json::Value {
+        serde_json::json!({
+            "endpoint": self.base,
+            "bucket": BUCKET,
+            "prefix": format!("{prefix}/"),
+            "access_token": "ya29.a-test-token",
+        })
+    }
+
+    /// The Azure plugin's config for this store, with a SAS for the objects
+    /// under `prefix/` (which it takes without checking it).
+    pub fn azure(&self, prefix: &str) -> serde_json::Value {
+        serde_json::json!({
+            "endpoint": self.base,
+            "container": BUCKET,
+            "prefix": format!("{prefix}/"),
+            "sas_token": "?sv=2025-07-05&sr=d&sp=rw&sig=bm90LWEtc2lnbmF0dXJl",
         })
     }
 
@@ -579,12 +627,19 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
         let mut lines = head.lines();
         let line = lines.next().unwrap().to_string();
         let mut length = 0;
+        let mut authorization = None;
+        let mut block_blob = false;
         for header in lines {
             let Some((name, value)) = header.split_once(':') else {
                 continue;
             };
+            let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().unwrap();
+                length = value.parse().unwrap();
+            } else if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("x-ms-blob-type") {
+                block_blob = value == "BlockBlob";
             }
         }
         while buffer.len() < head_end + length {
@@ -605,6 +660,7 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
             method: method.to_string(),
             path: path.clone(),
             query: query.to_string(),
+            authorization: authorization.clone(),
         });
         let param = |name: &str| {
             query
@@ -618,8 +674,13 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
             .fail
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok();
-        let authorized =
-            param("X-Amz-Signature").is_some() && !state.refuse_s3.load(Ordering::Relaxed);
+        // Signed the S3 way, with a token as Cloud Storage takes one, or with
+        // an Azure SAS (and a PUT that says it makes a block blob).
+        let azure = param("sig").is_some();
+        let authorized = (param("X-Amz-Signature").is_some()
+            || authorization.is_some_and(|a| a.starts_with("Bearer "))
+            || (azure && (method != "PUT" || block_blob)))
+            && !state.refuse.load(Ordering::Relaxed);
         let slow = match method {
             "PUT" => &state.slow_puts,
             _ => &state.slow_gets,
