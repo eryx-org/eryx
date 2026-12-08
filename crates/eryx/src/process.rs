@@ -2656,8 +2656,8 @@ impl ChildMemory {
         if self.try_hold(bytes) {
             return true;
         }
-        // More than the whole pool: no release makes room for it.
-        if self.used.saturating_add(bytes) > self.limit {
+        // More than the whole pool or server budget: no release makes room.
+        if self.used.saturating_add(bytes) > self.limit || crate::budget::never_fits(bytes as u64) {
             self.refused = true;
             return false;
         }

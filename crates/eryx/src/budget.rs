@@ -56,11 +56,15 @@ pub struct MemoryBudget {
 /// [`MemoryBudget::install`] was called twice.
 #[derive(Debug, thiserror::Error)]
 #[error("a memory budget is already installed")]
+#[non_exhaustive]
 pub struct AlreadyInstalled;
 
 impl MemoryBudget {
     /// Cap what this process's sandboxes hold together at `limit` bytes. A
     /// store waits up to `wait` for room to be instantiated in.
+    ///
+    /// Install it before creating any sandbox: memory held before is never
+    /// charged to it.
     ///
     /// # Errors
     ///
@@ -117,7 +121,13 @@ impl MemoryBudget {
 
     fn give(&self, bytes: u64) {
         if bytes > 0 {
-            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            // Saturating: a child pool installed before the budget gives back
+            // what it never took from it.
+            let _ = self
+                .used
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    Some(used.saturating_sub(bytes))
+                });
             self.released.notify_waiters();
         }
     }
@@ -139,6 +149,12 @@ impl MemoryBudget {
             }
         }
     }
+}
+
+/// Whether `bytes` are more than the process's whole budget: no release can
+/// make room for them.
+pub(crate) fn never_fits(bytes: u64) -> bool {
+    MemoryBudget::global().is_some_and(|budget| bytes > budget.limit)
 }
 
 /// Take `bytes` from the process's budget, if one is installed and they fit.
@@ -189,10 +205,13 @@ impl Share {
         true
     }
 
-    /// After instantiation: teach the budget what this store started with.
-    pub(crate) fn started(&self) {
+    /// After instantiation: teach the budget what this store started with,
+    /// and give back what its reservation held beyond that.
+    pub(crate) fn started(&mut self) {
         if let Some(budget) = MemoryBudget::global() {
             budget.started.fetch_max(self.used, Ordering::Relaxed);
+            budget.give(self.held.saturating_sub(self.used));
+            self.held = self.held.min(self.used);
         }
     }
 

@@ -1849,7 +1849,7 @@ pub(crate) async fn instantiate_store(
         .instantiate_async(&mut store)
         .await
         .map_err(ErrorKind::wasm_component)?;
-    store.data().memory_tracker.budget.started();
+    store.data_mut().memory_tracker.budget.started();
 
     set_fuel(&mut store, initial_fuel)?;
     Ok((store, bindings))

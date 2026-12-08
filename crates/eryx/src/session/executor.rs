@@ -1423,6 +1423,7 @@ impl SessionExecutor {
             .instantiate_async(&mut store)
             .await
             .map_err(|e| ErrorKind::WasmEngine(format!("Failed to instantiate component: {e}")))?;
+        store.data_mut().memory_tracker.budget.started();
 
         // Configure the result-capture variable name once for the session
         // (the guest defaults to "result", so only call for a custom name).
@@ -1515,6 +1516,7 @@ impl SessionExecutor {
             .instantiate_async(&mut store)
             .await
             .map_err(|e| ErrorKind::WasmEngine(format!("Failed to instantiate component: {e}")))?;
+        store.data_mut().memory_tracker.budget.started();
 
         // Configure the result-capture variable name once for the session
         // (the guest defaults to "result", so only call for a custom name).
@@ -2122,6 +2124,10 @@ impl SessionExecutor {
         // Create new store
         let mut store = Store::new(self.executor.engine(), state);
 
+        // The old store's memory is given back first, so the new one can
+        // reserve its start out of it: a reset is no bigger than its session.
+        self.bindings = None;
+        self.store = None;
         crate::wasm::reserve_budget(&mut store).await?;
         // Register the memory tracker as a resource limiter
         store.limiter(|state| &mut state.memory_tracker);
@@ -2151,6 +2157,7 @@ impl SessionExecutor {
             .map_err(|e| {
                 ErrorKind::WasmEngine(format!("Failed to reinstantiate component: {e}"))
             })?;
+        store.data_mut().memory_tracker.budget.started();
 
         // Re-apply the result-capture variable name on the fresh instance.
         if self.executor.result_variable() != "result" {
