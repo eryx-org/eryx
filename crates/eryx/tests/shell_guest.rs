@@ -1762,6 +1762,33 @@ async fn background_builtin_pipelines_run_and_can_be_killed() {
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
 }
 
+/// A command in a `while read` loop that never reads stdin leaves the rest
+/// of the loop's input alone, whether the loop reads a file, a pipe or a
+/// process substitution, and in a command substitution too.
+#[tokio::test]
+async fn commands_in_a_read_loop_leave_its_stdin_alone() {
+    let sandbox = python_shell().unwrap().build().unwrap();
+    let out = sandbox
+        .execute(
+            r#"
+printf '1\n2\n3\n' > /tmp/in.txt; echo x > /tmp/f.txt
+while read -r id; do head -n1 /tmp/f.txt >/dev/null; echo "file $id"; done < /tmp/in.txt
+cat /tmp/in.txt | while read -r id; do head -n1 /tmp/f.txt >/dev/null; echo "pipe $id"; done
+while read -r id; do x=$(head -n1 /tmp/f.txt); echo "subst $id $x"; done < <(cat /tmp/in.txt)
+while read -r id; do python3 -c pass; echo "py $id"; done < /tmp/in.txt
+while read -r id; do cat; echo "cat $id"; done < /tmp/in.txt
+"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "file 1\nfile 2\nfile 3\npipe 1\npipe 2\npipe 3\n\
+         subst 1 x\nsubst 2 x\nsubst 3 x\npy 1\npy 2\npy 3\n2\n3\ncat 1\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
 /// A session's next execution starts with no jobs: the last one waited for
 /// its own.
 #[tokio::test]
