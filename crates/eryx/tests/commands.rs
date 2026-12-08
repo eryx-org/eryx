@@ -1841,7 +1841,8 @@ async fn nested_spawns_stop_at_the_depth_limit() {
 /// A child that spawns runs `sh` and `bash` (as git does for aliases and
 /// hooks): the embedded shell as a command, with the args, stdin, env and
 /// directory it's given, exiting with its script's status. It runs the
-/// commands its spawner may, and waits for its background jobs.
+/// commands its spawner may, and waits for its background jobs. Its printf
+/// can name itself by its argv[0] when an argument isn't a number.
 #[tokio::test]
 async fn spawning_children_run_sh_and_bash() {
     let sandbox = shell().with_command("tc", spawning_cmd()).build().unwrap();
@@ -1858,13 +1859,14 @@ cd /tmp && FOO=bar tc spawn sh -c 'echo "$FOO $(pwd)"'
 tc spawn sh -c 'echo hi | tc; tc exit 3; echo "inner=$?"'
 tc spawn sh -c '{ sleep 0.1; echo late; } & echo early'
 tc spawn sh -c 'nope'; echo "status=$?"
+tc spawn sh -c 'printf "%d\n" x; echo "rc=$?"'
 "#,
     )
     .await;
     assert_eq!(
         out,
-        "3\nme a\nstatus=7\na-b\nstatus=4\nfrom stdin\nbar /tmp\nHI\ninner=3\nearly\nlate\nstatus=127\n\
-         bye\nerror: command not found: nope\n"
+        "3\nme a\nstatus=7\na-b\nstatus=4\nfrom stdin\nbar /tmp\nHI\ninner=3\nearly\nlate\nstatus=127\n0\nrc=1\n\
+         bye\nerror: command not found: nope\nsh: 'x': expected a numeric value\n"
     );
 }
 

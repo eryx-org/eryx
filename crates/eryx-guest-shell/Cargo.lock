@@ -204,7 +204,7 @@ dependencies = [
 [[package]]
 name = "brush-builtins"
 version = "0.2.0"
-source = "git+https://github.com/sd2k/brush?rev=ed2d9a0c#ed2d9a0ca3a7724400ed68cb88068358087d5940"
+source = "git+https://github.com/sd2k/brush?rev=9c6e8981#9c6e898104172df78b4daf7916226aa544094c27"
 dependencies = [
  "brush-core",
  "brush-parser",
@@ -228,7 +228,7 @@ dependencies = [
 [[package]]
 name = "brush-core"
 version = "0.5.0"
-source = "git+https://github.com/sd2k/brush?rev=ed2d9a0c#ed2d9a0ca3a7724400ed68cb88068358087d5940"
+source = "git+https://github.com/sd2k/brush?rev=9c6e8981#9c6e898104172df78b4daf7916226aa544094c27"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -267,7 +267,7 @@ dependencies = [
 [[package]]
 name = "brush-parser"
 version = "0.4.0"
-source = "git+https://github.com/sd2k/brush?rev=ed2d9a0c#ed2d9a0ca3a7724400ed68cb88068358087d5940"
+source = "git+https://github.com/sd2k/brush?rev=9c6e8981#9c6e898104172df78b4daf7916226aa544094c27"
 dependencies = [
  "bon",
  "cached",
@@ -284,7 +284,7 @@ dependencies = [
 [[package]]
 name = "brush-winnow-args-adapter"
 version = "0.1.0"
-source = "git+https://github.com/sd2k/brush?rev=ed2d9a0c#ed2d9a0ca3a7724400ed68cb88068358087d5940"
+source = "git+https://github.com/sd2k/brush?rev=9c6e8981#9c6e898104172df78b4daf7916226aa544094c27"
 dependencies = [
  "brush-core",
  "winnow-args",
