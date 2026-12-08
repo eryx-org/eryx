@@ -7,12 +7,18 @@
 //!
 //! - `utilization`: each pool that has been created, as sandboxes in use over
 //!   its size, keyed by language (`python`, `javascript`, `shell`) or
-//!   `env:<name>` for an environment's pool.
+//!   `env:<name>` for an environment's pool. With a memory budget,
+//!   `memory` is the share of it in use.
 //! - `application_utilization`: the busiest pool, as `(in_use + 1) /
 //!   (max_size + 1)`. 1.0 means a new call to that pool waits. The `+ 1`
 //!   keeps an idle server above 0, because grpc-go ignores reports with a
 //!   utilization of 0, which would leave an idle server at the mean weight
-//!   rather than the highest one.
+//!   rather than the highest one. With a memory budget
+//!   (`--max-total-memory-bytes`), the budget's use counts as a pool too:
+//!   `(used + store_start) / limit`, where `store_start` is what a new
+//!   execution reserves to start, so 1.0 means a new call waits for memory.
+//!   The busier of the two sets it, so a server short of either gets fewer
+//!   calls.
 //! - `rps_fractional`: always 1. grpc-go weights a server by `rps_fractional
 //!   / application_utilization`. Each server takes only a few long calls a
 //!   minute, so a measured rate would be mostly noise (and a rate of 0 drops
@@ -206,7 +212,23 @@ impl OrcaService {
             Some((name.as_str(), stats.in_use, stats.in_use + stats.available))
         });
         (report.application_utilization, report.utilization) = utilization(stats);
+        if let Some(budget) = eryx::MemoryBudget::global() {
+            let (app, used) =
+                memory_utilization(budget.used(), budget.store_start(), budget.limit());
+            report.application_utilization = report.application_utilization.max(app);
+            report.utilization.insert("memory".to_owned(), used);
+        }
     }
+}
+
+/// The `application_utilization` and `utilization["memory"]` terms for a
+/// memory budget of `limit` bytes, `used` of them in use, that a new
+/// execution needs `start` of. The map's value is at most 1, as `cncf/xds`
+/// requires of its entries.
+fn memory_utilization(used: u64, start: u64, limit: u64) -> (f64, f64) {
+    let limit = limit.max(1) as f64;
+    let app = used.saturating_add(start) as f64 / limit;
+    (app, (used as f64 / limit).min(1.0))
 }
 
 /// `application_utilization` and the `utilization` map for pools given as
@@ -333,6 +355,16 @@ mod tests {
         assert_eq!(each["python"], 0.0);
         // No pools at all (none created yet) reports nothing.
         assert_eq!(utilization([]).0, 0.0);
+    }
+
+    #[test]
+    fn memory_counts_the_next_execution() {
+        assert_eq!(memory_utilization(0, 100, 1000), (0.1, 0.0));
+        assert_eq!(memory_utilization(900, 100, 1000), (1.0, 0.9));
+        // Over the limit can't happen, but mustn't break the map's bound.
+        let (app, used) = memory_utilization(1200, 100, 1000);
+        assert!(app > 1.0);
+        assert_eq!(used, 1.0);
     }
 
     #[test]
