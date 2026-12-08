@@ -33,6 +33,8 @@ opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
 prost.workspace = true
+# google.protobuf.Duration in the ORCA protos.
+prost-types.workspace = true
 rand.workspace = true
 # Disks' object stores are reached over HTTP.
 reqwest.workspace = true

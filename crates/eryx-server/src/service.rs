@@ -413,7 +413,8 @@ pub type PoolFactory = Arc<
 enum LanguagePool {
     Ready(Arc<SandboxPool>),
     Lazy {
-        pool: tokio::sync::OnceCell<Arc<SandboxPool>>,
+        /// Shared with the ORCA service, which reports it once created.
+        pool: crate::orca::PoolCell,
         create: PoolFactory,
     },
 }
@@ -425,6 +426,14 @@ impl LanguagePool {
         match self {
             Self::Ready(pool) => Ok(Arc::clone(pool)),
             Self::Lazy { pool, create } => pool.get_or_try_init(|| create()).await.cloned(),
+        }
+    }
+
+    /// The pool, as the ORCA service reads it: empty until created.
+    fn cell(&self) -> crate::orca::PoolCell {
+        match self {
+            Self::Ready(pool) => Arc::new(tokio::sync::OnceCell::new_with(Some(Arc::clone(pool)))),
+            Self::Lazy { pool, .. } => Arc::clone(pool),
         }
     }
 }
@@ -469,6 +478,8 @@ pub struct EryxService {
     /// What serves `ExecuteRequest.disks`; `None` on a server without a
     /// disk filesystem, which refuses them (see [`Self::with_disks`]).
     disks: Option<Arc<crate::disks::DiskService>>,
+    /// `Execute` counts for ORCA load reports (see [`Self::orca`]).
+    orca_counters: Arc<crate::orca::Counters>,
 }
 
 impl EryxService {
@@ -491,6 +502,7 @@ impl EryxService {
             shell_commands: None,
             metrics_callback_names: Arc::default(),
             disks: None,
+            orca_counters: Arc::default(),
         }
     }
 
@@ -508,7 +520,7 @@ impl EryxService {
         self.pools.insert(
             language,
             LanguagePool::Lazy {
-                pool: tokio::sync::OnceCell::new(),
+                pool: Arc::default(),
                 create,
             },
         );
@@ -533,7 +545,7 @@ impl EryxService {
                 language: environment.language(),
                 hash: environment.manifest().content.hash.clone(),
                 pool: LanguagePool::Lazy {
-                    pool: tokio::sync::OnceCell::new(),
+                    pool: Arc::default(),
                     create,
                 },
             },
@@ -600,6 +612,27 @@ impl EryxService {
     pub fn with_max_message_size(mut self, bytes: usize) -> Self {
         self.max_message_size = bytes;
         self
+    }
+
+    /// The ORCA load-report service for this service's pools and calls (see
+    /// [`crate::orca`]). Call it once every pool has been added: it reports
+    /// the pools the service has now.
+    #[must_use]
+    pub fn orca(&self) -> crate::orca::OrcaService {
+        let languages = self
+            .pools
+            .iter()
+            .map(|(language, pool)| (language.as_str().to_owned(), pool.cell()));
+        let environments = self
+            .environments
+            .iter()
+            .map(|(name, env)| (format!("env:{name}"), env.pool.cell()));
+        crate::orca::OrcaService {
+            pools: languages.chain(environments).collect(),
+            counters: Arc::clone(&self.orca_counters),
+            max_stream_age: None,
+            shutdown: None,
+        }
     }
 
     /// Create a new service with a random ephemeral signing key.
@@ -702,6 +735,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                 .get()
                 .await
                 .map_err(|e| {
+                    self.orca_counters.no_pool();
                     Status::unavailable(format!("failed to create the {language} pool: {e}"))
                 })?
         } else {
@@ -718,6 +752,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
             }
             environment_hash.clone_from(&served.hash);
             served.pool.get().await.map_err(|e| {
+                self.orca_counters.no_pool();
                 Status::unavailable(format!(
                     "failed to create the pool for environment {environment:?}: {e}"
                 ))
@@ -1008,6 +1043,7 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
         };
 
         // 5. Acquire sandbox from pool and configure for this request.
+        self.orca_counters.started();
         let acquire_start = Instant::now();
         let acquired = pool.acquire().await;
         metrics::histogram!(
@@ -1029,6 +1065,13 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                         "failed to acquire sandbox from pool"
                     );
                 });
+                self.orca_counters.failed();
+                metrics::counter!(
+                    "eryx_sandbox_pool_acquire_failures_total",
+                    "language" => language.as_str(),
+                    "environment" => environment.clone(),
+                )
+                .increment(1);
                 return Err(Status::unavailable(format!(
                     "failed to acquire sandbox: {e}"
                 )));

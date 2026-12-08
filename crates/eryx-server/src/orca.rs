@@ -1,0 +1,371 @@
+//! ORCA out-of-band load reports (`xds.service.orca.v3.OpenRcaService`), so
+//! clients can weight servers by load (gRPC's `weighted_round_robin`)
+//! instead of round-robining onto a server whose pool is full.
+//!
+//! Each `StreamCoreMetrics` stream gets an [`OrcaLoadReport`] at the interval
+//! the client asks for (at least [`MIN_REPORT_INTERVAL`]):
+//!
+//! - `utilization`: each pool that has been created, as sandboxes in use over
+//!   its size, keyed by language (`python`, `javascript`, `shell`) or
+//!   `env:<name>` for an environment's pool.
+//! - `application_utilization`: the busiest pool, as `(in_use + 1) /
+//!   (max_size + 1)`. 1.0 means a new call to that pool waits. The `+ 1`
+//!   keeps an idle server above 0, because grpc-go ignores reports with a
+//!   utilization of 0, which would leave an idle server at the mean weight
+//!   rather than the highest one.
+//! - `rps_fractional` and `eps`: `Execute` calls that asked for a sandbox
+//!   (valid requests), and those that got none (`UNAVAILABLE`: the pool timed
+//!   out or couldn't be created), per second over the last [`RATE_WINDOW`]
+//!   of the stream.
+//!
+//! A stream ends with `UNAVAILABLE`, which grpc-go answers by opening a new
+//! one at once, when the server starts draining (so the drain doesn't wait on
+//! it) and after [`OrcaService::with_max_stream_age`]. The age counts from
+//! when the stream opened, so a connection the server asked the client to
+//! leave (`--max-connection-age-secs`) can stay open for up to one more age,
+//! draining the stream; new calls already go to the new connection.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use eryx::SandboxPool;
+use futures::Stream;
+use tokio::time::Instant;
+use tonic::{Request, Response, Status};
+
+use proto::xds::data::orca::v3::OrcaLoadReport;
+use proto::xds::service::orca::v3::OrcaLoadReportRequest;
+use proto::xds::service::orca::v3::open_rca_service_server::{
+    OpenRcaService, OpenRcaServiceServer,
+};
+
+/// Generated protobuf types for ORCA, vendored from cncf/xds.
+#[allow(missing_docs)]
+pub mod proto {
+    /// The `xds` packages.
+    pub mod xds {
+        /// `xds.data`.
+        pub mod data {
+            /// `xds.data.orca`.
+            pub mod orca {
+                /// `xds.data.orca.v3`.
+                pub mod v3 {
+                    tonic::include_proto!("xds.data.orca.v3");
+                }
+            }
+        }
+        /// `xds.service`.
+        pub mod service {
+            /// `xds.service.orca`.
+            pub mod orca {
+                /// `xds.service.orca.v3`.
+                pub mod v3 {
+                    tonic::include_proto!("xds.service.orca.v3");
+                }
+            }
+        }
+    }
+}
+
+/// The shortest report interval served; shorter requests get this.
+pub const MIN_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How far back `rps_fractional` and `eps` look. Long enough that a server
+/// with a few calls a minute doesn't report 0 calls per second, which grpc-go
+/// ignores, at every report.
+pub const RATE_WINDOW: Duration = Duration::from_secs(30);
+
+/// Gauge of the ORCA streams open: clients balancing on these reports.
+pub const STREAMS: &str = "eryx_orca_streams";
+
+/// Counts a stream as open while it lives.
+struct Open;
+
+impl Open {
+    fn new() -> Self {
+        metrics::gauge!(STREAMS).increment(1.0);
+        Self
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        metrics::gauge!(STREAMS).decrement(1.0);
+    }
+}
+
+/// A pool, possibly not created yet.
+pub(crate) type PoolCell = Arc<tokio::sync::OnceCell<Arc<SandboxPool>>>;
+
+/// The server's `Execute` counts, which the service bumps.
+#[derive(Debug, Default)]
+pub(crate) struct Counters {
+    started: AtomicU64,
+    failed: AtomicU64,
+}
+
+impl Counters {
+    /// Count an `Execute` call that is about to wait for a sandbox.
+    pub(crate) fn started(&self) {
+        self.started.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count an `Execute` call that got no sandbox.
+    pub(crate) fn failed(&self) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count an `Execute` call whose pool couldn't be created, as started
+    /// and failed.
+    pub(crate) fn no_pool(&self) {
+        self.started();
+        self.failed();
+    }
+
+    fn get(&self) -> (u64, u64) {
+        (
+            self.started.load(Ordering::Relaxed),
+            self.failed.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Serves `OpenRcaService`; made by
+/// [`EryxService::orca`](crate::service::EryxService::orca).
+#[derive(Debug, Clone)]
+pub struct OrcaService {
+    pub(crate) pools: Arc<[(String, PoolCell)]>,
+    pub(crate) counters: Arc<Counters>,
+    pub(crate) max_stream_age: Option<Duration>,
+    pub(crate) shutdown: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+impl OrcaService {
+    /// End each stream after `age`, so it doesn't keep its connection open
+    /// past the server's max connection age.
+    #[must_use]
+    pub fn with_max_stream_age(mut self, age: Duration) -> Self {
+        self.max_stream_age = Some(age);
+        self
+    }
+
+    /// End every stream once `shutdown`'s sender sends or is dropped.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: tokio::sync::watch::Receiver<()>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Resolves when a stream opened now should end.
+    fn stream_end(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let age = self.max_stream_age;
+        let shutdown = self.shutdown.clone();
+        Box::pin(async move {
+            let aged = async {
+                match age {
+                    Some(age) => tokio::time::sleep(age).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let stopped = async {
+                match shutdown {
+                    Some(mut shutdown) => {
+                        let _ = shutdown.changed().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = aged => {}
+                () = stopped => {}
+            }
+        })
+    }
+
+    /// Wrap the service in a tonic server.
+    #[must_use]
+    pub fn into_server(self) -> OpenRcaServiceServer<Self> {
+        OpenRcaServiceServer::new(self)
+    }
+
+    /// The report's pool fields, from the pools created so far.
+    fn utilization(&self, report: &mut OrcaLoadReport) {
+        let stats = self.pools.iter().filter_map(|(name, cell)| {
+            let stats = cell.get()?.stats();
+            Some((name.as_str(), stats.in_use, stats.in_use + stats.available))
+        });
+        (report.application_utilization, report.utilization) = utilization(stats);
+    }
+}
+
+/// `application_utilization` and the `utilization` map for pools given as
+/// `(name, in_use, max_size)`.
+fn utilization<'a>(
+    pools: impl IntoIterator<Item = (&'a str, usize, usize)>,
+) -> (f64, HashMap<String, f64>) {
+    let mut busiest = 0.0_f64;
+    let mut each = HashMap::new();
+    for (name, in_use, max) in pools {
+        let max = max.max(1) as f64;
+        let in_use = in_use as f64;
+        busiest = busiest.max((in_use + 1.0) / (max + 1.0));
+        each.insert(name.to_owned(), in_use / max);
+    }
+    (busiest, each)
+}
+
+/// `(when, started, failed)` samples over the last [`RATE_WINDOW`].
+struct Rates(VecDeque<(Instant, u64, u64)>);
+
+impl Rates {
+    /// Add a sample, and return the calls started and failed per second
+    /// since the oldest one in the window.
+    fn sample(&mut self, now: Instant, (started, failed): (u64, u64)) -> (f64, f64) {
+        self.0.push_back((now, started, failed));
+        while self
+            .0
+            .get(1)
+            .is_some_and(|&(t, ..)| now.duration_since(t) >= RATE_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        let &(then, started_then, failed_then) = self.0.front().unwrap_or(&(now, started, failed));
+        let secs = now.duration_since(then).as_secs_f64();
+        if secs == 0.0 {
+            return (0.0, 0.0);
+        }
+        (
+            started.saturating_sub(started_then) as f64 / secs,
+            failed.saturating_sub(failed_then) as f64 / secs,
+        )
+    }
+}
+
+/// The interval to report at for a requested one: at least
+/// [`MIN_REPORT_INTERVAL`], which an unset or negative one also gets.
+fn report_interval(requested: Option<prost_types::Duration>) -> Duration {
+    requested
+        .and_then(|d| Duration::try_from(d).ok())
+        .unwrap_or_default()
+        .max(MIN_REPORT_INTERVAL)
+}
+
+#[tonic::async_trait]
+impl OpenRcaService for OrcaService {
+    type StreamCoreMetricsStream =
+        Pin<Box<dyn Stream<Item = Result<OrcaLoadReport, Status>> + Send + 'static>>;
+
+    async fn stream_core_metrics(
+        &self,
+        request: Request<OrcaLoadReportRequest>,
+    ) -> Result<Response<Self::StreamCoreMetricsStream>, Status> {
+        let mut ticks =
+            tokio::time::interval(report_interval(request.into_inner().report_interval));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let state = (
+            ticks,
+            Rates(VecDeque::new()),
+            self.clone(),
+            self.stream_end(),
+            Open::new(),
+        );
+        let stream = futures::stream::unfold(Some(state), |state| async move {
+            let (mut ticks, mut rates, service, mut end, open) = state?;
+            tokio::select! {
+                now = ticks.tick() => {
+                    let (rps_fractional, eps) = rates.sample(now, service.counters.get());
+                    let mut report = OrcaLoadReport {
+                        rps_fractional,
+                        eps,
+                        ..OrcaLoadReport::default()
+                    };
+                    service.utilization(&mut report);
+                    Some((Ok(report), Some((ticks, rates, service, end, open))))
+                }
+                () = &mut end => Some((
+                    Err(Status::unavailable("load report stream ended; open a new one")),
+                    None,
+                )),
+            }
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busiest_pool_sets_application_utilization() {
+        let (app, each) = utilization([("python", 0, 2), ("shell", 2, 2), ("env:data", 1, 4)]);
+        assert_eq!(app, 1.0, "a full pool means a new call waits");
+        assert_eq!(each["python"], 0.0);
+        assert_eq!(each["shell"], 1.0);
+        assert_eq!(each["env:data"], 0.25);
+
+        let (app, _) = utilization([("python", 1, 2), ("shell", 0, 2)]);
+        assert_eq!(app, 2.0 / 3.0);
+    }
+
+    #[test]
+    fn idle_server_reports_above_zero() {
+        let (app, each) = utilization([("python", 0, 2)]);
+        assert_eq!(app, 1.0 / 3.0);
+        assert_eq!(each["python"], 0.0);
+        // No pools at all (none created yet) reports nothing.
+        assert_eq!(utilization([]).0, 0.0);
+    }
+
+    #[test]
+    fn interval_has_a_floor() {
+        let d = |seconds, nanos| Some(prost_types::Duration { seconds, nanos });
+        assert_eq!(report_interval(None), MIN_REPORT_INTERVAL);
+        assert_eq!(report_interval(d(0, 10_000_000)), MIN_REPORT_INTERVAL);
+        assert_eq!(report_interval(d(-5, 0)), MIN_REPORT_INTERVAL);
+        assert_eq!(report_interval(d(2, 0)), Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn streams_end_unavailable_at_shutdown() {
+        let (stop, stopped) = tokio::sync::watch::channel(());
+        let service = OrcaService {
+            pools: Arc::new([]),
+            counters: Arc::default(),
+            max_stream_age: None,
+            shutdown: None,
+        }
+        .with_shutdown(stopped);
+        let mut reports = service
+            .stream_core_metrics(Request::new(OrcaLoadReportRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        use futures::StreamExt;
+        assert!(reports.next().await.unwrap().is_ok());
+        drop(stop);
+        let ended = reports.next().await.unwrap().unwrap_err();
+        assert_eq!(ended.code(), tonic::Code::Unavailable);
+        assert!(reports.next().await.is_none());
+    }
+
+    #[test]
+    fn rates_cover_the_window() {
+        let t0 = Instant::now();
+        let mut rates = Rates(VecDeque::new());
+        assert_eq!(rates.sample(t0, (0, 0)), (0.0, 0.0));
+        assert_eq!(
+            rates.sample(t0 + Duration::from_secs(10), (20, 5)),
+            (2.0, 0.5)
+        );
+        // 40s in, the 0s sample has left the window; the 10s one remains.
+        let (rps, eps) = rates.sample(t0 + Duration::from_secs(40), (20, 5));
+        assert_eq!((rps, eps), (0.0, 0.0));
+        assert_eq!(rates.0.len(), 2);
+    }
+}

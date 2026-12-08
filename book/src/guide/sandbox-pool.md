@@ -277,6 +277,8 @@ evicted = pool.evict_idle()
 ```
 <!-- langtabs-end -->
 
+[eryx-server](./grpc-server.md#load-reports-for-client-balancing) reports these stats to its clients over ORCA, so a client balancing across servers can send fewer calls to a server whose pool is full.
+
 ## Closing the Pool
 
 `close()` prevents new acquisitions, wakes any threads blocked on `acquire()`, and drops idle sandboxes. Existing leases continue to work but are not returned on release:

@@ -22,6 +22,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `ClientMessage` message enum doesn't trip clippy::large_enum_variant.
         .boxed(".eryx.v1.ClientMessage.message.execute_request")
         .compile_protos(&["proto/eryx/v1/eryx.proto"], &["proto"])?;
+    // ORCA load reports (src/orca.rs), vendored from cncf/xds.
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true) // For integration tests
+        .compile_protos(
+            &[
+                "proto/xds/data/orca/v3/orca_load_report.proto",
+                "proto/xds/service/orca/v3/orca.proto",
+            ],
+            &["proto"],
+        )?;
     embed_disk_fs()
 }
 

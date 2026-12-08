@@ -154,6 +154,7 @@ pub fn builder(native_histograms: bool) -> Result<PrometheusBuilder, String> {
 pub fn register_zero(callbacks: &[String]) {
     metrics::gauge!("eryx_build_info", "version" => env!("CARGO_PKG_VERSION")).set(1.0);
     metrics::gauge!("eryx_executions_in_flight").set(0.0);
+    metrics::gauge!(crate::orca::STREAMS).set(0.0);
     metrics::counter!(EXECUTIONS_TOTAL, "status" => "success", "failure_kind" => "none")
         .increment(0);
     for kind in [
@@ -263,6 +264,7 @@ mod tests {
             r#"eryx_disk_store_failures_total{store="server"} 0"#,
             "eryx_disk_cache_hits_total 0",
             "eryx_executions_in_flight 0",
+            "eryx_orca_streams 0",
             r#"eryx_net_bytes_total{direction="received"} 0"#,
             r#"eryx_net_denied_total{reason="host_not_allowed"} 0"#,
             r#"eryx_net_proxy_requests_total{result="refused"} 0"#,

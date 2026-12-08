@@ -41,6 +41,7 @@ Every flag also has an environment variable, so the server is easy to configure 
 | `--http2-keepalive-interval-secs` | `ERYX_HTTP2_KEEPALIVE_INTERVAL_SECS` | `60` | Interval between HTTP/2 keepalive pings to each client; `0` disables them. |
 | `--http2-keepalive-timeout-secs` | `ERYX_HTTP2_KEEPALIVE_TIMEOUT_SECS` | `20` | How long to wait for a ping acknowledgement before closing the connection. |
 | `--max-connection-age-secs` | `ERYX_MAX_CONNECTION_AGE_SECS` | `300` | Seconds a client connection may stay open before the server asks the client to reconnect (HTTP/2 GOAWAY); `0` never does. Calls in flight on it finish as usual, and new ones go to a new connection. Clients that balance across servers, such as gRPC's `round_robin` over a headless Service, then pick up servers started after they connected. |
+| `--orca` | `ERYX_ORCA_ENABLED` | `true` | Serve [ORCA load reports](#load-reports-for-client-balancing) so clients can send fewer calls to a server whose pool is full. `--orca=false` turns them off. |
 | `--metrics-addr` | `ERYX_METRICS_ADDR` | `0.0.0.0:9090` | Address of the Prometheus `/metrics` endpoint. |
 | `--metrics-callback-name` | `ERYX_METRICS_CALLBACK_NAMES` | *(none)* | A callback name the [callback metrics](#observability) label by name; others are counted as `other`, since clients declare callbacks and their names aren't a bounded set. Repeat for more; comma-separated in the environment. |
 | `--metrics-native-histograms` | `ERYX_METRICS_NATIVE_HISTOGRAMS` | `false` | Serve the [histograms](#observability) as native Prometheus histograms, for scrapers that ask for protobuf. They replace the classic histograms, which text-format scrapers then no longer get. |
@@ -168,6 +169,39 @@ readinessProbe:
 ```
 
 During shutdown the listener closes, so new probes fail to connect.
+
+### Load reports for client balancing
+
+Clients that spread calls over several servers with gRPC's `round_robin` can't see how busy each one is. A call that lands on a server whose pool is full waits `--pool-acquire-timeout-secs`, then fails with `UNAVAILABLE`, even while other servers sit idle. To avoid that, the server reports its load over [ORCA](https://github.com/grpc/proposal/blob/master/A51-custom-backend-metrics.md): the out-of-band `xds.service.orca.v3.OpenRcaService/StreamCoreMetrics` stream, on the gRPC port. gRPC's `weighted_round_robin` balancer reads these reports.
+
+Each report carries:
+
+| Field | Value |
+|-------|-------|
+| `application_utilization` | The busiest pool, as `(in_use + 1) / (max_size + 1)`. `1.0` means a new call to that pool waits for a sandbox. It doesn't go above 1.0 however many calls are already waiting. The `+ 1` keeps an idle server above 0, because grpc-go ignores reports with a utilization of 0: an idle server would otherwise get the average weight, not the highest. |
+| `utilization` | Each pool created so far, as `in_use / max_size`, keyed `python`, `javascript`, `shell` or `env:<name>` for an [environment](#environments)'s pool. A pool for a language or environment nobody has asked for yet isn't listed. |
+| `rps_fractional` | `Execute` calls per second that asked for a sandbox, over the last 30 s of the stream. Requests refused as invalid aren't counted. |
+| `eps` | `Execute` calls per second, over the same window, that got no sandbox (`UNAVAILABLE`), because the pool timed out or couldn't be created. |
+
+Reports come at the `report_interval` the client asks for, but at most once a second. A stream ends with `UNAVAILABLE` when the server starts draining, so the drain doesn't wait on it, and after `--max-connection-age-secs`. grpc-go opens a new stream right away. The age counts from when the stream opened, so a connection the server has asked the client to leave can stay open for up to one more age while it drains the stream. New calls already go to the new connection.
+
+`weighted_round_robin` weights a server by one number, `application_utilization`, which is why that number is the busiest pool rather than a particular one. `python3` and `node` in a shell script run inside the shell's sandbox, so a shell call only holds a slot in the shell pool. The balancer picks a server before it sees the request, so it can't route by pool. A server whose JavaScript pool is full gets fewer calls of every kind, even for the Python pool. To route by pool, a client needs its own balancer that reads `utilization` (grpc-go: `orca.RegisterOOBListener`), and must say in the call's metadata which pool the call needs.
+
+A grpc-go client turns this on with a service config such as:
+
+```json
+{"loadBalancingConfig": [{"weighted_round_robin": {
+  "enableOobLoadReport": true,
+  "oobReportingPeriod": "2s",
+  "blackoutPeriod": "5s",
+  "weightExpirationPeriod": "60s",
+  "errorUtilizationPenalty": 1.0
+}}]}
+```
+
+Durations are protobuf JSON, in seconds: grpc-go rejects `"1m"`. The client must also register the balancer, with a blank import of `google.golang.org/grpc/balancer/weightedroundrobin`. `weighted_round_robin` weights a server by `rps_fractional / utilization`, and keeps the last weight while reports show no calls, for up to `weightExpirationPeriod`. A server that sends no reports, because it is older or runs with `--orca=false`, gets the average weight, so mixing versions works.
+
+Reports lag by up to the reporting period, so a call can still land on a full pool. Pair this with a short `--pool-acquire-timeout-secs` for interactive pools. A client can also retry an `Execute` that failed with `UNAVAILABLE` before the server sent anything, since nothing ran.
 
 ### Shutdown
 
@@ -534,6 +568,7 @@ Such a server takes no other network policy: a request's `network_config` may se
   | `eryx_execution_peak_memory_bytes` | histogram | | An execution's peak guest memory (`ExecuteStats.peak_memory_bytes`). |
   | `eryx_execution_fuel_consumed` | histogram | | An execution's fuel (`ExecuteStats.fuel_consumed`). |
   | `eryx_executions_in_flight` | gauge | | Executions running now. |
+  | `eryx_orca_streams` | gauge | | Open [ORCA load-report](#load-reports-for-client-balancing) streams: client connections balancing on this server's load. 0 means its clients balance without it. |
   | `eryx_shell_executions_total` | counter | `exit_class`: `0`, `1`, `2`, `126`, `127`, `signal` (128+n), `other`, `none` (no exit status: it timed out, ran out of fuel, ...) | Finished shell scripts by exit status. |
   | `eryx_commands_total` | counter | `command`: the registered name it ran as, or `not_found`; `outcome`: `ok`, `nonzero_exit`, `not_found`, `spawn_denied` (a limit: nesting, running commands, arguments, child memory), `spawn_failed`, `trap`, `host_error` (a host function it called failed: an eryx bug), `timeout` (unexpected: an execution's timeout ends its commands as `killed`), `out_of_fuel`, `memory_limit`, `killed` (dropped before it finished: its execution ended, or its caller was killed) | Child commands the shell and other commands ran. `trap` is a wasm trap other than a limit's (`unreachable`, a panic): a bug in the command, never a non-zero exit. The shell finds a bare name that isn't a command itself (its exit 127, counted in `eryx_shell_executions_total`); `not_found` counts spawns of one, e.g., by a command running another. The `--shell-command` names start at zero; the embedded commands' series appear on first use. |
   | `eryx_command_duration_seconds` | histogram | `command`, `outcome`: as `eryx_commands_total` | A child command's wall time, from its spawn to its end (for `killed`, until it was dropped), including any wait before its caller waits on it. A spawn refused before it ran (`not_found`, `spawn_denied`) has none; one that started and then failed (`spawn_failed`, or `memory_limit` when the child memory pool refused its instance memory) has a short one. It has no zero series: a (`command`, `outcome`) pair's series appear once one has run, and `eryx_commands_total` shows the first. |
@@ -545,6 +580,7 @@ Such a server takes no other network policy: a request's `network_config` may se
   | `eryx_callback_invocations_total` | counter | `callback`: a `--metrics-callback-name`, or `other`; `outcome`: `ok`, `error`, `suspend`, `client_closed`, `abandoned` (its execution ended first: timeout, cancellation) | Callback invocations. |
   | `eryx_callback_duration_seconds` | histogram | `callback` | A callback's round trip to the client. |
   | `eryx_sandbox_pool_acquire_duration_seconds` | histogram | `language`, `environment` | Taking a sandbox from its pool, including any wait. |
+  | `eryx_sandbox_pool_acquire_failures_total` | counter | `language`, `environment` | Calls that got no sandbox before `--pool-acquire-timeout-secs` and failed with `UNAVAILABLE`. |
   | `eryx_sandbox_pool_min_idle` | gauge | `language`, `environment` | The pool's `--pool-min-idle`. |
   | `eryx_sandbox_pool_evictions_total` | counter | `language`, `environment` | Idle sandboxes evicted after `--pool-idle-timeout-secs`. |
   | `eryx_build_info` | gauge | `version` | Always 1; the server's version. |
