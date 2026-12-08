@@ -1184,6 +1184,93 @@ async fn python3_writes_large_output_whole() {
     );
 }
 
+/// A process substitution given as an argument reaches child commands,
+/// builtins and `python3` as a file: `/dev/fd/63` is the shell's own, which
+/// no child can open. `<(...)` runs first, `>(...)` once its command is done,
+/// and the temporary files go afterwards.
+#[tokio::test]
+async fn process_substitutions_are_files_children_can_open() {
+    let Some(builder) = python_shell() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+    let out = sandbox
+        .execute(
+            r#"
+comm -3 <(printf 'a\nb\n') <(printf 'a\nc\n')
+cat <(echo one) <(echo two)
+wc -l < <(seq 3); n=$(wc -l <(seq 4)); echo "${n%% *}"
+paste -d, <(printf '1\n2\n') <(printf 'x\ny\n')
+source <(echo 'sourced=yes'); echo "sourced=$sourced"
+echo teed | tee >(tr a-z A-Z) >/dev/null
+seq 1 100000 | md5sum; md5sum < <(seq 1 100000); cat <(seq 1 100000) | md5sum
+python3 <(echo 'print("py")')
+echo <(true) | grep -c '^/tmp/'
+ls -A /tmp
+"#,
+        )
+        .await
+        .unwrap();
+    // `ls -A /tmp` lists nothing: the temporary files are gone.
+    let sum = "dea9193b768319cbb4ff1a137ac03113  -\n";
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        format!("b\n\tc\none\ntwo\n3\n4\n1,x\n2,y\nsourced=yes\nTEED\n{sum}{sum}{sum}py\n1\n"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A `<(...)` that fills the VFS quota fails on its own: its command reads
+/// what fitted, the script goes on, and the temporary file is removed.
+#[tokio::test]
+async fn a_process_substitution_past_the_vfs_quota_fails_alone() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder
+        .with_resource_limits(eryx::ResourceLimits::default().with_max_vfs_bytes(64 * 1024))
+        .build()
+        .unwrap();
+    let out = sandbox
+        .execute(
+            r#"
+head -1 <(seq 1 1000000); echo "seq rc=$?"
+n=$(cat <(seq 1 1000000) | wc -c); [ "$n" -lt 6888896 ] && echo truncated
+head -c 3 <(printf '%*s' 200000 x | tr ' ' y); echo " printf rc=$?"
+ls -A /tmp; echo after
+"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "1\nseq rc=0\ntruncated\nyyy printf rc=0\nafter\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A `<(...)` whose command then fails to start, here on a redirection,
+/// still has its temporary file removed.
+#[tokio::test]
+async fn a_process_substitution_is_removed_when_its_command_fails_to_start() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+    let out = sandbox
+        .execute("cat <(echo data) < /missing; ls -A /tmp; echo after")
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_utf8().unwrap(),
+        "after\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// `timeout` stops a CPU-bound guest child: Python spinning never waits,
 /// but the host still polls the shell, whose timer kills it.
 ///

@@ -24,10 +24,11 @@ crate-type = ["cdylib"]
 # `wait PID`/`wait -n` and `jobs -l` (#1091), `test -c`/`-b`/`-S` on
 # WASI, `$$` and `umask` on WASI, printf's status for an invalid number,
 # EXIT traps in subshells and RETURN traps, signal names for `trap` on
-# WASI, argument process substitutions as temp files on WASI; not yet
+# WASI, argument process substitutions as temp files on WASI (removed when
+# the command fails to start), `exit` in a RETURN trap; not yet
 # proposed upstream. Also reubeno/brush#1775 (globstar), cherry-picked.
-brush-core = { git = "https://github.com/sd2k/brush", rev = "9c6e8981", default-features = false, features = ["serde"] }
-brush-builtins = { git = "https://github.com/sd2k/brush", rev = "9c6e8981", default-features = false, features = [
+brush-core = { git = "https://github.com/sd2k/brush", rev = "a329d42c", default-features = false, features = ["serde"] }
+brush-builtins = { git = "https://github.com/sd2k/brush", rev = "a329d42c", default-features = false, features = [
     "builtin.echo",
     "builtin.printf",
     "builtin.true",
