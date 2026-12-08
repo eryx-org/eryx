@@ -10,10 +10,9 @@
 //!
 //! What's charged:
 //!
-//! - every execution's store, warm ones and sessions' included:
-//!   [`STORE_OVERHEAD`] for its
-//!   fiber stack and instance metadata, then its linear memory and tables as
-//!   they're created and grow. Before a store is instantiated it reserves
+//! - every execution's store, warm ones and sessions' included: a fixed
+//!   5 MiB for its fiber stack and instance metadata, then its linear memory
+//!   and tables as they're created and grow. Before a store is instantiated it reserves
 //!   what stores have started with, waiting up to the installed wait for
 //!   room, so a busy server queues new executions rather than failing them
 //!   halfway through instantiation.

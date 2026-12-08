@@ -67,7 +67,7 @@ macro_rules! unstable_pub {
     };
 }
 
-mod budget;
+pub mod budget;
 #[cfg(feature = "preinit")]
 pub mod bundle;
 pub mod cache;
