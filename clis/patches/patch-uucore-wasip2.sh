@@ -121,3 +121,24 @@ else
     }
     echo "patch-uucore-wasip2: ls shows modes from access(W_OK) on WASI in $display"
 fi
+
+# ---------------------------------------------------------------------------
+# Embed the locale files in a fixed order, so rebuilds reproduce.
+#
+# On WASI, uucore's build.rs embeds every .ftl file in a util's locales
+# directory in read_dir order, which differs between filesystems: two
+# runners built coreutils with en-US and fr-FR swapped, so the same source
+# gave a different component. Sort them by name. Idempotent.
+# ---------------------------------------------------------------------------
+build=src/uucore/build.rs
+[ -f "$build" ] || { echo "patch-uucore-wasip2: $build not found (wrong dir?)" >&2; exit 1; }
+if grep -q 'eryx: sorted locales' "$build"; then
+    echo "patch-uucore-wasip2: locale order already patched"
+else
+    perl -0pi -e 's/\Qfor entry in std::fs::read_dir(locale_dir)? {\E/\/\/ eryx: sorted locales\n        for entry in {\n            let mut entries: Vec<_> = std::fs::read_dir(locale_dir)?.collect();\n            entries.sort_by_key(|e| e.as_ref().ok().map(std::fs::DirEntry::file_name));\n            entries\n        } {/' "$build"
+    grep -q 'eryx: sorted locales' "$build" || {
+        echo "patch-uucore-wasip2: ERROR — failed to patch locale order in $build" >&2
+        exit 1
+    }
+    echo "patch-uucore-wasip2: locales embedded in name order in $build"
+fi
