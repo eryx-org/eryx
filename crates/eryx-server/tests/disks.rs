@@ -12,12 +12,14 @@ mod common;
 use std::sync::atomic::Ordering;
 
 use common::{
-    Client, ObjectServer, disk, disks_service, disks_service_with_s3_plugin, exchange, hex_hash,
-    python, s3_plugin_store, server_layer, server_store, start, start_with, stdout,
+    AZURE_SAS, Client, GCS_TOKEN, ObjectServer, Seen, disk, disks_service,
+    disks_service_with_store_plugins, exchange, hex_hash, plugin_store, python, server_layer,
+    server_store, start, start_with, stdout,
 };
 use eryx_server::disks::DiskLimits;
 use eryx_server::proto::eryx::v1::{
-    Capability, ExecuteRequest, FailureKind, GetInfoRequest, Language, Mount, PluginStore, disk,
+    Capability, DiskLayer, ExecuteRequest, FailureKind, GetInfoRequest, Language, Mount,
+    PluginStore, disk, disk_layer,
 };
 
 /// Files written in one run are there in the next, which opens the root the
@@ -249,7 +251,7 @@ async fn the_s3_plugin_signs_with_the_clients_credentials() {
 
     // Credentials the store doesn't take: the disk can't be opened, and
     // neither the status' text nor the result quotes a URL or a key.
-    store.state.refuse_s3.store(true, Ordering::Relaxed);
+    store.state.refuse.store(true, Ordering::Relaxed);
     let refused = exchange(
         channel,
         python("print('ran')", vec![disk("/mnt/home", &left.root, s3())]),
@@ -296,7 +298,7 @@ async fn a_store_plugin_reaches_only_what_it_is_let() {
             vec![disk(
                 "/mnt/home",
                 &root,
-                Some(disk::Store::Plugin(s3_plugin_store(&config))),
+                Some(disk::Store::Plugin(plugin_store("s3", &config))),
             )],
         ),
     )
@@ -308,7 +310,7 @@ async fn a_store_plugin_reaches_only_what_it_is_let() {
     );
 
     // A plugin whose policy doesn't allow the store's host never reaches it.
-    let fenced = start_with(disks_service_with_s3_plugin(eryx_disk::PluginPolicy {
+    let fenced = start_with(disks_service_with_store_plugins(eryx_disk::PluginPolicy {
         allowed_hosts: vec!["*.amazonaws.com".to_string()],
         ..eryx_disk::PluginPolicy::default()
     }))
@@ -327,6 +329,142 @@ async fn a_store_plugin_reaches_only_what_it_is_let() {
         "the disk could not be opened: object store: GET: the host refused the request"
     );
     assert_eq!(store.seen().len(), before);
+}
+
+/// Through the Cloud Storage and Azure plugins nothing is signed: each
+/// request carries the credential as the client gave it, a token as a header
+/// or a shared access signature as the query, and the objects are where the
+/// prefix says. A disk can be in one store and its layer in another.
+#[tokio::test]
+async fn the_gcs_and_azure_plugins_send_the_clients_credentials() {
+    let store = ObjectServer::start().await;
+    let channel = start().await;
+    let gcs = || Some(disk::Store::Plugin(store.plugin("gcs", "shared")));
+    let azure = || Some(disk::Store::Plugin(store.plugin("azure", "tenant-1/home")));
+    let under = |prefix: &str| -> Vec<Seen> {
+        let under = format!("/disks/{prefix}/");
+        store
+            .seen()
+            .into_iter()
+            .filter(|request| request.path.starts_with(&under))
+            .collect()
+    };
+
+    // A version in Cloud Storage, to make a disk from.
+    let made = exchange(
+        channel.clone(),
+        python(
+            "open('/mnt/v/base.txt', 'w').write('from cloud storage')",
+            vec![disk("/mnt/v", &[], gcs())],
+        ),
+    )
+    .await;
+    stdout(&made.result);
+    let base = made.result.disks[0].root.clone();
+    assert!(store.has("shared", &base));
+    let bearer = format!("Bearer {GCS_TOKEN}");
+    for request in under("shared") {
+        // The token goes in a header, and nothing in the query.
+        assert_eq!(
+            request.header("authorization"),
+            Some(bearer.as_str()),
+            "{request:?}"
+        );
+        assert!(request.query.is_empty(), "{request:?}");
+    }
+
+    // A disk in Azure made from it.
+    let fork = |root: &[u8]| {
+        let mut disk = disk("/mnt/v", root, azure());
+        disk.layers = vec![DiskLayer {
+            root: base.clone(),
+            store: Some(disk_layer::Store::Plugin(store.plugin("gcs", "shared"))),
+            cache_key: String::new(),
+        }];
+        vec![disk]
+    };
+    let first = exchange(
+        channel.clone(),
+        python(
+            "print(open('/mnt/v/base.txt').read())\n\
+             open('/mnt/v/mine.txt', 'w').write('in azure')",
+            fork(&base),
+        ),
+    )
+    .await;
+    assert_eq!(stdout(&first.result), "from cloud storage\n");
+    let left = &first.result.disks[0];
+    assert!(left.changed, "{left:?}");
+    assert!(store.has("tenant-1/home", &left.root));
+    let requests = under("tenant-1/home");
+    assert!(requests.iter().any(|request| request.method == "PUT"));
+    for request in &requests {
+        // The signature is the query, as it was given less its `?`, and a
+        // blob that is stored is a block blob.
+        assert_eq!(request.query, AZURE_SAS, "{request:?}");
+        assert_eq!(request.header("authorization"), None, "{request:?}");
+        if request.method == "PUT" {
+            assert_eq!(
+                request.header("x-ms-blob-type"),
+                Some("BlockBlob"),
+                "{request:?}"
+            );
+        }
+    }
+
+    let second = exchange(
+        channel.clone(),
+        python(
+            "print(open('/mnt/v/base.txt').read(), open('/mnt/v/mine.txt').read())",
+            fork(&left.root),
+        ),
+    )
+    .await;
+    assert_eq!(stdout(&second.result), "from cloud storage in azure\n");
+
+    // A token the store doesn't take: the disk can't be opened, and the
+    // result quotes neither the token nor a URL.
+    let mut other = store.gcs("shared");
+    other["access_token"] = "ya29.another-token".into();
+    let refused = exchange(
+        channel.clone(),
+        python(
+            "print('ran')",
+            vec![disk(
+                "/mnt/v",
+                &base,
+                Some(disk::Store::Plugin(plugin_store("gcs", &other))),
+            )],
+        ),
+    )
+    .await;
+    assert_eq!(
+        refused.result.error,
+        "disk /mnt/v could not be opened: object store: GET: HTTP 403"
+    );
+
+    // A config the plugin refuses, in its own words: the URL a portal hands
+    // out, not its query.
+    let mut whole_url = store.azure("tenant-1/home");
+    whole_url["sas_token"] = format!("https://a.blob.core.windows.net/disks?{AZURE_SAS}").into();
+    let refused = exchange(
+        channel,
+        python(
+            "print('ran')",
+            vec![disk(
+                "/mnt/v",
+                &left.root,
+                Some(disk::Store::Plugin(plugin_store("azure", &whole_url))),
+            )],
+        ),
+    )
+    .await;
+    assert_eq!(refused.result.failure_kind(), FailureKind::SandboxError);
+    assert_eq!(
+        refused.result.disks[0].error,
+        "the disk could not be opened: object store: azure: sas_token is not a shared access \
+         signature's query string (sv=...&sig=...)"
+    );
 }
 
 /// A server that keeps disks itself: objects in a directory, named by
@@ -464,9 +602,10 @@ async fn bad_disks_are_refused() {
     };
     // A store a request can name; nothing is fetched from it here.
     let s3 = || {
-        Some(disk::Store::Plugin(s3_plugin_store(&serde_json::json!({
-            "endpoint": "https://s3.example.com",
-        }))))
+        Some(disk::Store::Plugin(plugin_store(
+            "s3",
+            &serde_json::json!({"endpoint": "https://s3.example.com"}),
+        )))
     };
     let ok = |path: &str| disk(path, &[], s3());
     let with = |edit: &dyn Fn(&mut eryx_server::proto::eryx::v1::Disk)| {
@@ -562,12 +701,12 @@ async fn bad_disks_are_refused() {
         (
             with(&|v| {
                 v.store = Some(disk::Store::Plugin(PluginStore {
-                    kind: "gcs".into(),
+                    kind: "nfs".into(),
                     config: Vec::new(),
                 }));
             }),
             vec![],
-            "disks: disk \"/mnt/v\": plugin.kind \"gcs\" isn't a store plugin this server \
+            "disks: disk \"/mnt/v\": plugin.kind \"nfs\" isn't a store plugin this server \
              has (--disk-store-plugin)",
         ),
         (

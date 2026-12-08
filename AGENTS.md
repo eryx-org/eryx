@@ -47,7 +47,7 @@ crates/
 │                          # store (a store plugin, a directory). Host side
 │                          # only, and never reads what a sandbox wrote.
 │                          # docs/disks.md
-├── eryx-store-plugins/    # The store plugins (s3): wasm32-wasip3
+├── eryx-store-plugins/    # The store plugins (s3, gcs, azure): wasm32-wasip3
 │                          # components exporting eryx-disk's
 │                          # wit/object-store.wit, on what their `http`
 │                          # crate shares. Their own workspace, like the fs

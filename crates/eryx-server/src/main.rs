@@ -374,10 +374,11 @@ struct Args {
 
     /// A store plugin, as KIND=PATH: a component that exports
     /// `eryx:object-store/objects` (crates/eryx-disk/wit/object-store.wit),
-    /// such as crates/eryx-store-s3. Requests keep disks in its store with
-    /// `Disk.plugin.kind` KIND. Repeat for more kinds (in the environment,
-    /// separate them with commas). The server image has eryx-store-s3 as
-    /// `s3`.
+    /// such as those in crates/eryx-store-plugins. Requests keep disks in
+    /// its store with `Disk.plugin.kind` KIND. Repeat for more kinds (in the
+    /// environment, separate them with commas). The server image has the
+    /// S3, Cloud Storage and Azure Blob Storage plugins as `s3`, `gcs` and
+    /// `azure`.
     #[arg(
         long,
         env = "ERYX_DISK_STORE_PLUGIN",
@@ -388,7 +389,9 @@ struct Args {
 
     /// The hosts a store plugin may make requests of, as
     /// KIND=HOST[,HOST...]: a name, or `*.` and a suffix
-    /// (`s3=*.amazonaws.com`). Without it, a plugin may reach any host.
+    /// (`s3=*.amazonaws.com`, `gcs=storage.googleapis.com`,
+    /// `azure=*.blob.core.windows.net`). Without it, a plugin may reach any
+    /// host.
     #[arg(long, value_name = "KIND=HOSTS")]
     disk_store_plugin_hosts: Vec<String>,
 

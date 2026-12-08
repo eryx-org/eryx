@@ -63,6 +63,8 @@ rustls = { workspace = true, features = ["aws-lc-rs"] }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
+# tests/plugin.rs asks Google's token service to downscope a token.
+url.workspace = true
 
 [lints]
 workspace = true

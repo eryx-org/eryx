@@ -1,5 +1,7 @@
-//! What the disk tests share: a server with the disk filesystem, a
-//! client, and an object store that takes the requests S3 credentials sign.
+//! What the disk tests share: a server with the disk filesystem and the
+//! store plugins, a client, and an object store that takes the requests the
+//! plugins make: signed the S3 way, or with a Cloud Storage token or an Azure
+//! shared access signature.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
@@ -60,11 +62,14 @@ pub fn fs_component() -> &'static [u8] {
     })
 }
 
-/// The S3 store plugin (crates/eryx-store-plugins/s3), built once per
-/// process: what `--disk-store-plugin` takes.
-pub fn s3_plugin_component() -> &'static [u8] {
-    static COMPONENT: OnceLock<Vec<u8>> = OnceLock::new();
-    COMPONENT.get_or_init(|| {
+/// The store plugins' kinds, as the server image names them.
+pub const STORE_PLUGINS: [&str; 3] = ["s3", "gcs", "azure"];
+
+/// The store plugin of `kind` (crates/eryx-store-plugins), all of them
+/// built once per process: what `--disk-store-plugin` takes.
+pub fn store_plugin_component(kind: &str) -> &'static [u8] {
+    static COMPONENTS: OnceLock<HashMap<&str, Vec<u8>>> = OnceLock::new();
+    let components = COMPONENTS.get_or_init(|| {
         let target = "wasm32-wasip3";
         let manifest =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eryx-store-plugins/Cargo.toml");
@@ -80,22 +85,36 @@ pub fn s3_plugin_component() -> &'static [u8] {
             status.success(),
             "building the store plugins failed; is the {target} target installed?"
         );
-        std::fs::read(target_dir.join(target).join("release/eryx_store_s3.wasm")).unwrap()
-    })
+        STORE_PLUGINS
+            .into_iter()
+            .map(|kind| {
+                let wasm = format!("release/eryx_store_{kind}.wasm");
+                (
+                    kind,
+                    std::fs::read(target_dir.join(target).join(wasm)).unwrap(),
+                )
+            })
+            .collect()
+    });
+    &components[kind]
 }
 
-/// What serves disks, with the S3 plugin as store kind "s3" under `policy`.
-pub fn disks_service_with_s3_plugin(policy: eryx_disk::PluginPolicy) -> DiskService {
-    let disks = DiskService::new(fs()).unwrap();
-    let plugin =
-        eryx_disk::StorePlugin::new(s3_plugin_component(), disks.client().clone(), policy).unwrap();
-    disks.with_store_plugin("s3", plugin)
+/// What serves disks, with each store plugin as its kind under `policy`.
+pub fn disks_service_with_store_plugins(policy: eryx_disk::PluginPolicy) -> DiskService {
+    let mut disks = DiskService::new(fs()).unwrap();
+    for kind in STORE_PLUGINS {
+        let component = store_plugin_component(kind);
+        let plugin =
+            eryx_disk::StorePlugin::new(component, disks.client().clone(), policy.clone()).unwrap();
+        disks = disks.with_store_plugin(kind, plugin);
+    }
+    disks
 }
 
-/// A store the S3 plugin (kind "s3") reaches with `config`.
-pub fn s3_plugin_store(config: &serde_json::Value) -> PluginStore {
+/// A store the plugin of `kind` reaches with `config`.
+pub fn plugin_store(kind: &str, config: &serde_json::Value) -> PluginStore {
     PluginStore {
-        kind: "s3".to_string(),
+        kind: kind.to_string(),
         config: config.to_string().into_bytes(),
     }
 }
@@ -173,9 +192,9 @@ impl ServerProcess {
 }
 
 /// What serves disks, with the default limits, no cache and no store of
-/// its own, and the S3 plugin as store kind "s3".
+/// its own, and each store plugin as its kind.
 pub fn disks_service() -> DiskService {
-    disks_service_with_s3_plugin(eryx_disk::PluginPolicy::default())
+    disks_service_with_store_plugins(eryx_disk::PluginPolicy::default())
 }
 
 /// A server that serves disks.
@@ -424,6 +443,18 @@ pub struct Seen {
     /// The path, decoded.
     pub path: String,
     pub query: String,
+    /// The headers, with their names in lowercase.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Seen {
+    /// The value of the header `name` (lowercase), if the request had it.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// What the store holds and saw.
@@ -434,24 +465,34 @@ pub struct StoreState {
     /// Answer this many requests with a 503 first.
     pub fail: AtomicU64,
     /// Refuse every request, as a store does credentials it doesn't take.
-    pub refuse_s3: AtomicBool,
+    pub refuse: AtomicBool,
     /// Milliseconds to wait before answering a `GET`, and a `PUT`.
     pub slow_gets: AtomicU64,
     pub slow_puts: AtomicU64,
 }
 
-/// An object store that speaks enough of S3 for a disk, with its bucket
-/// in the path: a `PUT` stores its body under its path and a `GET` serves
-/// it, if the request is signed the S3 way. The signature isn't checked: a
-/// real S3 does that (`tests/disks_s3.rs`).
+/// An object store that speaks enough of S3, Cloud Storage's XML API and
+/// Azure Blob Storage for a disk, with its bucket (or container) in the
+/// path: a `PUT` stores its body under its path and a `GET` serves it, if
+/// the request is signed the S3 way, carries [`GCS_TOKEN`], or has
+/// [`AZURE_SAS`] for its query. An S3 signature isn't checked: a real S3
+/// does that (`tests/disks_s3.rs`, and eryx-disk's `tests/plugin.rs`).
 pub struct ObjectServer {
     /// `http://127.0.0.1:PORT`.
     pub base: String,
     pub state: Arc<StoreState>,
 }
 
-/// The bucket [`ObjectServer::s3`] names.
+/// The bucket each plugin's config names, or the container.
 const BUCKET: &str = "disks";
+
+/// The token [`ObjectServer::gcs`] gives, which the store takes.
+pub const GCS_TOKEN: &str = "ya29.a-downscoped-token";
+
+/// The shared access signature [`ObjectServer::azure`] gives, which the
+/// store takes: exactly this query and no other, as a SAS is signed.
+pub const AZURE_SAS: &str = "sv=2025-07-05&sr=d&sdd=1&sp=rw&se=2099-01-01T00%3A00%3A00Z\
+                             &sig=bm90LXJlYWw%2B%2F%3D";
 
 fn percent_decode(path: &str) -> String {
     let bytes = path.as_bytes();
@@ -504,16 +545,51 @@ impl ObjectServer {
         })
     }
 
+    /// The Cloud Storage plugin's config for this store, with a token for
+    /// the objects under `prefix/` (which it takes without checking what it
+    /// allows).
+    pub fn gcs(&self, prefix: &str) -> serde_json::Value {
+        serde_json::json!({
+            "endpoint": self.base,
+            "bucket": BUCKET,
+            "prefix": format!("{prefix}/"),
+            "access_token": GCS_TOKEN,
+        })
+    }
+
+    /// The Azure plugin's config for this store, with a shared access
+    /// signature for the blobs under `prefix/`, written with the `?` before
+    /// it.
+    pub fn azure(&self, prefix: &str) -> serde_json::Value {
+        serde_json::json!({
+            "endpoint": self.base,
+            "container": BUCKET,
+            "prefix": format!("{prefix}/"),
+            "sas_token": format!("?{AZURE_SAS}"),
+        })
+    }
+
+    /// The objects under `prefix/`, through the plugin of `kind`.
+    pub fn plugin(&self, kind: &str, prefix: &str) -> PluginStore {
+        let config = match kind {
+            "s3" => self.s3(prefix),
+            "gcs" => self.gcs(prefix),
+            "azure" => self.azure(prefix),
+            _ => panic!("no store plugin {kind}"),
+        };
+        plugin_store(kind, &config)
+    }
+
     /// A disk's store: the objects under `prefix/`, through the S3 plugin.
     pub fn store(&self, prefix: &str) -> Option<disk::Store> {
-        Some(disk::Store::Plugin(s3_plugin_store(&self.s3(prefix))))
+        Some(disk::Store::Plugin(self.plugin("s3", prefix)))
     }
 
     /// The version `root`, with its objects under `prefix/`, as a layer.
     pub fn layer(&self, root: &[u8], prefix: &str, cache_key: &str) -> DiskLayer {
         DiskLayer {
             root: root.to_vec(),
-            store: Some(disk_layer::Store::Plugin(s3_plugin_store(&self.s3(prefix)))),
+            store: Some(disk_layer::Store::Plugin(self.plugin("s3", prefix))),
             cache_key: cache_key.to_string(),
         }
     }
@@ -578,15 +654,17 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
         let head = String::from_utf8(buffer[..head_end].to_vec()).unwrap();
         let mut lines = head.lines();
         let line = lines.next().unwrap().to_string();
-        let mut length = 0;
-        for header in lines {
-            let Some((name, value)) = header.split_once(':') else {
-                continue;
-            };
-            if name.eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().unwrap();
-            }
-        }
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|header| header.split_once(':'))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
+            .collect();
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(header, _)| header == name)
+                .map(|(_, value)| value.clone())
+        };
+        let length = header("content-length").map_or(0, |length| length.parse().unwrap());
         while buffer.len() < head_end + length {
             let mut more = [0u8; 65536];
             match socket.read(&mut more).await {
@@ -605,6 +683,7 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
             method: method.to_string(),
             path: path.clone(),
             query: query.to_string(),
+            headers: headers.clone(),
         });
         let param = |name: &str| {
             query
@@ -618,8 +697,11 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
             .fail
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok();
-        let authorized =
-            param("X-Amz-Signature").is_some() && !state.refuse_s3.load(Ordering::Relaxed);
+        let azure = query == AZURE_SAS;
+        let authorized = !state.refuse.load(Ordering::Relaxed)
+            && (param("X-Amz-Signature").is_some()
+                || header("authorization") == Some(format!("Bearer {GCS_TOKEN}"))
+                || azure);
         let slow = match method {
             "PUT" => &state.slow_puts,
             _ => &state.slow_gets,
@@ -629,6 +711,12 @@ async fn serve_objects(mut socket: tokio::net::TcpStream, state: Arc<StoreState>
             ("503 Service Unavailable", b"try later".to_vec())
         } else if !authorized {
             ("403 Forbidden", b"no".to_vec())
+        } else if azure
+            && method == "PUT"
+            && header("x-ms-blob-type").as_deref() != Some("BlockBlob")
+        {
+            // Azure won't guess which kind of blob to make.
+            ("400 Bad Request", b"MissingRequiredHeader".to_vec())
         } else if method == "PUT" {
             state.objects.lock().unwrap().insert(path, body);
             ("200 OK", Vec::new())

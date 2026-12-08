@@ -5,16 +5,16 @@
 #
 # - http: what the plugins for stores reached over HTTP share, which is all
 #   but where an object is and what authorizes a request for it
-# - s3: S3, and stores that speak its protocol
+# - s3, gcs, azure: S3, Cloud Storage and Azure Blob Storage
 #
 # A standalone workspace, like eryx-guest-fs: the plugins only build for
 # wasm. `cargo build --target wasm32-wasip3 --release` builds each one, to
-# target/wasm32-wasip3/release/eryx_store_<kind>.wasm. Nothing in
+# target/wasm32-wasip3/release/eryx_store_{s3,gcs,azure}.wasm. Nothing in
 # them calls WASI until a request is made, so `cargo test` tests them
 # natively.
 [workspace]
 resolver = "3"
-members = ["http", "s3"]
+members = ["http", "s3", "gcs", "azure"]
 
 [workspace.package]
 version = "0.0.0"
