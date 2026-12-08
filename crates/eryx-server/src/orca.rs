@@ -13,10 +13,19 @@
 //!   keeps an idle server above 0, because grpc-go ignores reports with a
 //!   utilization of 0, which would leave an idle server at the mean weight
 //!   rather than the highest one.
-//! - `rps_fractional` and `eps`: `Execute` calls that asked for a sandbox
-//!   (valid requests), and those that got none (`UNAVAILABLE`: the pool timed
-//!   out or couldn't be created), per second over the last [`RATE_WINDOW`]
-//!   of the stream.
+//! - `rps_fractional`: always 1. grpc-go weights a server by `rps_fractional
+//!   / application_utilization`. Each server takes only a few long calls a
+//!   minute, so a measured rate would be mostly noise (and a rate of 0 drops
+//!   the report). With 1, a server's weight depends only on its free
+//!   capacity: an idle one with `max_size` 2 gets three times the calls of a
+//!   full one.
+//! - `eps`: the share of `Execute` calls that got no sandbox (`UNAVAILABLE`:
+//!   the pool timed out or couldn't be created) over the last
+//!   [`RATE_WINDOW`] of the stream. grpc-go reads `eps / rps_fractional` as
+//!   the error ratio, and adds it times `errorUtilizationPenalty` to the
+//!   utilization.
+//! - `named_metrics`: `rps` and `eps`, the measured calls that asked for a
+//!   sandbox and those that got none, per second over the same window.
 //!
 //! A stream ends with `UNAVAILABLE`, which grpc-go answers by opening a new
 //! one at once, when the server starts draining (so the drain doesn't wait on
@@ -74,9 +83,7 @@ pub mod proto {
 /// The shortest report interval served; shorter requests get this.
 pub const MIN_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How far back `rps_fractional` and `eps` look. Long enough that a server
-/// with a few calls a minute doesn't report 0 calls per second, which grpc-go
-/// ignores, at every report.
+/// How far back `eps` and the measured rates look.
 pub const RATE_WINDOW: Duration = Duration::from_secs(30);
 
 /// Gauge of the ORCA streams open: clients balancing on these reports.
@@ -245,6 +252,17 @@ impl Rates {
     }
 }
 
+/// A report's rate fields for `rps` calls per second that asked for a
+/// sandbox, `eps` of which got none.
+fn rated((rps, eps): (f64, f64)) -> OrcaLoadReport {
+    OrcaLoadReport {
+        rps_fractional: 1.0,
+        eps: if rps > 0.0 { eps / rps } else { 0.0 },
+        named_metrics: HashMap::from([("rps".to_owned(), rps), ("eps".to_owned(), eps)]),
+        ..OrcaLoadReport::default()
+    }
+}
+
 /// The interval to report at for a requested one: at least
 /// [`MIN_REPORT_INTERVAL`], which an unset or negative one also gets.
 fn report_interval(requested: Option<prost_types::Duration>) -> Duration {
@@ -277,12 +295,7 @@ impl OpenRcaService for OrcaService {
             let (mut ticks, mut rates, service, mut end, open) = state?;
             tokio::select! {
                 now = ticks.tick() => {
-                    let (rps_fractional, eps) = rates.sample(now, service.counters.get());
-                    let mut report = OrcaLoadReport {
-                        rps_fractional,
-                        eps,
-                        ..OrcaLoadReport::default()
-                    };
+                    let mut report = rated(rates.sample(now, service.counters.get()));
                     service.utilization(&mut report);
                     Some((Ok(report), Some((ticks, rates, service, end, open))))
                 }
@@ -352,6 +365,18 @@ mod tests {
         let ended = reports.next().await.unwrap().unwrap_err();
         assert_eq!(ended.code(), tonic::Code::Unavailable);
         assert!(reports.next().await.is_none());
+    }
+
+    #[test]
+    fn weight_depends_only_on_utilization() {
+        let report = rated((4.0, 1.0));
+        assert_eq!(report.rps_fractional, 1.0);
+        assert_eq!(report.eps, 0.25, "the error ratio");
+        assert_eq!(report.named_metrics["rps"], 4.0);
+        assert_eq!(report.named_metrics["eps"], 1.0);
+        // No calls in the window: still a usable report, with no errors.
+        let quiet = rated((0.0, 0.0));
+        assert_eq!((quiet.rps_fractional, quiet.eps), (1.0, 0.0));
     }
 
     #[test]
