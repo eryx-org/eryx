@@ -15,7 +15,8 @@ publish = false
 
 [features]
 default = ["http"]
-## Objects behind signed URLs (`HttpObjects`) and an S3 signer (`S3Signer`).
+## Objects behind signed URLs (`HttpObjects`), and the signers for S3, Cloud
+## Storage and Azure Blob Storage (`S3Signer`, `GcsSigner`, `AzureSigner`).
 http = [
     "dep:aws-credential-types",
     "dep:aws-sigv4",
@@ -58,6 +59,8 @@ url = { workspace = true, optional = true }
 reqwest.workspace = true
 # reqwest makes no client without a TLS provider, even for plain HTTP.
 rustls = { workspace = true, features = ["aws-lc-rs"] }
+# tests/gcs.rs asks Google's Security Token Service for downscoped tokens.
+serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
 

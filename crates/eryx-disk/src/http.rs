@@ -23,9 +23,10 @@ pub struct SignedRequest {
     /// Where to send the request. Whoever holds this may make the request,
     /// so it is not printed.
     pub url: String,
-    /// Headers the signature covers, beyond `Host`. `Host` and
-    /// `Content-Length` are not sent from here: they are the URL's and the
-    /// body's.
+    /// Headers to send with it: those the signature covers, beyond `Host`,
+    /// or one that carries a token (`Authorization`), so they are not
+    /// printed either. `Host` and `Content-Length` are not sent from here:
+    /// they are the URL's and the body's.
     pub headers: Vec<(String, String)>,
     /// How long the request can be made for, from when it was signed, if
     /// the signer knows. One signed ahead of its use is kept for half of
@@ -50,8 +51,11 @@ impl std::fmt::Debug for SignedRequest {
 ///
 /// This is how a caller that keeps its storage credentials to itself lets a
 /// disk reach the store: it signs a URL per object (S3 calls these
-/// presigned), a batch at a time. [`S3Signer`](crate::S3Signer) is the
-/// signer for a caller that sends credentials instead.
+/// presigned), a batch at a time. The signers in this crate are for a
+/// caller that sends credentials instead: [`S3Signer`](crate::S3Signer)
+/// signs with S3 credentials, and [`GcsSigner`](crate::GcsSigner) and
+/// [`AzureSigner`](crate::AzureSigner) sign nothing, and add a Cloud
+/// Storage token or an Azure shared access signature to each request.
 ///
 /// What a signer signs is all a disk can reach. One that signs only the
 /// names it is asked for, where it keeps this disk's objects, confines the
@@ -248,6 +252,43 @@ fn with_headers(
         request = request.header(name, value);
     }
     request
+}
+
+/// `endpoint` as the start of its objects' URLs: an `http` or `https` URL
+/// with a host, and with no user name, password, query or fragment. Its
+/// path is kept, without a slash at its end: some stores are reached below
+/// one.
+pub(crate) fn service_url(endpoint: &str) -> Option<String> {
+    let url = url::Url::parse(endpoint).ok()?;
+    let plain = url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    match (plain, url.scheme(), url.host_str()) {
+        (true, "http" | "https", Some(_)) => Some(url.as_str().trim_end_matches('/').to_string()),
+        _ => None,
+    }
+}
+
+/// Whether `name` can be a bucket's or a container's: one part of a URL's
+/// path, which an object's name follows.
+pub(crate) fn plain_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains('/')
+}
+
+/// Percent-encode a path as object stores want it in a URL: everything but
+/// letters, digits, `-_.~` and the slashes between its parts.
+pub(crate) fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 #[async_trait::async_trait]

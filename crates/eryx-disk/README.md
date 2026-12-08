@@ -19,8 +19,10 @@ names or file metadata here, and no Wasmtime.
   hash.
 - An `ObjectStore` is `MemoryObjects`, `DirObjects` (a directory), or
   `HttpObjects` (feature `http`, on by default): URLs that carry their own
-  authorization, from a `UrlSigner` such as `S3Signer`, which signs them
-  from credentials.
+  authorization, from a `UrlSigner`. `S3Signer`, `GcsSigner` and
+  `AzureSigner` make them from the credential each cloud narrows to a
+  prefix: S3 credentials, a downscoped Cloud Storage token, an Azure shared
+  access signature.
 - A `Layer` is a version in another store that a disk was made from: what
   it names is read from there, and never stored again.
 - `Cache` is a bounded local copy of objects, scoped by a key.

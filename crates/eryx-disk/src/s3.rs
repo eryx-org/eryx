@@ -14,7 +14,7 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use base64::Engine as _;
 
-use crate::http::{SignedRequest, UrlSigner};
+use crate::http::{SignedRequest, UrlSigner, encode_path};
 use crate::objects::{Access, ObjectError, ObjectRef};
 
 /// The longest S3 lets a presigned URL live.
@@ -236,21 +236,6 @@ impl UrlSigner for S3Signer {
             })
             .collect()
     }
-}
-
-/// Percent-encode a path as S3 wants it in a URL: everything but letters,
-/// digits, `-_.~` and the slashes between its parts.
-fn encode_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for byte in path.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
