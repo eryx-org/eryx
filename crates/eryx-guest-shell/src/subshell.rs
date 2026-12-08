@@ -232,13 +232,23 @@ pub(crate) async fn run_shell(
         Mode::Script { path, args } => shell.run_script(Path::new(&path), args.into_iter()).await,
         Mode::Stdin { .. } => {
             let params = shell.default_exec_params();
-            shell
+            let result = shell
                 .run_string(
                     script.unwrap_or_default(),
                     &SourceInfo::from("stdin"),
                     &params,
                 )
-                .await
+                .await;
+            // The script has ended, so its EXIT trap runs (`-c` and a script
+            // file run it themselves); an `exit` there sets the status.
+            match shell.on_exit().await {
+                Ok(Some(code)) => Ok(brush_core::ExecutionResult::new(code)),
+                Ok(None) => result,
+                Err(e) => {
+                    let _ = shell.display_error(&mut shell.stderr(), &e);
+                    result
+                }
+            }
         }
     };
     let status = match result {

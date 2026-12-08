@@ -2236,3 +2236,129 @@ help mapfile | { read -r first; echo "$first"; }
         "{stderr}"
     );
 }
+
+/// Stdout of `code`, and its exit status (0 for a success).
+async fn run_status(sandbox: &Sandbox, code: &str) -> (String, i32) {
+    match sandbox.execute(code).await {
+        Ok(out) => (out.stdout_utf8().unwrap().to_owned(), 0),
+        Err(err) => {
+            let ErrorKind::ScriptFailed { exit_code, .. } = err.kind() else {
+                panic!("expected a script failure, got {err:?}");
+            };
+            let stdout = String::from_utf8_lossy(err.stdout().unwrap_or_default());
+            (stdout.into_owned(), exit_code.unwrap())
+        }
+    }
+}
+
+/// The EXIT trap runs however the execution ends, as bash's does however the
+/// shell ends, and in subshells and command substitutions; once an execution
+/// has run it, the next doesn't run it again.
+#[tokio::test]
+async fn exit_traps_run_however_the_shell_ends() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+    for (code, stdout, status) in [
+        ("trap 'echo cleanup' EXIT; echo body", "body\ncleanup\n", 0),
+        ("trap 'echo c' EXIT; exit 3", "c\n", 3),
+        ("set -e; trap 'echo c $?' EXIT; false; echo no", "c 1\n", 1),
+        ("trap 'exit 5' EXIT; true", "", 5),
+        (
+            "(trap 'echo sub' EXIT; echo in); echo out",
+            "in\nsub\nout\n",
+            0,
+        ),
+        (
+            "(set -e; trap 'echo se' EXIT; false; echo no); echo $?",
+            "se\n1\n",
+            0,
+        ),
+        ("(trap 'exit 4' EXIT; true); echo $?", "4\n", 0),
+        (
+            "x=$(trap 'echo cs' EXIT; echo v); echo \"$x\"",
+            "v\ncs\n",
+            0,
+        ),
+        ("echo \"trap 'echo n' EXIT; echo m\" | sh", "m\nn\n", 0),
+        (
+            "trap 'echo x' INT TERM HUP QUIT USR1 USR2 PIPE EXIT; echo b",
+            "b\nx\n",
+            0,
+        ),
+        (
+            "trap 'echo t' SIGTERM 15; trap -p TERM",
+            "trap -- 'echo t' SIGTERM\n",
+            0,
+        ),
+    ] {
+        assert_eq!(
+            run_status(&sandbox, code).await,
+            (stdout.to_owned(), status),
+            "{code}"
+        );
+    }
+
+    // In a session the EXIT trap runs at the end of the execution that set
+    // it, as the end of a script, and isn't left for the next.
+    let mut session = SessionExecutor::new(shell_executor().unwrap(), &[])
+        .await
+        .unwrap();
+    let out = session
+        .execute("trap 'echo bye' EXIT; echo one")
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(out.stdout, b"one\nbye\n");
+    let out = session.execute("echo two").run().await.unwrap();
+    assert_eq!(out.stdout, b"two\n");
+}
+
+/// RETURN traps run as a function or sourced script returns, and ERR traps
+/// for a failed command.
+#[tokio::test]
+async fn return_and_err_traps_run() {
+    let Some(builder) = shell_sandbox() else {
+        return;
+    };
+    let sandbox = builder.build().unwrap();
+    for (code, expected) in [
+        (
+            "f() { trap 'echo ret' RETURN; echo f; return 3; }; f; echo after $?",
+            "f\nret\nafter 3\n",
+        ),
+        // A function doesn't see its caller's RETURN trap (without set -T).
+        (
+            "f() { trap 'echo ret $FUNCNAME' RETURN; g; echo f; }; g() { echo g; }; f",
+            "g\nf\nret f\n",
+        ),
+        (
+            "echo 'echo in' > /tmp/s.sh; trap 'echo ret' RETURN; . /tmp/s.sh; echo after",
+            "in\nret\nafter\n",
+        ),
+        (
+            "trap 'echo err $?' ERR; false; echo after",
+            "err 1\nafter\n",
+        ),
+        (
+            "trap 'echo err' ERR; f() { false; }; f; echo after",
+            "err\nafter\n",
+        ),
+    ] {
+        assert_eq!(
+            run_status(&sandbox, code).await,
+            (expected.to_owned(), 0),
+            "{code}"
+        );
+    }
+    // An `exit` in a RETURN trap exits the shell.
+    assert_eq!(
+        run_status(
+            &sandbox,
+            "f() { trap 'exit 7' RETURN; echo body; }; f; echo after"
+        )
+        .await,
+        ("body\n".to_owned(), 7)
+    );
+}

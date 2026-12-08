@@ -47,6 +47,7 @@ use brush_core::extensions::{
 use brush_core::openfiles::OpenFiles;
 use brush_core::processes::{ChildProcess, LaunchRequest};
 use brush_core::tasks::TaskHandle;
+use brush_core::traps::TrapSignal;
 use brush_core::{
     ExecutionContext, ExecutionParameters, ExecutionResult, ShellExtensions, SourceInfo, builtins,
     error,
@@ -382,13 +383,25 @@ impl Guest for Sandbox {
             }
         }
         let (status, stopped) = run_local(async {
-            let status = shell
+            let mut status = shell
                 .run_string(
                     code,
                     &SourceInfo::default(),
                     &ExecutionParameters::default(),
                 )
                 .await;
+            // The code ends as a script does, so its EXIT trap runs (and an
+            // `exit` there is its status), before the implicit `wait` below
+            // so that it can stop jobs. It's used up: a session's next
+            // execution doesn't run it again.
+            match shell.on_exit().await {
+                Ok(Some(code)) => status = Ok(ExecutionResult::new(code)),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = shell.display_error(&mut shell.stderr(), &e);
+                }
+            }
+            shell.traps_mut().remove_handlers(TrapSignal::Exit);
             // Jobs can't outlive the execution (the guest only runs during
             // one), so it ends with an implicit `wait`.
             let time_left = eryx::process::execution::time_left();
