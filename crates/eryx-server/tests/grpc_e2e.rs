@@ -786,10 +786,11 @@ async fn javascript_globals_replace_restored_state() {
 
 /// A shell request runs the embedded coreutils, and its result carries the
 /// script's exit status: 0 on success, N for `exit N`. Python leaves it unset.
+/// It lists the commands that failed, but not those that succeeded.
 #[cfg(feature = "shell")]
 #[tokio::test]
 async fn shell_results_carry_the_exit_code() {
-    use eryx_server::proto::eryx::v1::{FailureKind, Language};
+    use eryx_server::proto::eryx::v1::{CommandOutcome, CommandOutcomeKind, FailureKind, Language};
 
     let create: eryx_server::service::PoolFactory = Arc::new(|| {
         Box::pin(async {
@@ -814,6 +815,28 @@ async fn shell_results_carry_the_exit_code() {
     assert!(ok.success, "{}", ok.error);
     assert_eq!(ok.stdout, b"apple\n");
     assert_eq!(ok.exit_code, Some(0));
+    assert!(ok.command_outcomes.is_empty(), "{:?}", ok.command_outcomes);
+
+    let commands = execute_in(
+        channel.clone(),
+        Language::Shell,
+        "ls /nope; cat /nope; ls /nope; sort </dev/null; true",
+    )
+    .await
+    .unwrap();
+    assert!(commands.success, "{}", commands.error);
+    let outcome = |command: &str, kind: CommandOutcomeKind, count| CommandOutcome {
+        command: command.to_owned(),
+        outcome: kind as i32,
+        count,
+    };
+    assert_eq!(
+        commands.command_outcomes,
+        [
+            outcome("ls", CommandOutcomeKind::NonzeroExit, 2),
+            outcome("cat", CommandOutcomeKind::NonzeroExit, 1),
+        ]
+    );
 
     let failed = execute_in(channel.clone(), Language::Shell, "echo before; exit 3")
         .await

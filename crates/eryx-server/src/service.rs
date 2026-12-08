@@ -27,9 +27,9 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use crate::callbacks::{self, CallbackResult, PendingCallbacks};
 use crate::proto::eryx::v1::eryx_server::EryxServer;
 use crate::proto::eryx::v1::{
-    CallbackOutcome, Capability, ClientMessage, ExecuteResult, ExecuteStats, FailureKind, FileKind,
-    GetInfoRequest, GetInfoResponse, ServerMessage, SupportingFile, SuspendedCallback,
-    callback_response, client_message, server_message,
+    CallbackOutcome, Capability, ClientMessage, CommandOutcome, CommandOutcomeKind, ExecuteResult,
+    ExecuteStats, FailureKind, FileKind, GetInfoRequest, GetInfoResponse, ServerMessage,
+    SupportingFile, SuspendedCallback, callback_response, client_message, server_message,
 };
 
 /// Adapts tonic's [`MetadataMap`] to OpenTelemetry's [`Extractor`] trait,
@@ -658,7 +658,7 @@ impl EryxService {
 /// The protocol features a server can honour, which older servers ignore
 /// without an error, as `GetInfo` and every `ExecuteResult` list them (see
 /// [`EryxService::capabilities`]).
-const CAPABILITIES: [Capability; 8] = [
+const CAPABILITIES: [Capability; 9] = [
     Capability::MountAccessReports,
     Capability::MountWriteBudget,
     Capability::NestedListings,
@@ -667,6 +667,7 @@ const CAPABILITIES: [Capability; 8] = [
     Capability::WorkingDir,
     Capability::EgressProxy,
     Capability::Disks,
+    Capability::CommandOutcomes,
 ];
 
 #[tonic::async_trait]
@@ -1442,9 +1443,21 @@ impl Drop for InFlight {
 /// changes, which can fail it), with its resource use and a shell script's
 /// exit status, and mark the request's span as failed unless it succeeded or
 /// suspended. `None` is a panic; `disconnected`, a client that went away.
+/// Logs it too, in one line with its trace id.
 fn record_result(result: Option<&ExecuteResult>, disconnected: bool, language: eryx::Language) {
     let span = tracing::Span::current();
+    let trace_id = {
+        use opentelemetry::trace::TraceContextExt as _;
+        let context = span.context();
+        let span_context = context.span().span_context().clone();
+        if span_context.is_valid() {
+            span_context.trace_id().to_string()
+        } else {
+            String::new()
+        }
+    };
     let Some(result) = result else {
+        tracing::error!(%trace_id, %language, status = "panic", "execution finished");
         span.record("otel.status_description", "panic");
         metrics::counter!(
             crate::metrics::EXECUTIONS_TOTAL,
@@ -1468,6 +1481,20 @@ fn record_result(result: Option<&ExecuteResult>, disconnected: bool, language: e
         "failure_kind" => crate::metrics::failure_kind_label(kind),
     )
     .increment(1);
+    let stats = result.stats.unwrap_or_default();
+    tracing::info!(
+        %trace_id,
+        %language,
+        status,
+        failure_kind = crate::metrics::failure_kind_label(kind),
+        duration_ms = stats.duration_ms,
+        exit_code = ?result.exit_code,
+        peak_memory_bytes = stats.peak_memory_bytes,
+        fuel_consumed = stats.fuel_consumed,
+        callback_invocations = stats.callback_invocations,
+        failed_commands = %describe_commands(&result.command_outcomes),
+        "execution finished"
+    );
     if !matches!(kind, FailureKind::Unspecified | FailureKind::Suspended) {
         // Only the kind: the error text may come from the script
         span.record(
@@ -1491,6 +1518,55 @@ fn record_result(result: Option<&ExecuteResult>, disconnected: bool, language: e
         let exit_class = result.exit_code.map_or("none", crate::metrics::exit_class);
         metrics::counter!(crate::metrics::SHELL_EXECUTIONS_TOTAL, "exit_class" => exit_class)
             .increment(1);
+    }
+}
+
+/// `outcomes` for a log line: `rg:nonzero_exit=2 jq:killed=1`.
+fn describe_commands(outcomes: &[CommandOutcome]) -> String {
+    let described: Vec<String> = outcomes
+        .iter()
+        .map(|o| {
+            let kind = o.outcome().as_str_name();
+            let kind = kind.trim_start_matches("COMMAND_OUTCOME_KIND_");
+            format!("{}:{}={}", o.command, kind.to_ascii_lowercase(), o.count)
+        })
+        .collect();
+    described.join(" ")
+}
+
+/// How many of a run's failed commands its result reports.
+const COMMAND_OUTCOMES: usize = 5;
+
+/// The first [`COMMAND_OUTCOMES`] of `outcomes` (most frequent first) that
+/// weren't successes.
+fn failed_commands(outcomes: &[eryx::CommandOutcome]) -> Vec<CommandOutcome> {
+    outcomes
+        .iter()
+        .filter(|o| o.outcome != eryx::CommandOutcomeKind::Ok)
+        .take(COMMAND_OUTCOMES)
+        .map(|o| CommandOutcome {
+            command: o.command.clone(),
+            outcome: command_outcome_kind(o.outcome) as i32,
+            count: o.count,
+        })
+        .collect()
+}
+
+fn command_outcome_kind(outcome: eryx::CommandOutcomeKind) -> CommandOutcomeKind {
+    use eryx::CommandOutcomeKind as K;
+    match outcome {
+        K::Ok => CommandOutcomeKind::Ok,
+        K::NonzeroExit => CommandOutcomeKind::NonzeroExit,
+        K::NotFound => CommandOutcomeKind::NotFound,
+        K::SpawnDenied => CommandOutcomeKind::SpawnDenied,
+        K::SpawnFailed => CommandOutcomeKind::SpawnFailed,
+        K::Trap => CommandOutcomeKind::Trap,
+        K::HostError => CommandOutcomeKind::HostError,
+        K::Timeout => CommandOutcomeKind::Timeout,
+        K::OutOfFuel => CommandOutcomeKind::OutOfFuel,
+        K::MemoryLimit => CommandOutcomeKind::MemoryLimit,
+        K::Killed => CommandOutcomeKind::Killed,
+        _ => CommandOutcomeKind::Unspecified,
     }
 }
 
@@ -2083,7 +2159,10 @@ async fn execute_with_session(
     for credential in &params.credentials {
         builder = builder.with_credential(credential.clone());
     }
+    let command_tally = eryx::CommandTally::default();
+    builder = builder.with_command_tally(command_tally.clone());
     let exec_result = builder.run().await;
+    let command_outcomes = failed_commands(&command_tally.outcomes());
 
     // Wait for callback handler to finish.
     let callback_invocations = callback_handler.await.unwrap_or(0);
@@ -2261,6 +2340,7 @@ async fn execute_with_session(
                 // Set as the result is sent.
                 capabilities: Vec::new(),
                 disks: Vec::new(),
+                command_outcomes,
             }
         }
         Err(e) => {
@@ -2352,6 +2432,7 @@ async fn execute_with_session(
                 // Set as the result is sent.
                 capabilities: Vec::new(),
                 disks: Vec::new(),
+                command_outcomes,
             }
         }
     }
@@ -2498,6 +2579,54 @@ mod tests {
         use crate::proto::eryx::v1::Capability;
         let defined: Vec<Capability> = (1..).map_while(|n| Capability::try_from(n).ok()).collect();
         assert_eq!(super::CAPABILITIES.to_vec(), defined);
+    }
+
+    /// A result lists the first five failures, in the tally's order, and
+    /// never a success; a log line describes them.
+    #[test]
+    fn results_list_the_most_frequent_failed_commands() {
+        let counted =
+            |command: &str, outcome, count| eryx::CommandOutcome::new(command, outcome, count);
+        use eryx::CommandOutcomeKind as K;
+        let tally = [
+            counted("sort", K::Ok, 9),
+            counted("rg", K::NonzeroExit, 7),
+            counted("jq", K::Killed, 3),
+            counted("not_found", K::NotFound, 2),
+            counted("ls", K::NonzeroExit, 1),
+            counted("cat", K::Trap, 1),
+            counted("wc", K::OutOfFuel, 1),
+        ];
+        let failed = super::failed_commands(&tally);
+        let listed: Vec<_> = failed
+            .iter()
+            .map(|o| (o.command.as_str(), o.outcome(), o.count))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("rg", CommandOutcomeKind::NonzeroExit, 7),
+                ("jq", CommandOutcomeKind::Killed, 3),
+                ("not_found", CommandOutcomeKind::NotFound, 2),
+                ("ls", CommandOutcomeKind::NonzeroExit, 1),
+                ("cat", CommandOutcomeKind::Trap, 1),
+            ]
+        );
+        assert_eq!(
+            super::describe_commands(&failed[..2]),
+            "rg:nonzero_exit=7 jq:killed=3"
+        );
+    }
+
+    /// Every outcome eryx counts has a proto kind of its own.
+    #[test]
+    fn every_command_outcome_has_a_kind() {
+        let kinds: std::collections::HashSet<_> = eryx::CommandOutcomeKind::ALL
+            .into_iter()
+            .map(super::command_outcome_kind)
+            .collect();
+        assert!(!kinds.contains(&CommandOutcomeKind::Unspecified));
+        assert_eq!(kinds.len(), eryx::CommandOutcomeKind::ALL.len());
     }
 
     use super::*;

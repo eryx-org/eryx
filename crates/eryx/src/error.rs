@@ -119,6 +119,7 @@ impl Error {
             fuel_consumed,
             network_bytes_sent: 0,
             network_bytes_received: 0,
+            command_outcomes: Vec::new(),
         })
     }
 }

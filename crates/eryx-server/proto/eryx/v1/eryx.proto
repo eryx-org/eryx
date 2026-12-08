@@ -66,6 +66,8 @@ enum Capability {
   // started without a disk filesystem doesn't report it, and refuses a
   // request with disks (FAILED_PRECONDITION) rather than ignore them.
   CAPABILITY_DISKS = 8;
+  // ExecuteResult.command_outcomes.
+  CAPABILITY_COMMAND_OUTCOMES = 9;
 }
 
 // Messages sent from the client (Go worker) to the server (Eryx).
@@ -1405,6 +1407,52 @@ message ExecuteResult {
   // order: the version to open next time. Empty when the run was
   // cancelled.
   repeated DiskResult disks = 22;
+
+  // How the run's child commands (shell commands, nested shells, python3,
+  // however deep) ended other than successfully: the most frequent five,
+  // most frequent first, by the same command and outcome as the server's
+  // eryx_commands_total. A command that isn't registered is "not_found".
+  // Empty when none failed, or from a server without
+  // CAPABILITY_COMMAND_OUTCOMES.
+  repeated CommandOutcome command_outcomes = 23;
+}
+
+// How many runs of one command ended one way.
+message CommandOutcome {
+  string command = 1;
+  CommandOutcomeKind outcome = 2;
+  uint32 count = 3;
+}
+
+// How a child command run ended: eryx_commands_total's outcome label.
+enum CommandOutcomeKind {
+  COMMAND_OUTCOME_KIND_UNSPECIFIED = 0;
+  // It exited 0 (never in ExecuteResult.command_outcomes).
+  COMMAND_OUTCOME_KIND_OK = 1;
+  // It exited with another status.
+  COMMAND_OUTCOME_KIND_NONZERO_EXIT = 2;
+  // No command is registered under its name (the shell's exit 127).
+  COMMAND_OUTCOME_KIND_NOT_FOUND = 3;
+  // Refused at a limit: spawns nested too deep, too many running, its
+  // arguments too long, or no room in the child memory pool.
+  COMMAND_OUTCOME_KIND_SPAWN_DENIED = 4;
+  // It couldn't be started: its mounts or proxy failed, or it couldn't be
+  // instantiated.
+  COMMAND_OUTCOME_KIND_SPAWN_FAILED = 5;
+  // It trapped (a bug in the command, or the toolchain that built it).
+  COMMAND_OUTCOME_KIND_TRAP = 6;
+  // A host function it called failed.
+  COMMAND_OUTCOME_KIND_HOST_ERROR = 7;
+  // It was interrupted at its epoch deadline.
+  COMMAND_OUTCOME_KIND_TIMEOUT = 8;
+  // It ran out of fuel.
+  COMMAND_OUTCOME_KIND_OUT_OF_FUEL = 9;
+  // It trapped after the child memory pool refused it memory.
+  COMMAND_OUTCOME_KIND_MEMORY_LIMIT = 10;
+  // It was dropped before it finished: its execution ended (a timeout, a
+  // cancellation, running out of fuel), its caller was killed, or
+  // kill-children ended it.
+  COMMAND_OUTCOME_KIND_KILLED = 11;
 }
 
 // Why an execution failed, when success is false.

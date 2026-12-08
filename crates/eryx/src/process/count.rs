@@ -6,6 +6,8 @@
 //! name, or `not_found` for a name that isn't one (logged at debug, never a
 //! label, as a script can make up any number of them).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// The counter's name.
@@ -23,9 +25,11 @@ const SPAWN_WAIT_SECONDS: &str = "eryx_child_spawn_wait_seconds";
 /// The `command` label of a spawn whose name isn't registered.
 const NOT_FOUND: &str = "not_found";
 
-/// How a child command run ended: the `outcome` label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Outcome {
+/// How a child command run ended: the `outcome` label of
+/// `eryx_commands_total`, and [`CommandOutcome::outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Outcome {
     /// It exited 0.
     Ok,
     /// It exited with another status.
@@ -60,7 +64,8 @@ pub(super) enum Outcome {
 }
 
 impl Outcome {
-    const ALL: [Outcome; 11] = [
+    /// Every outcome.
+    pub const ALL: [Outcome; 11] = [
         Outcome::Ok,
         Outcome::NonzeroExit,
         Outcome::NotFound,
@@ -74,7 +79,9 @@ impl Outcome {
         Outcome::Killed,
     ];
 
-    fn label(self) -> &'static str {
+    /// Its `outcome` label, as `eryx_commands_total` has it.
+    #[must_use]
+    pub fn label(self) -> &'static str {
         match self {
             Outcome::Ok => "ok",
             Outcome::NonzeroExit => "nonzero_exit",
@@ -128,7 +135,12 @@ impl Outcome {
 /// command is registered under it. An unregistered name is never a label,
 /// whatever refused it (a limit can, before the name is looked up). It never
 /// ran, so it has no duration.
-pub(super) fn refused(name: &str, registered: bool, error: &super::ProcessError) {
+pub(super) fn refused(
+    name: &str,
+    registered: bool,
+    error: &super::ProcessError,
+    tally: &CommandTally,
+) {
     use super::ProcessError;
     let outcome = match error {
         ProcessError::CommandNotFound => Outcome::NotFound,
@@ -143,6 +155,7 @@ pub(super) fn refused(name: &str, registered: bool, error: &super::ProcessError)
         NOT_FOUND
     };
     metrics::counter!(COMMANDS_TOTAL, &labels(command, outcome)).increment(1);
+    tally.add(command, outcome);
 }
 
 fn labels(command: &str, outcome: Outcome) -> [(&'static str, String); 2] {
@@ -155,18 +168,22 @@ fn labels(command: &str, outcome: Outcome) -> [(&'static str, String); 2] {
 /// Counts a run of the registered command `command` when dropped, as
 /// [`Killed`](Outcome::Killed) unless its outcome was set, with its wall
 /// time since it was spawned.
+/// It's counted in its execution's `tally` too.
 pub(super) struct Run {
     command: String,
     spawned: Instant,
+    tally: CommandTally,
     pub(super) outcome: Outcome,
 }
 
 impl Run {
-    /// The run of `command`, which was `spawned` then.
-    pub(super) fn new(command: &str, spawned: Instant) -> Self {
+    /// The run of `command`, which was `spawned` then, for the execution
+    /// that keeps `tally`.
+    pub(super) fn new(command: &str, spawned: Instant, tally: CommandTally) -> Self {
         Self {
             command: command.to_owned(),
             spawned,
+            tally,
             outcome: Outcome::Killed,
         }
     }
@@ -178,6 +195,70 @@ impl Drop for Run {
         metrics::counter!(COMMANDS_TOTAL, &labels).increment(1);
         metrics::histogram!(COMMAND_DURATION_SECONDS, &labels)
             .record(self.spawned.elapsed().as_secs_f64());
+        self.tally.add(&self.command, self.outcome);
+    }
+}
+
+/// How many runs of one command ended one way, in one execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CommandOutcome {
+    /// The registered command's name, or `not_found` for a name that isn't
+    /// one: the `command` label of `eryx_commands_total`.
+    pub command: String,
+    /// How they ended.
+    pub outcome: Outcome,
+    /// How many did.
+    pub count: u32,
+}
+
+impl CommandOutcome {
+    /// `count` runs of `command` that ended `outcome`.
+    #[must_use]
+    pub fn new(command: impl Into<String>, outcome: Outcome, count: u32) -> Self {
+        Self {
+            command: command.into(),
+            outcome,
+            count,
+        }
+    }
+}
+
+/// Counts one execution's [`CommandOutcome`]s: give it to the execution
+/// (see [`SessionExecuteBuilder::with_command_tally`](crate::session::executor::SessionExecuteBuilder::with_command_tally)),
+/// then read it once the execution is over. Every child the execution
+/// spawns, however deep, is counted in it. Its names are the metric's
+/// labels, so it holds at most one entry per registered command and outcome.
+/// Clones share their counts.
+#[derive(Debug, Clone, Default)]
+pub struct CommandTally(Arc<Mutex<HashMap<(String, Outcome), u32>>>);
+
+impl CommandTally {
+    fn add(&self, command: &str, outcome: Outcome) {
+        let mut counts = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = counts.entry((command.to_owned(), outcome)).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    /// What it has counted, most frequent first (then by name and outcome,
+    /// so the order is stable).
+    #[must_use]
+    pub fn outcomes(&self) -> Vec<CommandOutcome> {
+        let counts = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut outcomes: Vec<_> = counts
+            .iter()
+            .map(|((command, outcome), &count)| CommandOutcome::new(command, *outcome, count))
+            .collect();
+        outcomes.sort_by(|a, b| {
+            (b.count, &a.command, a.outcome.label()).cmp(&(a.count, &b.command, b.outcome.label()))
+        });
+        outcomes
     }
 }
 
@@ -282,12 +363,19 @@ mod tests {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
+            let tally = CommandTally::default();
             refused(
                 "made-up-123",
                 false,
                 &super::super::ProcessError::LimitExceeded,
+                &tally,
             );
-            refused("rg", true, &super::super::ProcessError::LimitExceeded);
+            refused(
+                "rg",
+                true,
+                &super::super::ProcessError::LimitExceeded,
+                &tally,
+            );
         });
         let rendered = handle.render();
         assert!(!rendered.contains("made-up-123"), "{rendered}");
@@ -300,6 +388,40 @@ mod tests {
                 "missing {series} in:\n{rendered}"
             );
         }
+    }
+
+    /// Every run and refusal is counted in its execution's tally, under the
+    /// metric's labels, most frequent first.
+    #[test]
+    fn an_execution_tallies_its_outcomes() {
+        let tally = CommandTally::default();
+        for outcome in [Outcome::NonzeroExit, Outcome::Ok, Outcome::NonzeroExit] {
+            let mut run = Run::new("rg", Instant::now(), tally.clone());
+            run.outcome = outcome;
+        }
+        drop(Run::new("jq", Instant::now(), tally.clone()));
+        refused(
+            "made-up-123",
+            false,
+            &super::super::ProcessError::CommandNotFound,
+            &tally,
+        );
+        let counted: Vec<_> = tally
+            .outcomes()
+            .into_iter()
+            .map(|o| (o.command, o.outcome, o.count))
+            .collect();
+        assert_eq!(
+            counted,
+            [
+                ("rg".to_owned(), Outcome::NonzeroExit, 2),
+                ("jq".to_owned(), Outcome::Killed, 1),
+                (NOT_FOUND.to_owned(), Outcome::NotFound, 1),
+                ("rg".to_owned(), Outcome::Ok, 1),
+            ]
+        );
+        // Another execution's tally is its own.
+        assert!(CommandTally::default().outcomes().is_empty());
     }
 
     #[test]

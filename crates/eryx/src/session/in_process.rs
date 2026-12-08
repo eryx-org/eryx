@@ -439,8 +439,10 @@ async fn run_code(
 
     // Execute using the session executor (keeps instance alive!)
     // Timeout is handled via epoch-based interruption inside the executor
+    let command_tally = crate::process::CommandTally::default();
     let mut execute_builder = executor
         .execute(code)
+        .with_command_tally(command_tally.clone())
         .with_preamble(preamble)
         .with_callbacks(&callbacks, callback_tx)
         .with_output_streaming(output_tx);
@@ -505,6 +507,7 @@ async fn run_code(
                     fuel_consumed: output.fuel_consumed,
                     network_bytes_sent: traffic.sent,
                     network_bytes_received: traffic.received,
+                    command_outcomes: command_tally.outcomes(),
                 },
             })
         }
@@ -513,6 +516,7 @@ async fn run_code(
                 Some(stats) => error.with_stats(ExecuteStats {
                     network_bytes_sent: traffic.sent,
                     network_bytes_received: traffic.received,
+                    command_outcomes: command_tally.outcomes(),
                     ..stats
                 }),
                 None => error,
