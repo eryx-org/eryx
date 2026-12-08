@@ -989,6 +989,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                         self.with_mount(index, |s, fd| s.stat_op(fd))
                     }
                     RootEntry::Mount { index, rest } => {
+                        let rest = keep_trailing_slash(&path, rest);
                         self.with_mount(index, |s, fd| s.stat_at_op(fd, path_flags, rest))
                     }
                     RootEntry::Directory => Ok(done(synthetic_dir_stat())),
@@ -1079,9 +1080,9 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                 }
 
                 let full_path = vfs_desc.resolve_path(&path)?;
+                let is_directory = oflags.contains(types::OpenFlags::DIRECTORY);
                 // Resolving drops a trailing `/`, which names a directory.
-                let is_directory =
-                    oflags.contains(types::OpenFlags::DIRECTORY) || path.ends_with('/');
+                let must_be_dir = path.ends_with('/');
 
                 // The requested file access must be within what the preopen
                 // grants.
@@ -1097,6 +1098,7 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                     .is_unlinked(vfs_desc.storage, &full_path);
                 let replace = unlinked
                     && !is_directory
+                    && !must_be_dir
                     && oflags.contains(types::OpenFlags::CREATE)
                     && vfs_desc.dir_perms.contains(DirPerms::MUTATE);
                 if replace {
@@ -1122,6 +1124,19 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                         let create = oflags.contains(types::OpenFlags::CREATE);
                         let exclusive = oflags.contains(types::OpenFlags::EXCLUSIVE);
                         let truncate = oflags.contains(types::OpenFlags::TRUNCATE);
+                        // As on Linux, creating there is EISDIR, whatever is
+                        // there, and a file there is ENOTDIR. A directory goes
+                        // on to the checks below, which refuse opening it to
+                        // change it.
+                        if must_be_dir {
+                            if create {
+                                return Err(crate::VfsError::NotFile(full_path).into());
+                            }
+                            let meta = storage.stat(&full_path).await?;
+                            if !meta.is_dir {
+                                return Err(crate::VfsError::NotDirectory(full_path).into());
+                            }
+                        }
 
                         // Creating checks and creates in one storage step, so
                         // concurrent `CREATE|EXCLUSIVE` opens (lockfiles) can't
@@ -1298,9 +1313,12 @@ impl<S: VfsStorage + Clone + 'static> HybridVfsState<'_, S> {
                             HybridVfsCtx::<S>::preopen_descriptor(&self.ctx.preopens[index]);
                         Ok(done(descriptor))
                     }
-                    RootEntry::Mount { index, rest } => self.with_mount(index, |s, fd| {
-                        s.open_at_op(fd, path_flags, rest, oflags, flags)
-                    }),
+                    RootEntry::Mount { index, rest } => {
+                        let rest = keep_trailing_slash(&path, rest);
+                        self.with_mount(index, |s, fd| {
+                            s.open_at_op(fd, path_flags, rest, oflags, flags)
+                        })
+                    }
                     RootEntry::Directory if exclusive => {
                         Err(crate::VfsError::AlreadyExists(target).into())
                     }
@@ -2031,6 +2049,16 @@ impl<S: VfsStorage + Clone + 'static> types::HostDirectoryEntryStream for Hybrid
     }
 }
 
+/// `rest`, the part of `path` inside a mount, with `path`'s trailing `/`,
+/// which resolving from the root drops and which names a directory.
+fn keep_trailing_slash(path: &str, rest: String) -> String {
+    if path.ends_with('/') {
+        format!("{rest}/")
+    } else {
+        rest
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -2127,6 +2155,56 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// A trailing `/` names a directory, from a mount or through the root:
+    /// a file there is ENOTDIR (what keeps a shell's `*/` to directories),
+    /// creating there is EISDIR, and a directory still can't be opened to
+    /// write.
+    #[tokio::test]
+    async fn a_trailing_slash_names_a_directory() {
+        let mut ctx = rooted_ctx();
+        let mut table = ResourceTable::new();
+        let mut state = HybridVfsState::new(&mut ctx, &mut table);
+        let tmp = preopen(&mut state, 0);
+        let root = preopen(&mut state, 2);
+        state.ctx.storages[&0].write("/tmp/f", b"hi").await.unwrap();
+        state
+            .create_directory_at(borrow(&tmp), "d".to_string())
+            .await
+            .unwrap();
+        let not_dir = |e: &crate::VfsError| matches!(e, crate::VfsError::NotDirectory(_));
+        let is_dir = |e: &crate::VfsError| matches!(e, crate::VfsError::NotFile(_));
+        let read = types::DescriptorFlags::READ;
+        let write = types::DescriptorFlags::WRITE;
+        let none = types::OpenFlags::empty();
+        let create = types::OpenFlags::CREATE;
+
+        for (dir, prefix) in [(&tmp, ""), (&root, "tmp/")] {
+            let stat = |p: &str| format!("{prefix}{p}");
+            let f = state
+                .stat_at(borrow(dir), types::PathFlags::empty(), stat("f/"))
+                .await;
+            assert!(is_err(f, not_dir), "{prefix}");
+            let d = state
+                .stat_at(borrow(dir), types::PathFlags::empty(), stat("d/"))
+                .await
+                .unwrap();
+            assert_eq!(d.type_, types::DescriptorType::Directory);
+
+            let f = open(&mut state, dir, &stat("f/"), none, read).await;
+            assert!(is_err(f, not_dir), "{prefix}");
+            open(&mut state, dir, &stat("d/"), none, read)
+                .await
+                .unwrap();
+            let d = open(&mut state, dir, &stat("d/"), none, write).await;
+            assert!(is_err(d, is_dir), "{prefix}");
+            let new = open(&mut state, dir, &stat("new/"), create, write).await;
+            assert!(is_err(new, is_dir), "{prefix}");
+            let d = open(&mut state, dir, &stat("d/"), create, read).await;
+            assert!(is_err(d, is_dir), "{prefix}");
+        }
+        assert!(!state.ctx.storages[&0].exists("/tmp/new").await.unwrap());
     }
 
     #[tokio::test]
