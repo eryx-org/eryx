@@ -23,7 +23,9 @@ use tokio_rustls::TlsConnector;
 
 use super::count::{Denial, refuse};
 use super::policy::Wire;
-use super::{TcpError, absolute_form, normalize_host, plain_authority, request_line};
+use super::{
+    TcpError, absolute_form, normalize_host, plain_authority, raw_path_and_query, request_line,
+};
 
 /// An HTTP proxy every connection's requests go to instead of their hosts,
 /// which decides what they may reach: see
@@ -371,9 +373,13 @@ impl Forward {
             .and_then(|line| line.rsplit(' ').next())
             .ok_or_else(malformed)?;
         let path = match absolute_form(target) {
-            Some(uri) => uri
-                .path_and_query()
-                .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned()),
+            // As written: the parse escapes some characters (see
+            // parse_target), and the server gets the target the rules checked.
+            Some(uri) => match raw_path_and_query(target, &uri).ok_or_else(malformed)? {
+                "" => "/".to_owned(),
+                query if query.starts_with('?') => format!("/{query}"),
+                path => path.to_owned(),
+            },
             None if target.starts_with('/') => target.to_owned(),
             None => {
                 return Err(refuse(
@@ -649,6 +655,24 @@ mod tests {
                 "{host}"
             );
         }
+        // Characters clients send unescaped go on as written.
+        assert_eq!(
+            rewrite(
+                &https,
+                "GET /r/<o>/runs?created=>=2026-12-01 HTTP/1.1\r\nHost: api.test\r\n\r\n"
+            )
+            .unwrap(),
+            "GET https://api.test/r/<o>/runs?created=>=2026-12-01 HTTP/1.1\r\nHost: api.test\r\n\
+             Proxy-Authorization: Bearer t0k3n\r\n\r\n"
+        );
+        assert_eq!(
+            rewrite(
+                &http,
+                "GET http://api.test:8080?q=\"`>` HTTP/1.1\r\nHost: api.test:8080\r\n\r\n"
+            )
+            .unwrap(),
+            "GET http://api.test:8080/?q=\"`>` HTTP/1.1\r\nHost: api.test:8080\r\n\r\n"
+        );
         assert!(rewrite(&http, "OPTIONS * HTTP/1.1\r\nHost: api.test\r\n\r\n").is_err());
         assert!(rewrite(&http, "GET relative HTTP/1.1\r\n\r\n").is_err());
     }

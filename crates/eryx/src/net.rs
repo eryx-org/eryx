@@ -12,6 +12,7 @@
 //!   *resolved* address so a public name pointing at an internal IP is refused
 //! - Connection limits prevent resource exhaustion
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -1340,10 +1341,13 @@ fn request_target(target: &str) -> Option<RequestTarget> {
     } else {
         absolute_form(target)?
     };
-    // The raw path and query: parse_target checked the parsed target is
-    // the text.
+    // The path as parsed (decoded below, it's the same as `target`'s), and
+    // the query as written: parse_target escaped some characters in it.
     let path = uri.path();
-    let query = uri.query().unwrap_or_default().to_owned();
+    let query = raw_path_and_query(target, &uri)?
+        .split_once('?')
+        .map_or("", |(_, query)| query)
+        .to_owned();
 
     let mut decoded = Vec::with_capacity(path.len());
     let mut bytes = path.bytes();
@@ -2565,7 +2569,16 @@ fn is_absolute_form(target: &str) -> bool {
 /// is the `/` the parser gives an absolute URL with an empty path
 /// (`http://host`, `http://host?q`), which is what an empty path means
 /// (RFC 9112 section 3.2.2), so it's checked as `/`.
+///
+/// The parser refuses some printable characters RFC 3986 wants escaped
+/// (`"`, `<`, `>` and `` ` ``) that clients such as curl and `gh` send as
+/// written and servers take, so they're escaped before parsing: the `Uri`
+/// is of the escaped target. What it says about the path, decoded, is what
+/// it would say of `target`; its raw query isn't `target`'s
+/// ([`raw_path_and_query`] is). An escaped one in the authority isn't a
+/// plain authority ([`plain_authority`]), so it's still refused there.
 fn parse_target(target: &str) -> Option<http::Uri> {
+    let target = escape_lenient(target);
     let uri: http::Uri = target.parse().ok()?;
     // Not `uri == target`, which ignores case in the scheme and authority.
     let read_back = uri.to_string();
@@ -2578,6 +2591,35 @@ fn parse_target(target: &str) -> Option<http::Uri> {
         .then(|| format!("{prefix}/{rest}"))
         .filter(|with_slash| *with_slash == read_back)
         .map(|_| uri)
+}
+
+/// `target` with the characters [`parse_target`] escapes before parsing
+/// percent-escaped.
+fn escape_lenient(target: &str) -> Cow<'_, str> {
+    const LENIENT: [char; 4] = ['"', '<', '>', '`'];
+    if !target.contains(LENIENT) {
+        return Cow::Borrowed(target);
+    }
+    let mut escaped = String::with_capacity(target.len() + 8);
+    for c in target.chars() {
+        if LENIENT.contains(&c) {
+            escaped.push_str(&format!("%{:02X}", c as u32));
+        } else {
+            escaped.push(c);
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+/// The path and query of `target`, as written, given `uri`, its parse
+/// ([`parse_target`]): all of an origin-form target, and what follows the
+/// authority of an absolute-form one, which may be empty or start with `?`.
+fn raw_path_and_query<'a>(target: &'a str, uri: &http::Uri) -> Option<&'a str> {
+    let start = match (uri.scheme_str(), uri.authority()) {
+        (Some(scheme), Some(authority)) => scheme.len() + "://".len() + authority.as_str().len(),
+        _ => 0,
+    };
+    target.get(start..)
 }
 
 /// `target` parsed, if it's absolute-form: a scheme at its very start (a
@@ -3269,6 +3311,49 @@ mod tests {
         assert!(check(443, "DELETE", "/v1/x").is_err());
         assert!(check(443, "GET", "/v2").is_err());
         assert!(check(8443, "DELETE", "/v2").is_ok());
+    }
+
+    /// Characters clients send unescaped match the rules as their escapes
+    /// do: paths match decoded, so writing one raw or escaped can't get a
+    /// denied path through, and queries match as sent.
+    #[test]
+    fn unescaped_characters_match_rules_like_their_escapes() {
+        let config = NetConfig::default()
+            .allow_http(
+                HttpRule::new("api.example.com")
+                    .with_methods(["GET"])
+                    .with_paths(["/repos/<o>/", "/caf\u{e9}"])
+                    .with_queries(["(created=>=.*)?"]),
+            )
+            .allow_http(HttpRule::deny("api.example.com").with_paths(["/repos/<o>/admin"]));
+        let check =
+            |target| config.check_http_request_on_port("api.example.com", 443, "GET", target);
+        for target in [
+            "/repos/<o>/runs",
+            "/repos/%3Co%3E/runs",
+            "/repos/%3co>/runs",
+            "/repos/<o>/runs?created=>=2026-12-01",
+            "https://api.example.com/repos/<o>/runs?created=>=1",
+            "/caf\u{e9}",
+            "/caf%C3%A9",
+        ] {
+            assert!(check(target).is_ok(), "{target}");
+        }
+        for target in [
+            "/repos/<o>/admin",
+            "/repos/%3Co%3E/admin",
+            "/repos/%3co>/Admin",
+            "/repos/<o>/admin;x/y",
+            "https://api.example.com/repos/<o%3E/admin",
+            // Queries match as sent, so an escape is a different query.
+            "/repos/<o>/runs?created=%3E=1",
+            "/repos/<o>/runs?x=<y>",
+            "/repos/<o>%2fadmin",
+            "/repos/<o>/../<o>/admin",
+            "/elsewhere/<o>",
+        ] {
+            assert!(check(target).is_err(), "{target}");
+        }
     }
 
     /// Deny rules win over allow rules, match like them but with paths
@@ -4879,6 +4964,20 @@ mod tests {
         );
     }
 
+    /// A target with characters clients send unescaped (`gh api
+    /// 'runs?created=>=...'`) is framed, substituted and passed on as
+    /// written, not refused as a malformed request line.
+    #[test]
+    fn unescaped_target_characters_are_framed() {
+        let mut m = framing_manager();
+        let get =
+            b"GET /runs?created=>=2026-12-01&q=\"<a>`|^{}\" HTTP/1.1\r\nAuthorization: PH\r\n\r\n";
+        assert_eq!(
+            frame(&mut m, &[get]),
+            "GET /runs?created=>=2026-12-01&q=\"<a>`|^{}\" HTTP/1.1\r\nAuthorization: real\r\n\r\n"
+        );
+    }
+
     /// Pipelined requests in a single write are framed one by one.
     #[test]
     fn test_pipelined_requests_in_one_write() {
@@ -5649,6 +5748,12 @@ mod tests {
             ("CONNECT", "host:443"),
             ("connect", "[::1]:443"),
             ("OPTIONS", "*"),
+            // Characters RFC 3986 wants escaped that clients send as written.
+            ("GET", "/runs?created=>=2026-12-01"),
+            ("GET", "/q?a=<b>&c=\"d\"&e=`f`&g={h}|i^j"),
+            ("GET", "/<a>/`b`/\"c\"/{d}|e^f"),
+            ("GET", "https://host/x?created=>=1"),
+            ("GET", "/caf\u{e9}/\u{20ac}"),
         ] {
             let line = format!("{method} {target} HTTP/1.1\r\n\r\n");
             assert_eq!(request_line(&line), Some((method, target)), "{line}");
@@ -5672,6 +5777,14 @@ mod tests {
             ("GET", "1http://host/"),
             ("CONNECT", "host:443/x"),
             ("OPTIONS", "*x"),
+            // What still can't be parsed safely, or isn't a plain authority.
+            ("GET", "/a\tb"),
+            ("GET", "/a\u{7f}b"),
+            ("GET", "/a\u{0}b"),
+            ("GET", "/a\u{a0}b"),
+            ("GET", "http://ho<st/"),
+            ("GET", "http://host>/"),
+            ("CONNECT", "ho>st:443"),
         ] {
             let line = format!("{method} {target} HTTP/1.1\r\n\r\n");
             assert_eq!(request_line(&line), None, "{line}");
