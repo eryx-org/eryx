@@ -189,7 +189,7 @@ async fn send(
     let status = response.get_status_code();
     let (done_tx, done) = wit_future::new(|| Ok(()));
     drop(done_tx);
-    let (mut contents, _trailers) = Response::consume_body(response, done);
+    let (mut contents, trailers) = Response::consume_body(response, done);
     let mut data = Vec::new();
     loop {
         if data.len() == data.capacity() {
@@ -205,6 +205,8 @@ async fn send(
             StreamResult::Dropped | StreamResult::Cancelled => break,
         }
     }
+    // A body cut short ends like a whole one: only this says which it was.
+    trailers.await.map_err(|e| transport(&e))?;
     Ok((status, data))
 }
 

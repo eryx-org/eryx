@@ -312,25 +312,23 @@ impl StorePlugin {
                 UpdateDeadline::Yield(1)
             })
         });
-        let world = self
-            .pre
-            .instantiate_async(&mut store)
-            .await
-            .map_err(failed)?;
         let timeout = self.policy.call_timeout;
+        // Instantiating runs the plugin's code too: it shares open's time.
         let id = deadlines.start(timeout);
-        let opening = tokio::time::timeout(
-            timeout,
-            world
+        let opening = tokio::time::timeout(timeout, async {
+            let world = self.pre.instantiate_async(&mut store).await?;
+            let opened = world
                 .eryx_object_store_objects()
                 .store()
-                .call_open(&mut store, &config),
-        )
+                .call_open(&mut store, &config)
+                .await?;
+            Ok::<_, wasmtime::Error>((world, opened))
+        })
         .await;
         deadlines.end(id);
-        let resource = match opening {
-            Ok(Ok(Ok(resource))) => resource,
-            Ok(Ok(Err(refusal))) => return Err(OpenError::Refused(words(&refusal))),
+        let (world, resource) = match opening {
+            Ok(Ok((world, Ok(resource)))) => (world, resource),
+            Ok(Ok((_, Err(refusal)))) => return Err(OpenError::Refused(words(&refusal))),
             Ok(Err(e)) => return Err(failed(e)),
             Err(_) => return Err(OpenError::Failed("the store plugin took too long".into())),
         };
@@ -577,7 +575,10 @@ async fn drive(
         })
         .await;
     if ran.is_ok() {
-        let _ = resource.resource_drop_async(&mut store).await;
+        // The plugin's destructor is its code too, and as bounded.
+        let id = deadlines.start(timeout);
+        let _ = tokio::time::timeout(timeout, resource.resource_drop_async(&mut store)).await;
+        deadlines.end(id);
     }
 }
 
