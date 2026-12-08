@@ -1066,6 +1066,12 @@ impl crate::proto::eryx::v1::eryx_server::Eryx for EryxService {
                     );
                 });
                 self.orca_counters.failed();
+                metrics::counter!(
+                    "eryx_sandbox_pool_acquire_failures_total",
+                    "language" => language.as_str(),
+                    "environment" => environment.clone(),
+                )
+                .increment(1);
                 return Err(Status::unavailable(format!(
                     "failed to acquire sandbox: {e}"
                 )));

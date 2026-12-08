@@ -1024,6 +1024,7 @@ fn spawn_pool_maintenance(
             // Every tick, so the series exists before the first eviction.
             metrics::counter!("eryx_sandbox_pool_evictions_total", &labels)
                 .increment(evicted as u64);
+            metrics::counter!("eryx_sandbox_pool_acquire_failures_total", &labels).increment(0);
             metrics::gauge!("eryx_sandbox_pool_min_idle", &labels)
                 .set(pool.config().min_idle as f64);
             metrics::gauge!("eryx_sandbox_pool_in_use", &labels).set(stats.in_use as f64);

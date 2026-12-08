@@ -79,6 +79,25 @@ pub const MIN_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// ignores, at every report.
 pub const RATE_WINDOW: Duration = Duration::from_secs(30);
 
+/// Gauge of the ORCA streams open: clients balancing on these reports.
+pub const STREAMS: &str = "eryx_orca_streams";
+
+/// Counts a stream as open while it lives.
+struct Open;
+
+impl Open {
+    fn new() -> Self {
+        metrics::gauge!(STREAMS).increment(1.0);
+        Self
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        metrics::gauge!(STREAMS).decrement(1.0);
+    }
+}
+
 /// A pool, possibly not created yet.
 pub(crate) type PoolCell = Arc<tokio::sync::OnceCell<Arc<SandboxPool>>>;
 
@@ -252,9 +271,10 @@ impl OpenRcaService for OrcaService {
             Rates(VecDeque::new()),
             self.clone(),
             self.stream_end(),
+            Open::new(),
         );
         let stream = futures::stream::unfold(Some(state), |state| async move {
-            let (mut ticks, mut rates, service, mut end) = state?;
+            let (mut ticks, mut rates, service, mut end, open) = state?;
             tokio::select! {
                 now = ticks.tick() => {
                     let (rps_fractional, eps) = rates.sample(now, service.counters.get());
@@ -264,7 +284,7 @@ impl OpenRcaService for OrcaService {
                         ..OrcaLoadReport::default()
                     };
                     service.utilization(&mut report);
-                    Some((Ok(report), Some((ticks, rates, service, end))))
+                    Some((Ok(report), Some((ticks, rates, service, end, open))))
                 }
                 () = &mut end => Some((
                     Err(Status::unavailable("load report stream ended; open a new one")),
