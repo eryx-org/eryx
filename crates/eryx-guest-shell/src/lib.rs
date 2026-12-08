@@ -395,8 +395,12 @@ impl Guest for Sandbox {
             // `exit` there is its status), before the implicit `wait` below
             // so that it can stop jobs. It's used up: a session's next
             // execution doesn't run it again.
-            if let Ok(Some(code)) = shell.on_exit().await {
-                status = Ok(ExecutionResult::new(code));
+            match shell.on_exit().await {
+                Ok(Some(code)) => status = Ok(ExecutionResult::new(code)),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = shell.display_error(&mut shell.stderr(), &e);
+                }
             }
             shell.traps_mut().remove_handlers(TrapSignal::Exit);
             // Jobs can't outlive the execution (the guest only runs during

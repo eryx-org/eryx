@@ -2059,4 +2059,13 @@ async fn return_and_err_traps_run() {
             "{code}"
         );
     }
+    // An `exit` in a RETURN trap exits the shell.
+    assert_eq!(
+        run_status(
+            &sandbox,
+            "f() { trap 'exit 7' RETURN; echo body; }; f; echo after"
+        )
+        .await,
+        ("body\n".to_owned(), 7)
+    );
 }
