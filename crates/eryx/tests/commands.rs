@@ -79,6 +79,21 @@ async fn pipelines_spawn_child_components() {
     assert_eq!(out.stdout_utf8().unwrap(), "HI\nLO\nx=SUB\n");
 }
 
+/// `mapfile` reads a child's output whole, from a process substitution or a
+/// pipe, waiting for lines the child hasn't written yet.
+#[tokio::test]
+async fn mapfile_reads_a_childs_output() {
+    let sandbox = shell().with_command("upper", test_cmd()).build().unwrap();
+    let out = sandbox
+        .execute(
+            "mapfile -t a < <(printf '%s\\n' x{1..5000} | upper); echo \"${#a[@]} ${a[0]} ${a[4999]}\"\n\
+             printf 'p\\nq\\n' | upper | { readarray -t b; echo \"${b[*]}\"; }",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_utf8().unwrap(), "5000 X1 X5000\nP Q\n");
+}
+
 /// The shell's commands are counted by registered name and outcome: a
 /// trapping command apart from one exiting non-zero, and a spawn of a name
 /// that isn't registered as `not_found`, without the name. (The shell finds

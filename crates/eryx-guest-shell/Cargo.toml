@@ -59,6 +59,19 @@ brush-builtins = { git = "https://github.com/sd2k/brush", rev = "9c6e8981", defa
     "builtin.shopt",
     "builtin.wait",
     "builtin.jobs",
+    "builtin.mapfile",
+    "builtin.pushd",
+    "builtin.popd",
+    "builtin.dirs",
+    "builtin.builtin",
+    "builtin.enable",
+    "builtin.caller",
+    "builtin.hash",
+    "builtin.times",
+    "builtin.help",
+    # Left out: `umask` and `ulimit` are unix-only in brush (nix, rlimit), so
+    # their features register nothing on WASI; `compgen` and the other
+    # completion builtins are for interactive shells, and add ~90 KB.
 ] }
 # `preserve_order`: positional callback arguments are typed by the property
 # at their position, in the order the host serialized the schema.

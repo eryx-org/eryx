@@ -1943,3 +1943,73 @@ seq 10 | xargs -s 4 echo; echo "too_long=$?"
     );
     assert_eq!(stderr, "xargs: argument line too long\n");
 }
+
+/// `mapfile` and `readarray` read lines into an array: from a file, a
+/// process substitution or a pipe, with or without `-t`, `-n` and `-s`.
+#[tokio::test]
+async fn mapfile_reads_lines_into_an_array() {
+    let (stdout, stderr) = run_shell(
+        r#"
+printf 'a\nb c\n\nd\n' > /tmp/f
+mapfile -t lines < /tmp/f; echo "${#lines[@]} [${lines[1]}] [${lines[2]}]"
+mapfile raw < /tmp/f; printf '<%s>' "${raw[@]}"; echo
+mapfile -t sub < <(printf 'x\ny\n'); echo "${#sub[@]} ${sub[*]}"
+readarray -t ra < /tmp/f; echo "${#ra[@]} ${ra[3]}"
+printf '1\n2\n3\n' | { mapfile -t piped; echo "${piped[*]}"; }
+mapfile -t -s 1 -n 2 some < /tmp/f; echo "${#some[@]} ${some[0]}"
+mapfile -t < /tmp/f; echo "${MAPFILE[0]}"
+"#,
+    )
+    .await;
+    assert_eq!(
+        stdout, "4 [b c] []\n<a\n><b c\n><\n><d\n>\n2 x y\n4 d\n1 2 3\n2 b c\na\n",
+        "{stderr}"
+    );
+    assert_eq!(stderr, "");
+}
+
+/// `pushd`, `popd` and `dirs` keep a directory stack, and move the shell's
+/// working directory as `cd` would.
+#[tokio::test]
+async fn pushd_popd_and_dirs_keep_a_directory_stack() {
+    let (stdout, stderr) = run_shell(
+        r#"
+mkdir -p /tmp/a/b; cd /
+pushd /tmp/a >/dev/null; echo "$PWD"
+pushd b >/dev/null; echo "$PWD"; dirs -l -v
+popd >/dev/null; echo "$PWD"
+pushd >/dev/null; echo "swapped $PWD"
+popd >/dev/null; popd; echo "empty=$?"
+pushd /nope 2>/dev/null; echo "missing=$? $PWD"
+"#,
+    )
+    .await;
+    assert_eq!(
+        stdout,
+        "/tmp/a\n/tmp/a/b\n 0  /tmp/a/b\n 1  /tmp/a\n 2  /\n/tmp/a\nswapped /\nempty=1\nmissing=1 /tmp/a\n",
+        "{stderr}"
+    );
+    assert_eq!(stderr, "error: popd: directory stack is empty\n");
+}
+
+/// The less common builtins: `builtin`, `enable`, `caller`, `hash`, `times`
+/// and `help`.
+#[tokio::test]
+async fn introspection_builtins_are_available() {
+    let (stdout, stderr) = run_shell(
+        r#"
+echo() { builtin echo "fn:$*"; }; echo hi; unset -f echo
+enable -n test; test 1 2>/dev/null; echo "disabled=$?"; enable test; test 1; echo "enabled=$?"
+inner() { caller 0 | { read -r line name _; echo "$name"; }; }; outer() { inner; }; outer
+hash -r; echo "hash=$?"
+times | { read -r shell _; echo "${shell%%m*}m"; }
+help mapfile | { read -r first; echo "$first"; }
+"#,
+    )
+    .await;
+    assert_eq!(
+        stdout,
+        "fn:hi\ndisabled=127\nenabled=0\nouter\nhash=0\n0m\nRead lines from standard input into an indexed array variable.\n",
+        "{stderr}"
+    );
+}
