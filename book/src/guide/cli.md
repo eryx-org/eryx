@@ -92,6 +92,28 @@ eryx-precompile compile -o numpy.cwasm \
 python -m eryx --precompiled numpy.cwasm -c 'import numpy; print(numpy.array([1, 2, 3]).sum())'
 ```
 
+### Shell Commands
+
+| Flag                          | Description                                                                  |
+| ----------------------------- | ---------------------------------------------------------------------------- |
+| `--shell-command NAME=PATH`   | Give the shell the WASI command at PATH as NAME (repeatable, implies `-l shell`) |
+
+PATH is a `.wasm` file (see [Building Commands](./building-commands.md)), or
+`oci://HOST/REPO:TAG` (or `@sha256:<hex>`) to fetch one from a registry. The
+CLI pulls anonymously, checks the layer's sha256, and caches the `.wasm` under
+`~/.cache/eryx/oci/`; a registry that needs credentials isn't supported.
+With `--net` or `--allow-host`, commands get that network policy, through the
+sandbox's proxy.
+
+```bash
+pip install 'pyeryx[shell]'
+python -m eryx --shell-command count=count.wasm -c 'printf "a b\n" | count'
+python -m eryx --shell-command rg=oci://ghcr.io/eryx-org/commands/eryx/rg:15.1.0-r.2 \
+  -v $(pwd):/src:ro -c 'cd /src && rg -n TODO'
+python -m eryx --net --shell-command obscura=oci://ghcr.io/eryx-org/commands/eryx/obscura:0.2.8-r.1 \
+  -c 'obscura fetch --dump text https://example.com'
+```
+
 ### Networking
 
 | Flag                   | Description                                                                 |

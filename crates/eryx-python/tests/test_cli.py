@@ -296,6 +296,25 @@ class TestCliLanguage:
         assert main(["-l", "shell", "-c", "echo hi"]) == 0
         assert capsys.readouterr().out == "hi\n"
 
+    def test_shell_command_missing_file(self, tmp_path, capsys):
+        # Implies -l shell, and fails loading the command before the runtime.
+        assert main(["--shell-command", f"x={tmp_path / 'nope.wasm'}", "-c", "x"]) == 1
+        assert "nope.wasm" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("spec", ["x", "=a.wasm", "x="])
+    def test_shell_command_needs_name_and_path(self, spec):
+        with pytest.raises(SystemExit):
+            main(["--shell-command", spec, "-c", "x"])
+
+    def test_shell_command_needs_shell(self):
+        with pytest.raises(SystemExit):
+            main(["-l", "python", "--shell-command", "x=a.wasm", "-c", "x"])
+
+    def test_shell_command_bad_oci_ref(self, capsys):
+        # Rejected before any network access.
+        assert main(["--shell-command", "x=oci://rg", "-c", "x"]) == 1
+        assert "invalid OCI reference" in capsys.readouterr().err
+
     def test_repl_is_python_only(self, capsys):
         from eryx.__main__ import _repl
 

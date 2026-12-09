@@ -31,6 +31,16 @@ from eryx._cli import (
     make_resource_limits,
     make_volumes,
 )
+from eryx._oci import OciError
+from eryx._oci import fetch as fetch_oci
+
+
+def _parse_shell_command(spec: str) -> tuple[str, str]:
+    """Parse a --shell-command spec: NAME=PATH."""
+    name, sep, path = spec.partition("=")
+    if not sep or not name or not path:
+        raise argparse.ArgumentTypeError(f"invalid --shell-command '{spec}', expected NAME=PATH")
+    return (name, path)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -49,6 +59,10 @@ def _build_parser() -> argparse.ArgumentParser:
               eryx --allow-host api.x.com ...   allow only api.x.com
               eryx -s numpy.cwasm script.py     run in a custom precompiled runtime
               eryx -l shell -c 'echo hi'        run shell code (pyeryx[shell])
+              eryx --shell-command rg=rg.wasm -c 'rg foo'
+                                                shell code with a WASI command
+              eryx --shell-command rg=oci://ghcr.io/eryx-org/commands/eryx/rg:15.1.0-r.2 \\
+                   -c 'rg foo'                  ... fetched from a registry
               eryx -l javascript script.js      run JavaScript (pyeryx[javascript])
               eryx serve                        start MCP server
               eryx serve --mcp                  MCP server with inner tools
@@ -81,9 +95,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "-l",
         "--language",
         choices=["python", "javascript", "shell"],
-        default="python",
-        help="guest language (default: python); javascript and shell need their "
-        "runtime, e.g. pip install 'pyeryx[javascript]' or 'pyeryx[shell]'",
+        default=None,
+        help="guest language (default: python, or shell with --shell-command); "
+        "javascript and shell need their runtime, e.g. pip install "
+        "'pyeryx[javascript]' or 'pyeryx[shell]'",
+    )
+
+    parser.add_argument(
+        "--shell-command",
+        action="append",
+        default=[],
+        type=_parse_shell_command,
+        metavar="NAME=PATH",
+        help="give the shell the WASI command (.wasm) at PATH as NAME; PATH may be "
+        "oci://HOST/REPO:TAG or oci://HOST/REPO@sha256:<hex> to fetch it from a "
+        "registry, anonymously (repeatable, implies --language shell)",
     )
 
     parser.add_argument(
@@ -133,6 +159,9 @@ def _run_once(code: str, args: argparse.Namespace, mcp_manager: object | None = 
     }
     if net is not None:
         kwargs["network"] = net
+        if args.language == "shell":
+            # The shell reaches the network only through its commands.
+            kwargs["child_network"] = "inherit"
     if args.volume:
         kwargs["volumes"] = make_volumes(args)
     if mcp_manager is not None:
@@ -143,6 +172,11 @@ def _run_once(code: str, args: argparse.Namespace, mcp_manager: object | None = 
     kwargs["on_stderr"] = _write_stderr
 
     try:
+        if args.shell_command:
+            kwargs["commands"] = {
+                name: eryx.Command.from_file(fetch_oci(path[6:]) if path.startswith("oci://") else path)
+                for name, path in args.shell_command
+            }
         eryx.Sandbox(**kwargs).execute(code)
     except eryx.TimeoutError as exc:
         print(f"eryx: timeout: {exc}", file=sys.stderr)
@@ -153,7 +187,7 @@ def _run_once(code: str, args: argparse.Namespace, mcp_manager: object | None = 
     except eryx.ExecutionError as exc:
         print(f"{exc}", file=sys.stderr)
         return 1
-    except eryx.EryxError as exc:
+    except (eryx.EryxError, OciError) as exc:
         print(f"eryx: {exc}", file=sys.stderr)
         return 1
 
@@ -296,6 +330,10 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.language is None:
+        args.language = "shell" if args.shell_command else "python"
+    elif args.shell_command and args.language != "shell":
+        parser.error("--shell-command needs --language shell")
 
     # Create MCP manager if requested
     mcp_manager = make_mcp_manager(args)
