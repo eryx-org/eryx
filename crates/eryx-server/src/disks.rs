@@ -96,6 +96,8 @@ pub struct DiskLimits {
     pub default_bytes: u64,
     /// Most memory one disk's filesystem may use while it is mounted.
     pub max_memory_bytes: usize,
+    /// Most of it one disk's filesystem keeps of the file data it decoded.
+    pub pack_cache_bytes: usize,
     /// Bytes of written chunks one disk holds in memory before the oldest
     /// are stored.
     pub stage_bytes: usize,
@@ -111,6 +113,7 @@ impl Default for DiskLimits {
             max_bytes: 1 << 40,
             default_bytes: 64 << 30,
             max_memory_bytes: 512 << 20,
+            pack_cache_bytes: GuestFsOptions::default().pack_cache_bytes,
             stage_bytes: 64 << 20,
             timeout: Duration::from_secs(300),
         }
@@ -740,6 +743,7 @@ async fn open(
         read_only: spec.read_only,
         format: spec.root.is_none(),
         max_memory: limits.max_memory_bytes,
+        pack_cache_bytes: limits.pack_cache_bytes,
         // Storing a run's changes is one call, which waits for every
         // upload: it may take as long as the disk may.
         call_timeout: limits.timeout + CALL_SLACK,

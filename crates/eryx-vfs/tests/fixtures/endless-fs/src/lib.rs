@@ -193,7 +193,7 @@ impl fst::Guest for Guest {
 }
 
 impl mount::Guest for Guest {
-    fn mount(_: bool, _: bool) -> Result<fst::Descriptor, String> {
+    fn mount(_: bool, _: bool, _: u64) -> Result<fst::Descriptor, String> {
         Ok(fst::Descriptor::new(Dir { long: false }))
     }
 

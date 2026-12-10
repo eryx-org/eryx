@@ -339,6 +339,14 @@ struct Args {
     #[arg(long, default_value_t = DiskLimits::default().max_memory_bytes, env = "ERYX_MAX_DISK_MEMORY_BYTES")]
     max_disk_memory_bytes: usize,
 
+    /// Most of `--max-disk-memory-bytes` one mounted disk keeps of the
+    /// file data it decoded, for reads that come back to it. A run that
+    /// reads more of the disk than this, in no order, decodes the same
+    /// chunks again; raising it costs up to that much more memory a
+    /// mounted disk, each request's disks counted separately.
+    #[arg(long, default_value_t = DiskLimits::default().pack_cache_bytes, env = "ERYX_DISK_PACK_CACHE_BYTES")]
+    disk_pack_cache_bytes: usize,
+
     /// Most host memory one mounted disk holds of what the code wrote
     /// before the oldest of it is stored. Raising it stores less while the
     /// code runs and more after; a file written twice while it is held is
@@ -1211,6 +1219,7 @@ async fn disk_service(args: &Args) -> Result<Option<DiskService>, Box<dyn std::e
         max_bytes: args.max_disk_bytes,
         default_bytes: args.disk_default_bytes,
         max_memory_bytes: args.max_disk_memory_bytes,
+        pack_cache_bytes: args.disk_pack_cache_bytes,
         stage_bytes: args.disk_stage_bytes,
         timeout: Duration::from_millis(args.disk_timeout_ms),
     };
@@ -1319,12 +1328,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("--max-disk-bytes", args.max_disk_bytes),
         ("--disk-default-bytes", args.disk_default_bytes),
         ("--max-disk-memory-bytes", args.max_disk_memory_bytes as u64),
+        ("--disk-pack-cache-bytes", args.disk_pack_cache_bytes as u64),
         ("--disk-timeout-ms", args.disk_timeout_ms),
         ("--disk-cache-bytes", args.disk_cache_bytes),
     ] {
         if value == 0 {
             return Err(format!("{flag} must be greater than 0").into());
         }
+    }
+    // The cache is held in the filesystem's memory, with its names and
+    // inodes: one as large as all of it leaves the filesystem nothing else.
+    if args.disk_pack_cache_bytes >= args.max_disk_memory_bytes {
+        return Err("--disk-pack-cache-bytes must be less than --max-disk-memory-bytes".into());
     }
     if args.max_output_bytes > eryx::STREAM_BYTES_LIMIT {
         return Err(format!(
@@ -1690,6 +1705,8 @@ mod tests {
             "1000",
             "--disk-cache-bytes",
             "4096",
+            "--disk-pack-cache-bytes",
+            "134217728",
         ]);
         assert_eq!(
             (args.max_disks, args.max_disk_bytes, args.disk_default_bytes),
@@ -1700,6 +1717,12 @@ mod tests {
             (256 << 20, 1 << 20)
         );
         assert_eq!((args.disk_timeout_ms, args.disk_cache_bytes), (1000, 4096));
+        assert_eq!(args.disk_pack_cache_bytes, 128 << 20);
+        assert_eq!(
+            parse(&[]).disk_pack_cache_bytes,
+            32 << 20,
+            "the filesystem's own default"
+        );
         // A kind's hosts are comma-separated, kinds semicolon-separated, as
         // the image's ERYX_DISK_STORE_PLUGIN_HOSTS has them.
         let plugins = parse(&[
@@ -1723,6 +1746,7 @@ mod tests {
             let disks = disk_service(&args).await.unwrap().unwrap();
             assert_eq!(disks.limits().max_disks, 2);
             assert_eq!(disks.limits().timeout, Duration::from_secs(1));
+            assert_eq!(disks.limits().pack_cache_bytes, 128 << 20);
             return;
         }
         assert!(disk_service(&args).await.unwrap().is_none());

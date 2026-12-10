@@ -535,13 +535,19 @@ impl fst::Guest for Guest {
 }
 
 impl mount::Guest for Guest {
-    fn mount(read_only: bool, format: bool) -> Result<fst::Descriptor, String> {
+    fn mount(
+        read_only: bool,
+        format: bool,
+        pack_cache_bytes: u64,
+    ) -> Result<fst::Descriptor, String> {
         if STARTED.swap(true, Ordering::SeqCst) {
             return Err("the filesystem was mounted already".to_string());
         }
         let options = Options {
             read_only,
             format,
+            // A wasm32 guest can't hold more than its address space anyway.
+            pack_cache_bytes: usize::try_from(pack_cache_bytes).unwrap_or(usize::MAX),
             ..Options::default()
         };
         let fs = Fs::mount(Device, options, now_ns).map_err(|e| e.to_string())?;
