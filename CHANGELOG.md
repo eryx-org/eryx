@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `eryx` - [0.18.0](https://github.com/eryx-org/eryx/compare/eryx-v0.17.1...eryx-v0.18.0) - 2026-12-11
+
+### Added
+- *(disk)* [**breaking**] keep disks in object stores provided by wasm plugins ([#1323](https://github.com/eryx-org/eryx/pull/1323))
+- *(server)* log each Execute's failed commands, and count commands the shell can't find ([#1319](https://github.com/eryx-org/eryx/pull/1319))
+- *(server)* cap what every sandbox holds with a server-wide memory budget ([#1320](https://github.com/eryx-org/eryx/pull/1320))
+
+### Fixed
+- *(shell)* bash compatibility fixes ([#1336](https://github.com/eryx-org/eryx/pull/1336))
+
+### Other
+- *(eryx)* don't rebuild on every run when a runtime comes from the cache ([#1315](https://github.com/eryx-org/eryx/pull/1315))
+
+## `eryx-vfs` - [0.16.0](https://github.com/eryx-org/eryx/compare/eryx-vfs-v0.15.0...eryx-vfs-v0.16.0) - 2026-12-11
+
+### Added
+- *(server)* make the disk pack cache size configurable ([#1340](https://github.com/eryx-org/eryx/pull/1340))
+
+### Fixed
+- *(shell)* bash compatibility fixes ([#1336](https://github.com/eryx-org/eryx/pull/1336))
+
 ## `eryx` - [0.17.1](https://github.com/eryx-org/eryx/compare/eryx-v0.17.0...eryx-v0.17.1) - 2026-12-07
 
 ### Added
