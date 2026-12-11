@@ -72,7 +72,7 @@ use bindings::wasi::clocks::wall_clock;
 use disk_bindings::eryx::disk::device;
 
 /// The interfaces a filesystem guest must export.
-const EXPORTS: [&str; 2] = ["wasi:filesystem/types@0.2.12", "eryx:guest-fs/mount@0.2.0"];
+const EXPORTS: [&str; 2] = ["wasi:filesystem/types@0.2.12", "eryx:guest-fs/mount@0.3.0"];
 /// How often a guest that is computing lets other tasks run, and how finely
 /// its time limit is checked.
 const TICK: Duration = Duration::from_millis(10);
@@ -264,6 +264,10 @@ pub struct GuestFsOptions {
     pub format: bool,
     /// Most memory the guest may use. Default 512 MiB.
     pub max_memory: usize,
+    /// Most of that memory the guest keeps of the file data it decoded,
+    /// for reads that come back to it. A run that reads more than this, in
+    /// no order, decodes the same chunks again and again. Default 32 MiB.
+    pub pack_cache_bytes: usize,
     /// Longest one call into the guest may take, the disk included.
     /// Default two minutes.
     pub call_timeout: Duration,
@@ -275,6 +279,7 @@ impl Default for GuestFsOptions {
             read_only: false,
             format: false,
             max_memory: 512 << 20,
+            pack_cache_bytes: 32 << 20,
             call_timeout: Duration::from_secs(120),
         }
     }
@@ -438,9 +443,12 @@ impl GuestFsMount {
         let world = fs.pre.instantiate_async(&mut store).await.map_err(start)?;
         let mounting = tokio::time::timeout(
             options.call_timeout,
-            world
-                .eryx_guest_fs_mount()
-                .call_mount(&mut store, options.read_only, options.format),
+            world.eryx_guest_fs_mount().call_mount(
+                &mut store,
+                options.read_only,
+                options.format,
+                options.pack_cache_bytes as u64,
+            ),
         )
         .await;
         let root = match mounting {

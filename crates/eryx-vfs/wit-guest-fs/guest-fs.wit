@@ -10,7 +10,7 @@
 // the host attaches: `eryx:disk/device`, numbered chunks of bytes the host
 // stores and never reads. The host keeps the disk's versions, so a guest
 // names chunks by number, never an object.
-package eryx:guest-fs@0.2.0;
+package eryx:guest-fs@0.3.0;
 
 /// A mount's lifetime, and what `wasi:filesystem` has no word for.
 interface mount {
@@ -33,9 +33,10 @@ interface mount {
   }
 
   /// Mount the filesystem. With `format`, an empty one is started if there
-  /// is none. Returns its root directory. Called once, before anything
-  /// else.
-  mount: func(read-only: bool, format: bool) -> result<descriptor, string>;
+  /// is none. `pack-cache-bytes` is the most memory it keeps of the file
+  /// data it decoded, for reads that come back to it. Returns its root
+  /// directory. Called once, before anything else.
+  mount: func(read-only: bool, format: bool, pack-cache-bytes: u64) -> result<descriptor, string>;
 
   /// Store everything the filesystem holds, as one consistent state, and
   /// end the mount: every descriptor fails afterwards.
