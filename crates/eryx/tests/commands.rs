@@ -1343,6 +1343,29 @@ async fn the_embedded_shell_runs_checksum_tools() {
     .await;
 }
 
+/// `fold` and `mktemp`, common in scripts (eryx-recipes#132, #134).
+#[cfg(feature = "coreutils")]
+#[tokio::test]
+async fn the_embedded_shell_runs_fold_and_mktemp() {
+    assert_script_outputs(&[
+        ("echo abcdefgh | fold -w 3", "abc\ndef\ngh\n"),
+        ("echo 'aa bb cc' | fold -s -w 6", "aa bb \ncc\n"),
+        (
+            "f=$(mktemp) && [ -f \"$f\" ] && case $f in /tmp/tmp.*) echo file;; esac",
+            "file\n",
+        ),
+        (
+            "d=$(mktemp -d) && [ -d \"$d\" ] && e=$(mktemp -d) && [ \"$d\" != \"$e\" ] && echo dirs",
+            "dirs\n",
+        ),
+        (
+            "mkdir /tmp/w && mktemp -p /tmp/w x.XXXX | cut -c1-9",
+            "/tmp/w/x.\n",
+        ),
+    ])
+    .await;
+}
+
 /// The #897 tools that write files in the shell's `/tmp`.
 #[cfg(feature = "coreutils")]
 #[tokio::test]

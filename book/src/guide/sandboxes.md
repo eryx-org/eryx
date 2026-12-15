@@ -281,7 +281,7 @@ let result = sandbox.execute("printf 'b\na\n' | sort | head -n 1").await?;
   `mkdir`, `touch`, `sort`, `seq`, `cut`, `tr`, `uniq`, `basename`, `dirname`,
   `tee`, `sleep`, `paste`, `comm`, `date`, `base64`, `realpath`, `readlink`,
   `rmdir`, `md5sum`, `sha1sum`, `sha256sum`, `sha512sum`, `b2sum`,
-  `printenv`; `eryx::embedded::COREUTILS_TOOLS`). A registered command replaces
+  `printenv`, `fold`, `mktemp`; `eryx::embedded::COREUTILS_TOOLS`). A registered command replaces
   the tool of the same name, and `without_embedded_commands()` leaves them out.
   It also registers itself as `sh` and `bash` for commands that run them (see
   **Shell as a command**).
