@@ -77,7 +77,7 @@ const SHELL_RUNTIME: EmbeddedRuntime = EmbeddedRuntime {
 /// from `eryx-precompile setup --language shell` under. Must match the
 /// `--features` in `clis/coreutils.toml`, which the multicall binary is built
 /// from.
-pub const COREUTILS_TOOLS: [&str; 32] = [
+pub const COREUTILS_TOOLS: [&str; 34] = [
     "cat",
     "head",
     "tail",
@@ -110,6 +110,8 @@ pub const COREUTILS_TOOLS: [&str; 32] = [
     "sha512sum",
     "b2sum",
     "printenv",
+    "fold",
+    "mktemp",
 ];
 
 /// The embedded coreutils multicall command, loaded on first use.
