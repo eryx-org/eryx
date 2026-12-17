@@ -9,7 +9,7 @@ name = "pyeryx-runtime-shell"
 version = "0.17.1"
 description = "The precompiled shell runtime and its coreutils for pyeryx, for one platform"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = "MIT OR Apache-2.0"
 # eryx's licences and the runtime's third-party notices, which CI copies here
 # before building (python-build.yml's companion-wheels).
