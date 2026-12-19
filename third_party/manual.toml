@@ -271,6 +271,8 @@ version = "0.4.2.dev0 (d0c9a31)"
 license = "BSD-3-Clause"
 url = "https://github.com/uqfoundation/dill/tree/d0c9a31a"
 # In the bundled stdlib; eryx's Python guest snapshots sessions with it.
+# Patched in eryx: dill/_dill.py tolerates a missing /dev/null and socket
+# module at import (WASI has neither); keep that when re-vendoring.
 files = ["third_party/licenses/dill-LICENSE"]
 artifacts = ["runtime-python"]
 stdlib = ["dill"]
