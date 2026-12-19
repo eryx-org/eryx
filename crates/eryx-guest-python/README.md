@@ -28,7 +28,7 @@ wit-dylib bindings (generated from runtime.wit)
        ↓
 liberyx_runtime.so (this crate, compiled to wasm32-wasip1 core module)
        ↓
-libpython3.14.so + native extensions
+libpython3.15.so + native extensions
        ↓
 wit-component link → final Component (WASI Preview 2)
 ```

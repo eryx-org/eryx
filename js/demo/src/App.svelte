@@ -66,7 +66,7 @@
   <div class="intro-content">
     <h1>Python in your browser, safely sandboxed</h1>
     <p class="description">
-      CPython 3.14 compiled to WebAssembly, running entirely on this page. No
+      CPython 3.15 compiled to WebAssembly, running entirely on this page. No
       server, no installs. Powered by
       <a href="https://github.com/eryx-org/eryx">eryx</a>, which you can
       <a href="https://docs.eryx.run">embed in your own app</a>.

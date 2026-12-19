@@ -364,13 +364,13 @@
     },
 
     // ------------------------------------------------------------------
-    // CPython: the stdlib bytecode check needs exactly 3.14.x (see
+    // CPython: the stdlib bytecode check needs exactly 3.15.x (see
     // scripts/compile-stdlib.sh), so only patch bumps are allowed.
     // ------------------------------------------------------------------
     {
       matchDepNames: ["python"],
       matchManagers: ["github-actions"],
-      allowedVersions: "<3.15",
+      allowedVersions: "<3.16",
     },
 
     // ------------------------------------------------------------------

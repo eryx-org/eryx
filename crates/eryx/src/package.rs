@@ -33,13 +33,13 @@ const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
 /// Most entries a package archive may contain.
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 
-/// The ABI of the native extensions this eryx links: CPython 3.14 on its
+/// The ABI of the native extensions this eryx links: CPython 3.15 on its
 /// WASI (wasip2), with the libpython and libc built with its runtime's
 /// wasi-sdk (`wasi_sdk_version` in eryx's mise.toml). eryx-recipes' wheels
 /// name theirs in `.dist-info/ERYX_ABI` and their platform tag
-/// (`wasip2_sdk34_wasm32`), and are published at
+/// (`wasip2_sdk35_wasm32`), and are published at
 /// `https://wheels.eryx.run/<ABI>/simple/`.
-pub const WHEEL_ABI: &str = "cp314-wasip2-sdk34";
+pub const WHEEL_ABI: &str = "cp315-wasip2-sdk35";
 
 /// Detected package format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +96,7 @@ pub struct ExtractedPackage {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NativeExtension {
-    /// Relative path within the package (e.g., "numpy/core/_multiarray_umath.cpython-314-wasm32-wasi.so").
+    /// Relative path within the package (e.g., "numpy/core/_multiarray_umath.cpython-315-wasm32-wasi.so").
     /// This will be prefixed with the mount path when building the sandbox.
     pub relative_path: String,
     /// The raw bytes of the .so file.
@@ -624,16 +624,16 @@ mod tests {
             ])
         };
         let result = ExtractedPackage::from_bytes(
-            &marked("cp314-wasip2-sdk33\n")?,
+            &marked("cp314-wasip2-sdk34\n")?,
             PackageFormat::Wheel,
             "demo-1.0-x.whl",
         );
         let Err(err) = result else {
-            panic!("an sdk33 wheel loaded");
+            panic!("a cp314 wheel loaded");
         };
         let message = err.to_string();
         assert!(
-            message.contains("demo-1.0 is built for cp314-wasip2-sdk33")
+            message.contains("demo-1.0 is built for cp314-wasip2-sdk34")
                 && message.contains(&format!("needs builds for {WHEEL_ABI}")),
             "{message}"
         );
@@ -660,7 +660,7 @@ mod tests {
             .and_then(|v| v.strip_suffix('"'));
         assert_eq!(
             Some(WHEEL_ABI),
-            sdk.map(|s| format!("cp314-wasip2-sdk{s}")).as_deref()
+            sdk.map(|s| format!("cp315-wasip2-sdk{s}")).as_deref()
         );
     }
 
