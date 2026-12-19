@@ -872,9 +872,8 @@ async fn run_budgeted(channel: Channel, budget: u64, code: &str) -> (ExecuteResu
 }
 
 /// A mount's write budget fails writes past it when they're made, but its
-/// files stay readable and deletable. As with the server's limit, a
-/// positional write fails with ENOSPC and a write through a stream with EIO
-/// (see `vfs_correctness`).
+/// files stay readable and deletable. As with the server's limit, writes
+/// fail with ENOSPC, positional or through a stream (see `vfs_correctness`).
 #[tokio::test]
 async fn a_mounts_write_budget_applies() {
     let channel = start_server().await;
@@ -908,9 +907,9 @@ os.remove('/mnt/repo/src/main.py')
     assert_eq!(
         stdout(&result),
         "wrote /mnt/repo/a.txt\n\
-         full /mnt/repo/b.txt EIO\n\
+         full /mnt/repo/b.txt ENOSPC\n\
          full ENOSPC\n\
-         full /mnt/repo/big.bin EIO\n\
+         full /mnt/repo/big.bin ENOSPC\n\
          hello mounts\n\
          wrote /mnt/repo/b.txt\n"
     );
@@ -955,7 +954,7 @@ except OSError as e:
     print('full', errno.errorcode[e.errno])
 ";
     let (result, _) = run_budgeted(channel.clone(), 1 << 30, code).await;
-    assert_eq!(stdout(&result), "full EIO\n");
+    assert_eq!(stdout(&result), "full ENOSPC\n");
 
     // And it's only for writable mounts
     let mut client = EryxClient::new(channel);
