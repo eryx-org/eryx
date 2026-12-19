@@ -105,8 +105,8 @@ Eryx is a Python sandbox built on WebAssembly Component Model. It enables:
 │                              │                                           │
 │                              ▼                                           │
 │  ┌────────────────────────────────────────────────────────────────┐    │
-│  │  libpython3.14.so (CPython WASM build)                          │    │
-│  │    • Full Python 3.14 interpreter                               │    │
+│  │  libpython3.15.so (CPython WASM build)                          │    │
+│  │    • Full Python 3.15 interpreter                               │    │
 │  │    • Compiled for wasm32-wasip1 target                          │    │
 │  │    • ~28MB uncompressed, ~7MB compressed                        │    │
 │  └────────────────────────────────────────────────────────────────┘    │
@@ -158,8 +158,8 @@ The eryx runtime is organized in layers, from bottom to top:
 └───────────────────────────────────────────────────────────────┘
                             │
 ┌───────────────────────────────────────────────────────────────┐
-│ Layer 4: Python Interpreter (libpython3.14.so)                │
-│   • CPython 3.14 compiled to WASM                             │
+│ Layer 4: Python Interpreter (libpython3.15.so)                │
+│   • CPython 3.15 compiled to WASM                             │
 │   • Full standard library support                             │
 │   • Top-level await enabled (PyCF_ALLOW_TOP_LEVEL_AWAIT)      │
 └───────────────────────────────────────────────────────────────┘
@@ -210,7 +210,7 @@ Python code and packages are made available via WASI filesystem mounting (preope
 │  ├─ collections/
 │  ├─ asyncio/
 │  ├─ json/
-│  └─ ... (full Python 3.14 stdlib)
+│  └─ ... (full Python 3.15 stdlib)
 │
 ├─ /site-packages/                   (mounted from host, optional)
 │  ├─ numpy/
@@ -271,7 +271,7 @@ When Python executes `import numpy`, it:
 2. Executes the module, which does `from . import core`
 3. Searches `/site-packages/numpy/core/__init__.py`
 4. That module does `from . import _multiarray_umath` (native extension)
-5. Python calls `dlopen("/site-packages/numpy/core/_multiarray_umath.cpython-314-wasm32-wasi.so")`
+5. Python calls `dlopen("/site-packages/numpy/core/_multiarray_umath.cpython-315-wasm32-wasi.so")`
 6. The built-in libdl looks up that path in its pre-registered table
 7. Returns handle to the linked native extension
 
@@ -293,8 +293,8 @@ In native systems, `dlopen()` loads libraries from disk at runtime. In WASM:
 let linker = Linker::default()
     .use_built_in_libdl(true)      // Enable fake dlopen
     .library("libc.so", bytes, false)              // NOT dl_openable
-    .library("libpython3.14.so", bytes, false)     // NOT dl_openable
-    .library("/site-packages/numpy/core/_multiarray_umath.cpython-314-wasm32-wasi.so",
+    .library("libpython3.15.so", bytes, false)     // NOT dl_openable
+    .library("/site-packages/numpy/core/_multiarray_umath.cpython-315-wasm32-wasi.so",
              bytes,
              true)  // ← dl_openable = true (goes in dlopen table)
     .encode()?;
@@ -380,7 +380,7 @@ When Python calls `dlopen("/site-packages/numpy/core/_multiarray_umath...")`:
 │   wit_component::Linker                                      │
 │     .library("libc.so", ...)                                 │
 │     .library("libc++.so", ...)                               │
-│     .library("libpython3.14.so", ...)                        │
+│     .library("libpython3.15.so", ...)                        │
 │     .library("liberyx_runtime.so", ...)                      │
 │     .library("liberyx_bindings.so", ...)                     │
 │     .library("libwasi-emulated-*.so", ...)                   │
@@ -433,7 +433,7 @@ When native extensions are needed, we re-link the component at sandbox creation 
 │                                                              │
 │   1. Decompress base libraries from embedded bytes          │
 │      - libc.so.zst → libc.so                                │
-│      - libpython3.14.so.zst → libpython3.14.so              │
+│      - libpython3.15.so.zst → libpython3.15.so              │
 │      - liberyx_runtime.so.zst → liberyx_runtime.so          │
 │      - ... (all base libraries)                             │
 │                                                              │
@@ -459,7 +459,7 @@ pub mod base_libraries {
     pub const LIBC: &[u8] =
         include_bytes!("../libs/libc.so.zst");
     pub const LIBPYTHON: &[u8] =
-        include_bytes!("../libs/libpython3.14.so.zst");
+        include_bytes!("../libs/libpython3.15.so.zst");
     pub const LIBERYX_RUNTIME: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/liberyx_runtime.so.zst"));
     // ... etc
@@ -473,10 +473,10 @@ Total embedded size: ~10MB compressed
 Native extensions are registered with the exact path Python will use for dlopen:
 
 ```rust
-// Python does: dlopen("/site-packages/numpy/core/_multiarray_umath.cpython-314-wasm32-wasi.so")
+// Python does: dlopen("/site-packages/numpy/core/_multiarray_umath.cpython-315-wasm32-wasi.so")
 // We register it with that exact path:
 builder.with_native_extension(
-    "/site-packages/numpy/core/_multiarray_umath.cpython-314-wasm32-wasi.so",
+    "/site-packages/numpy/core/_multiarray_umath.cpython-315-wasm32-wasi.so",
     extension_bytes
 )
 ```
@@ -494,7 +494,7 @@ The path must match because:
 
 | Library | Size | Compression Ratio | Purpose |
 |---------|------|-------------------|---------|
-| `libpython3.14.so` | 28MB | 25.6% → 7.1MB | Python interpreter |
+| `libpython3.15.so` | 28MB | 25.6% → 7.1MB | Python interpreter |
 | `libc++.so` | 5.2MB | 21.1% → 1.1MB | C++ standard library |
 | `libc.so` | 2.1MB | 33.0% → 699KB | C standard library |
 | `libc++abi.so` | 1.1MB | 21.7% → 225KB | C++ ABI |
@@ -1231,7 +1231,7 @@ eryx/
 │   ├── runtime.wit                  (2KB) - WIT interface
 │   └── libs/                        (~10MB compressed)
 │       ├── libc.so.zst              (699KB)
-│       ├── libpython3.14.so.zst    (7.1MB)
+│       ├── libpython3.15.so.zst    (7.1MB)
 │       └── ... (all base libraries)
 │
 └── crates/eryx-guest-python/        (Guest runtime crate)
