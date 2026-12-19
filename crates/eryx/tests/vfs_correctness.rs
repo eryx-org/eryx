@@ -202,9 +202,9 @@ held.close()
     );
 }
 
-/// Over-quota writes fail with `ENOSPC` when positional, but the guest's libc
-/// flattens stream write errors to `EIO` (eryx-org/eryx#762). Tighten the
-/// stream cases to `ENOSPC` once libc translates them.
+/// Over-quota writes fail with `ENOSPC`, stream writes included: wasi-sdk-35's
+/// libc translates stream write errors, where older ones flattened them to
+/// `EIO` (eryx-org/eryx#762).
 #[tokio::test]
 async fn write_over_quota_errnos() {
     let out = run(
@@ -227,7 +227,7 @@ for name, write in [
     .await;
     assert_eq!(
         out.trim(),
-        "write EIO\nos.write EIO\nos.pwrite ENOSPC",
+        "write ENOSPC\nos.write ENOSPC\nos.pwrite ENOSPC",
         "unexpected output: {out}"
     );
 }
