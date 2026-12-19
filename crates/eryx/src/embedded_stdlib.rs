@@ -202,14 +202,14 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let path = EmbeddedStdlib::extract_stdlib(cache.path()).unwrap();
         let pyc =
-            std::fs::read(path.join("__pycache__/fractions.cpython-314.pyc")).unwrap_or_else(|e| {
+            std::fs::read(path.join("__pycache__/fractions.cpython-315.pyc")).unwrap_or_else(|e| {
                 panic!("stdlib archive has no bytecode ({e}); run scripts/compile-stdlib.sh")
             });
-        // CPython 3.14's magic number, then flags 0b01: hash-based and
+        // CPython 3.15's magic number, then flags 0b01: hash-based and
         // unchecked. Anything else is silently recompiled by the guest.
         assert_eq!(
             pyc[..8],
-            [0x2b, 0x0e, 0x0d, 0x0a, 1, 0, 0, 0],
+            [0x52, 0x0e, 0x0d, 0x0a, 1, 0, 0, 0],
             "bytecode is for the wrong CPython or not unchecked-hash; run scripts/compile-stdlib.sh"
         );
     }

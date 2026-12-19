@@ -33,7 +33,7 @@ impl<'a> BaseLibraries<'a> {
             ("libc++abi.so", self.libcxxabi),
             ("libc++.so", self.libcxx),
             // Python
-            ("libpython3.14.so", self.libpython),
+            ("libpython3.15.so", self.libpython),
             // Our runtime and bindings
             ("liberyx_runtime.so", self.runtime),
             ("liberyx_bindings.so", self.bindings),
