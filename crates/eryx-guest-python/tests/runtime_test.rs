@@ -128,7 +128,7 @@ fn build_component() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let wasi_signal = load_lib(&libs_dir, "libwasi-emulated-signal.so")?;
     let wasi_mman = load_lib(&libs_dir, "libwasi-emulated-mman.so")?;
     let wasi_getpid = load_lib(&libs_dir, "libwasi-emulated-getpid.so")?;
-    let libpython = load_lib(&libs_dir, "libpython3.14.so")?;
+    let libpython = load_lib(&libs_dir, "libpython3.15.so")?;
     let adapter = load_lib(&libs_dir, "wasi_snapshot_preview1.reactor.wasm")?;
 
     // Parse the WIT files from the wit/ directory
@@ -170,7 +170,7 @@ fn build_component() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         .library("libc++abi.so", &libcxxabi, false)?
         .library("libc++.so", &libcxx, false)?
         // Python
-        .library("libpython3.14.so", &libpython, false)?
+        .library("libpython3.15.so", &libpython, false)?
         // Our runtime and bindings
         .library("liberyx_runtime.so", &runtime, false)?
         .library("liberyx_bindings.so", &bindings, false)?;
