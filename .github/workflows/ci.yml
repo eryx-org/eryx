@@ -1044,7 +1044,7 @@ jobs:
       - name: Download numpy-wasi
         run: |
           curl -fSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/numpy-wasi.tar.gz" \
-            "https://github.com/eryx-org/eryx/releases/download/demo-assets/numpy-wasi.tar.gz"
+            "https://github.com/eryx-org/eryx/releases/download/demo-assets/numpy-wasi-cp315.tar.gz"
           echo "ERYX_TEST_NUMPY_WASI=$RUNNER_TEMP/numpy-wasi.tar.gz" >> "$GITHUB_ENV"
 
       - name: Install protoc
@@ -2232,7 +2232,7 @@ jobs:
           curl -fSL --retry 5 --retry-all-errors -o examples/humanize-4.15.0-py3-none-any.whl \
             "https://files.pythonhosted.org/packages/c5/7b/bca5613a0c3b542420cf92bd5e5fb8ebd5435ce1011a091f66bb7693285e/humanize-4.15.0-py3-none-any.whl"
           curl -fSL --retry 5 --retry-all-errors -o examples/numpy-wasi.tar.gz \
-            "https://github.com/eryx-org/eryx/releases/download/demo-assets/numpy-wasi.tar.gz"
+            "https://github.com/eryx-org/eryx/releases/download/demo-assets/numpy-wasi-cp315.tar.gz"
           ls -lh examples/
 
       - name: Install eryx dependencies

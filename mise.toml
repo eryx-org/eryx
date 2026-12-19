@@ -964,10 +964,10 @@ echo "Copied $(ls "$DEST" | wc -l) files to $DEST"
 """
 
 [tasks.download-numpy-wasi]
-description = "Download numpy WASI wheel for custom runtime demo"
+description = "Download the numpy WASI build (CPython 3.15) for the custom runtime demo"
 run = """
 mkdir -p crates/eryx-server/packages
-curl -sL https://github.com/dicej/wasi-wheels/releases/download/v0.0.2/numpy-wasi.tar.gz \
+curl -fsSL https://github.com/eryx-org/eryx/releases/download/demo-assets/numpy-wasi-cp315.tar.gz \
     -o crates/eryx-server/packages/numpy-wasi.tar.gz
 """
 
