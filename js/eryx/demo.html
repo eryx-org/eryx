@@ -162,7 +162,7 @@
 <body>
     <h1>eryx</h1>
     <p class="description">
-        A sandboxed Python 3.14 interpreter running entirely in your browser via WebAssembly.
+        A sandboxed Python 3.15 interpreter running entirely in your browser via WebAssembly.
         Powered by <a href="https://github.com/eryx-org/eryx">eryx</a>.
     </p>
 
@@ -345,7 +345,7 @@ for entry in os.listdir('/data'):
         // ===== Examples =====
         const EXAMPLES = {
             hello: `print("Hello from eryx!")
-print("Python 3.14 in WebAssembly!")`,
+print("Python 3.15 in WebAssembly!")`,
             math: `# Arithmetic
 result = (2 ** 10) + (3 * 7) - 1
 print(f"2^10 + 3*7 - 1 = {result}")
@@ -460,7 +460,7 @@ print(f"pickle:  {len(pickled)} bytes")`,
                 const sandbox = new Sandbox();
 
                 const loadTime = ((performance.now() - startLoad) / 1000).toFixed(1);
-                setStatus(`Sandbox loaded in ${loadTime}s. Ready to run Python 3.14!`, 'success');
+                setStatus(`Sandbox loaded in ${loadTime}s. Ready to run Python 3.15!`, 'success');
 
                 // Enable all buttons
                 runBtn.disabled = false;

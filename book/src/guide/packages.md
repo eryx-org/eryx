@@ -103,15 +103,15 @@ Pure Python packages (no native extensions) work out of the box:
 
 ### Prebuilt Native Packages
 
-Packages with native code (C, C++, Rust), such as `numpy` and `pandas`, need builds for eryx's WASI: their wheels for Linux or macOS won't load. We publish WASI builds of some at a public pip index, built from the recipes in [eryx-recipes](https://github.com/eryx-org/eryx-recipes/tree/main/wheels): `numpy`, `pandas`, `pydantic-core`, `rapidfuzz`, `markupsafe` and `ujson` so far, and [the index](https://wheels.eryx.run/cp314-wasip2-sdk34/simple/) lists them all.
+Packages with native code (C, C++, Rust), such as `numpy` and `pandas`, need builds for eryx's WASI: their wheels for Linux or macOS won't load. We publish WASI builds of some at a public pip index, built from the recipes in [eryx-recipes](https://github.com/eryx-org/eryx-recipes/tree/main/wheels): `numpy`, `pandas`, `pydantic-core`, `rapidfuzz`, `markupsafe` and `ujson` so far, and [the index](https://wheels.eryx.run/cp315-wasip2-sdk35/simple/) lists them all.
 
 Download them with pip, for the WASI platform. Pure-Python dependencies come from PyPI as usual:
 
 ```bash
 pip download --dest wheels --only-binary :all: \
-    --python-version 3.14 --implementation cp --abi cp314 \
-    --platform wasip2_sdk34_wasm32 --platform any \
-    --extra-index-url https://wheels.eryx.run/cp314-wasip2-sdk34/simple/ \
+    --python-version 3.15 --implementation cp --abi cp315 \
+    --platform wasip2_sdk35_wasm32 --platform any \
+    --extra-index-url https://wheels.eryx.run/cp315-wasip2-sdk35/simple/ \
     pandas
 ```
 
@@ -135,7 +135,7 @@ To keep the packages in a `pyproject.toml` and lock them, point uv at the index 
 [project]
 name = "sandbox-packages"
 version = "0"
-requires-python = "==3.14.*"
+requires-python = "==3.15.*"
 # List every package with native code here, even one that's only a
 # dependency of another (numpy for pandas, markupsafe for jinja2): uv only
 # applies tool.uv.sources to direct dependencies, and takes the rest from PyPI.
@@ -146,7 +146,7 @@ package = false
 
 [[tool.uv.index]]
 name = "eryx-wasi"
-url = "https://wheels.eryx.run/cp314-wasip2-sdk34/simple/"
+url = "https://wheels.eryx.run/cp315-wasip2-sdk35/simple/"
 explicit = true
 
 [tool.uv.sources]
@@ -161,9 +161,9 @@ uv locks for WASI fine but can't install for it, so export the lock and let pip 
 uv lock
 uv export --format requirements-txt --no-emit-project -o requirements.txt
 pip download --dest wheels --no-deps --require-hashes --only-binary :all: \
-    --python-version 3.14 --implementation cp --abi cp314 \
-    --platform wasip2_sdk34_wasm32 --platform any \
-    --extra-index-url https://wheels.eryx.run/cp314-wasip2-sdk34/simple/ \
+    --python-version 3.15 --implementation cp --abi cp315 \
+    --platform wasip2_sdk35_wasm32 --platform any \
+    --extra-index-url https://wheels.eryx.run/cp315-wasip2-sdk35/simple/ \
     -r requirements.txt
 ```
 
@@ -171,7 +171,7 @@ A package whose native wheel isn't there fails `pip download` (it finds only a L
 
 In Rust, native extensions need the `native-extensions` feature (see [Installation](../getting-started/installation.md)). `eryx-precompile compile --preinit --package <wheel> ...` bakes them into a [precompiled runtime](./precompile.md).
 
-The index's path, `cp314-wasip2-sdk34`, is what the wheels need: CPython 3.14 on eryx's WASI (`wasip2`), built with wasi-sdk 34, which eryx uses from 0.17. eryx 0.6 to 0.16 use wasi-sdk 33, and their wheels stay at `cp314-wasip2-sdk33`, tagged `wasi_0_0_0_wasm32`: the two don't mix, as wasi-sdk 34's libc dropped a symbol the sdk33 builds' extension modules need. From 0.17 the wheels say which they are: their platform tag is `wasip2_sdk34_wasm32`, so pip only picks them for that `--platform`, and an `ERYX_ABI` file in their `.dist-info` names the ABI, which eryx checks before linking them. A wheel for another ABI fails with an error naming both. Their extension modules are shared libraries linked against eryx's own `libpython`, so they load in eryx (and other runtimes that link Python modules the same way, like componentize-py), not in CPython's own WASI build. If eryx moves to another wasi-sdk, the builds for it get a new path.
+The index's path, `cp315-wasip2-sdk35`, is what the wheels need: CPython 3.15 on eryx's WASI (`wasip2`), built with wasi-sdk 35, which eryx uses from 0.18. eryx 0.17 runs CPython 3.14 with wasi-sdk 34, and its wheels stay at `cp314-wasip2-sdk34`; eryx 0.6 to 0.16 use wasi-sdk 33, at `cp314-wasip2-sdk33`, tagged `wasi_0_0_0_wasm32`. None of these mix: an extension module is built for one CPython version and one wasi-sdk's libc. From 0.17 the wheels say which they are: their platform tag names the wasi-sdk (`wasip2_sdk35_wasm32` here), so pip only picks them for that `--platform`, and an `ERYX_ABI` file in their `.dist-info` names the ABI, which eryx checks before linking them. A wheel for another ABI fails with an error naming both. Their extension modules are shared libraries linked against eryx's own `libpython`, so they load in eryx (and other runtimes that link Python modules the same way, like componentize-py), not in CPython's own WASI build. If eryx moves to another CPython or wasi-sdk, the builds for it get a new path.
 
 To ask for another package, [open an issue](https://github.com/eryx-org/eryx-recipes/issues) in eryx-recipes, or add a recipe (its `wheels/README.md` says how).
 

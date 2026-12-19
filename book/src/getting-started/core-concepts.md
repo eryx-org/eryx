@@ -6,7 +6,7 @@ This page explains the key concepts in Eryx and how they work together.
 
 A **Sandbox** is the main entry point for executing Python code in isolation. Each sandbox:
 
-- Contains a WebAssembly instance of CPython 3.14
+- Contains a WebAssembly instance of CPython 3.15
 - Has isolated memory and no access to host resources by default
 - Can be configured with callbacks, resource limits, and network access
 - Is designed for one-off executions where state doesn't persist
@@ -128,7 +128,7 @@ Volume mounts complement the VFS by providing access to real host files when nee
 │  │  ┌───────────────────────────────┐  │   │
 │  │  │   WebAssembly Instance        │  │   │
 │  │  │  ┌─────────────────────────┐  │  │   │
-│  │  │  │   CPython 3.14          │  │  │   │
+│  │  │  │   CPython 3.15          │  │  │   │
 │  │  │  │   (Sandboxed Code)      │  │  │   │
 │  │  │  └─────────────────────────┘  │  │   │
 │  │  │            ↑                   │  │   │
