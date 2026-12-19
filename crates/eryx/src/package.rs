@@ -623,20 +623,23 @@ mod tests {
                 ("demo-1.0.dist-info/ERYX_ABI", abi),
             ])
         };
-        let result = ExtractedPackage::from_bytes(
-            &marked("cp314-wasip2-sdk34\n")?,
-            PackageFormat::Wheel,
-            "demo-1.0-x.whl",
-        );
-        let Err(err) = result else {
-            panic!("a cp314 wheel loaded");
-        };
-        let message = err.to_string();
-        assert!(
-            message.contains("demo-1.0 is built for cp314-wasip2-sdk34")
-                && message.contains(&format!("needs builds for {WHEEL_ABI}")),
-            "{message}"
-        );
+        // Another CPython, and the same CPython with another wasi-sdk
+        for other in ["cp314-wasip2-sdk34", "cp315-wasip2-sdk34"] {
+            let result = ExtractedPackage::from_bytes(
+                &marked(&format!("{other}\n"))?,
+                PackageFormat::Wheel,
+                "demo-1.0-x.whl",
+            );
+            let Err(err) = result else {
+                panic!("a {other} wheel loaded");
+            };
+            let message = err.to_string();
+            assert!(
+                message.contains(&format!("demo-1.0 is built for {other}"))
+                    && message.contains(&format!("needs builds for {WHEEL_ABI}")),
+                "{message}"
+            );
+        }
         ExtractedPackage::from_bytes(
             &marked(&format!("{WHEEL_ABI}\n"))?,
             PackageFormat::Wheel,
