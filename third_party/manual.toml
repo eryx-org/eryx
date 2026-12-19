@@ -39,9 +39,9 @@
 
 [[component]]
 name = "CPython"
-version = "3.14.0"
+version = "3.15.2"
 license = "PSF-2.0"
-url = "https://github.com/python/cpython/tree/v3.14.0"
+url = "https://github.com/python/cpython/tree/v3.15.2"
 # The PSF licence, plus the licences of the code CPython incorporates (expat,
 # libmpdec, SipHash, dtoa, ...), from its Doc/license.rst.
 files = [
@@ -50,10 +50,10 @@ files = [
 ]
 artifacts = ["runtime-python"]
 covers = [
-    { path = "crates/eryx-runtime/libs/libpython3.14.so.zst", sha256 = "556255b773990926474a56ba1fb097e5da66c3080d363e387e92cb5d7832fbda" },
+    { path = "crates/eryx-runtime/libs/libpython3.15.so.zst", sha256 = "bd6413188f1c79a5493ea43c4298850447eb0a471c9cccb56af0c54589a109c6" },
 ]
 version_strings = [
-    { path = "crates/eryx-runtime/libs/libpython3.14.so.zst", strings = ["3.14.0"] },
+    { path = "crates/eryx-runtime/libs/libpython3.15.so.zst", strings = ["3.15.2"] },
 ]
 stdlib = [
     "abc",
@@ -84,7 +84,7 @@ stdlib = [
     "compileall",
     "compression",
     "concurrent",
-    "config-3.14-wasm32-wasi",
+    "config-3.15-wasm32-wasi",
     "configparser",
     "contextlib",
     "contextvars",
@@ -142,6 +142,7 @@ stdlib = [
     "mailbox",
     "_markupbase",
     "mimetypes",
+    "_missing_stdlib_info",
     "modulefinder",
     "multiprocessing",
     "netrc",
@@ -166,6 +167,7 @@ stdlib = [
     "posixpath",
     "pprint",
     "profile",
+    "profiling",
     "pstats",
     "pty",
     "_py_abc",
@@ -200,9 +202,6 @@ stdlib = [
     "socket",
     "socketserver",
     "sqlite3",
-    "sre_compile",
-    "sre_constants",
-    "sre_parse",
     "ssl",
     "stat",
     "statistics",
@@ -263,14 +262,14 @@ url = "https://sqlite.org/copyright.html"
 files = []
 artifacts = ["runtime-python"]
 version_strings = [
-    { path = "crates/eryx-runtime/libs/libpython3.14.so.zst", strings = ["3.51.2"] },
+    { path = "crates/eryx-runtime/libs/libpython3.15.so.zst", strings = ["3.51.2"] },
 ]
 
 [[component]]
 name = "dill"
-version = "0.4.1"
+version = "0.4.2.dev0 (d0c9a31)"
 license = "BSD-3-Clause"
-url = "https://github.com/uqfoundation/dill/tree/0.4.1"
+url = "https://github.com/uqfoundation/dill/tree/d0c9a31a"
 # In the bundled stdlib; eryx's Python guest snapshots sessions with it.
 files = ["third_party/licenses/dill-LICENSE"]
 artifacts = ["runtime-python"]
@@ -299,9 +298,9 @@ stdlib = ["componentize_py_runtime", "componentize_py_types"]
 
 [[component]]
 name = "wasi-libc"
-version = "wasi-sdk-34 (2e6fb9d8)"
+version = "wasi-sdk-35 (1b72a152)"
 license = "Apache-2.0 WITH LLVM-exception AND Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause AND CC0-1.0"
-url = "https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13"
+url = "https://github.com/WebAssembly/wasi-libc/tree/1b72a152edb329d7b8400d03d5db85ede3dd13ac"
 # wasi-libc itself (its LICENSE lists the parts it derives from), the musl
 # code in it, cloudlibc and musl-fts; dlmalloc is CC0. This is the one in
 # libs/ and the WASI SDK, which the Python and JavaScript guests link; the
@@ -317,17 +316,17 @@ files = [
 ]
 # The libs are built against this WASI SDK (crates/eryx-runtime/README.md),
 # which mise.toml's `wasi_sdk_version` pins.
-wasi_sdk = "wasi-sdk-34"
+wasi_sdk = "wasi-sdk-35"
 artifacts = [
     "runtime-python",
     "runtime-javascript",
 ]
 covers = [
-    { path = "crates/eryx-runtime/libs/libc.so.zst", sha256 = "9913e81171379c29676f37615460c741c844004b3f337dfafbc1460a41ad85e6" },
-    { path = "crates/eryx-runtime/libs/libwasi-emulated-getpid.so.zst", sha256 = "c552c225fb118c9ab0b830fd349b6be64bce2e041bf04834460ed0be6669e97a" },
-    { path = "crates/eryx-runtime/libs/libwasi-emulated-mman.so.zst", sha256 = "29d4d3d3a02b93a6ee69f950c9c0d2d2acb697d7899bb989eebd448637c6f51a" },
-    { path = "crates/eryx-runtime/libs/libwasi-emulated-process-clocks.so.zst", sha256 = "91cf40ee3913327e715a3ac4757dc54a2689802e515f27eec1ffdc23450e262a" },
-    { path = "crates/eryx-runtime/libs/libwasi-emulated-signal.so.zst", sha256 = "139831d7a2e9cbce1ce1bd6ffdf628943a2424a52d7690ad3f1c8935627bdba9" },
+    { path = "crates/eryx-runtime/libs/libc.so.zst", sha256 = "ee9d379036385e4d1a3994b6562d9d30da2fcfcff93ed58c38805a3728c006e1" },
+    { path = "crates/eryx-runtime/libs/libwasi-emulated-getpid.so.zst", sha256 = "ef2bb4a52b78c5b180482f081ff526165567f399423d78c46da553879f45b073" },
+    { path = "crates/eryx-runtime/libs/libwasi-emulated-mman.so.zst", sha256 = "cdd13f96f1bba40535b0b363ca5eeb8844b68216b9ee182792f78bd8d3900d50" },
+    { path = "crates/eryx-runtime/libs/libwasi-emulated-process-clocks.so.zst", sha256 = "b3dd01c6c9713d65729304acc39c30951de93985221971017e508ef88423325e" },
+    { path = "crates/eryx-runtime/libs/libwasi-emulated-signal.so.zst", sha256 = "5cdef82fd954ac9dc85ef84bfad0b800dce6346f896f921ef14ffe719fdf2fe1" },
 ]
 
 [[component]]
@@ -339,8 +338,8 @@ url = "https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8a
 # artifacts built with the pinned stable toolchain link. Rust 1.100.1 builds
 # those targets with wasi-sdk-34 (src/ci/docker/host-x86_64/dist-various-2/
 # Dockerfile at its tag), whose src/wasi-libc is at the commit above; its
-# libc.a reports clang 23.1.0-wasi-sdk (llvm 895aa2c8): the same wasi-libc
-# as the libs' above, since both are wasi-sdk-34's. On a toolchain bump, look both up again; the
+# libc.a reports clang 23.1.0-wasi-sdk (llvm 895aa2c8). The libs' above are
+# wasi-sdk-35's, a later wasi-libc with the same licence files. On a toolchain bump, look both up again; the
 # check below fails when the sysroot's libc.a no longer carries that LLVM.
 files = [
     "third_party/licenses/wasi-libc-LICENSE",
@@ -395,9 +394,9 @@ artifacts = ["runtime-python", "runtime-javascript"]
 
 [[component]]
 name = "libc++ and libc++abi"
-version = "wasi-sdk-34 (llvm-project 895aa2c8)"
+version = "wasi-sdk-35 (llvm-project 5b10d2d7)"
 license = "Apache-2.0 WITH LLVM-exception"
-url = "https://github.com/llvm/llvm-project/tree/895aa2c896ada719451be2e3673c83da8ddf1141"
+url = "https://github.com/llvm/llvm-project/tree/5b10d2d74929eae78912771222c9855af97496f4"
 files = [
     "third_party/licenses/llvm-libcxx-LICENSE.TXT",
     "third_party/licenses/llvm-libcxxabi-LICENSE.TXT",
@@ -405,21 +404,21 @@ files = [
 # Only CPython links them; the JavaScript guest links libc alone.
 artifacts = ["runtime-python"]
 covers = [
-    { path = "crates/eryx-runtime/libs/libc++.so.zst", sha256 = "5f272ab18eac17949956648170fd8fd254ddf5af44fe759fcf2b30130fe32705" },
-    { path = "crates/eryx-runtime/libs/libc++abi.so.zst", sha256 = "17b3c82c6196f44059d279d9dca96d3968865704fae779e5d5a2ee85cf55d877" },
+    { path = "crates/eryx-runtime/libs/libc++.so.zst", sha256 = "c15bf607a7e07b78445598a85314b69b635ab3a7090d324fa378405d815a00e8" },
+    { path = "crates/eryx-runtime/libs/libc++abi.so.zst", sha256 = "4f1bd1fedaaa65cb11898bc59e8615ea3840f8c7442b6f9755ad4564eb67bc4d" },
 ]
 
 [[component]]
 name = "LLVM compiler-rt builtins (WASI SDK)"
-version = "wasi-sdk-34 (llvm-project 895aa2c8)"
+version = "wasi-sdk-35 (llvm-project 5b10d2d7)"
 license = "Apache-2.0 WITH LLVM-exception"
-url = "https://github.com/llvm/llvm-project/tree/895aa2c896ada719451be2e3673c83da8ddf1141/compiler-rt"
+url = "https://github.com/llvm/llvm-project/tree/5b10d2d74929eae78912771222c9855af97496f4/compiler-rt"
 # clang links libclang_rt.builtins into every library it links: libs/libc.so
 # and libc++.so define its 128-bit integer and long-double helpers (__multi3,
 # __udivti3, __addtf3, __trunctfdf2, ...), and both guests load libc.so. The
 # Rust-built guest libraries get theirs from Rust's compiler_builtins instead.
 files = ["third_party/licenses/llvm-compiler-rt-LICENSE.TXT"]
-wasi_sdk = "wasi-sdk-34"
+wasi_sdk = "wasi-sdk-35"
 artifacts = ["runtime-python", "runtime-javascript"]
 
 [[component]]
@@ -553,10 +552,10 @@ cli_commit = "07b76df463390fd56856725201ae52df5df0a063"
 
 [[component]]
 name = "HACL*"
-version = "4ef25b54"
+version = "8ba599b2"
 license = "MIT"
-url = "https://github.com/hacl-star/hacl-star/tree/4ef25b547b377dcef855db4289c6a00580e7221c"
-# Formally verified hashes that CPython 3.14.0 vendors in Modules/_hacl/ (at
+url = "https://github.com/hacl-star/hacl-star/tree/8ba599b2f6c9701b3dc961db895b0856a2210f76"
+# Formally verified hashes that CPython 3.15.2 vendors in Modules/_hacl/ (at
 # the hacl-star revision its refresh.sh pins) and compiles into libpython for
 # `hashlib`. Doc/license.rst's incorporated-software section doesn't cover it.
 # The vendored C files carry this MIT notice; hacl-star's repository is
@@ -564,7 +563,7 @@ url = "https://github.com/hacl-star/hacl-star/tree/4ef25b547b377dcef855db4289c6a
 files = ["third_party/licenses/hacl-star-LICENSE"]
 artifacts = ["runtime-python"]
 version_strings = [
-    { path = "crates/eryx-runtime/libs/libpython3.14.so.zst", strings = ["invalid HACL* algorithm"] },
+    { path = "crates/eryx-runtime/libs/libpython3.15.so.zst", strings = ["invalid HACL* algorithm"] },
 ]
 
 [[component]]
