@@ -8,53 +8,47 @@ import pytest
 
 
 class TestPoolCreation:
-    def test_factory_create_pool(self):
+    def test_factory_create_pool(self, sandbox_factory):
         """Factory creates a pool with default config."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=2, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=2, min_idle=1)
         stats = pool.stats()
         assert stats.total == 1
         assert stats.idle == 1
         pool.close()
 
-    def test_pool_custom_config(self):
+    def test_pool_custom_config(self, sandbox_factory):
         """Pool respects custom config."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=3, min_idle=2)
+        pool = sandbox_factory.create_pool(max_size=3, min_idle=2)
         stats = pool.stats()
         assert stats.total == 2
         pool.close()
 
-    def test_pool_invalid_config(self):
+    def test_pool_invalid_config(self, sandbox_factory):
         """min_idle > max_size raises."""
-        factory = eryx.SandboxFactory(cache=True)
         with pytest.raises(eryx.InitializationError):
-            factory.create_pool(max_size=1, min_idle=5)
+            sandbox_factory.create_pool(max_size=1, min_idle=5)
 
 
 class TestPoolAcquireRelease:
-    def test_basic_acquire_execute_release(self):
+    def test_basic_acquire_execute_release(self, sandbox_factory):
         """Acquire, execute, release via context manager."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=2, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=2, min_idle=1)
         with pool.acquire() as sandbox:
             result = sandbox.execute('print("hello")')
             assert result.stdout_text.strip() == "hello"
         pool.close()
 
-    def test_pool_context_manager(self):
+    def test_pool_context_manager(self, sandbox_factory):
         """Pool as context manager calls close."""
-        factory = eryx.SandboxFactory(cache=True)
-        with factory.create_pool(max_size=2, min_idle=1) as pool:
+        with sandbox_factory.create_pool(max_size=2, min_idle=1) as pool:
             with pool.acquire() as sandbox:
                 result = sandbox.execute('print(42)')
                 assert result.stdout_text.strip() == "42"
         assert pool.is_closed
 
-    def test_exclusive_leases(self):
+    def test_exclusive_leases(self, sandbox_factory):
         """Two threads get different sandboxes, execute concurrently."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=2, min_idle=2)
+        pool = sandbox_factory.create_pool(max_size=2, min_idle=2)
         results = [None, None]
 
         def worker(idx):
@@ -72,28 +66,25 @@ class TestPoolAcquireRelease:
         assert results[1] == "1"
         pool.close()
 
-    def test_pool_exhaustion_timeout(self):
+    def test_pool_exhaustion_timeout(self, sandbox_factory):
         """max_size=1, hold one lease, second acquire times out."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=1, min_idle=1, acquire_timeout_ms=200)
+        pool = sandbox_factory.create_pool(max_size=1, min_idle=1, acquire_timeout_ms=200)
         with pool.acquire() as _sandbox:
             with pytest.raises(eryx.PoolTimeoutError):
                 pool.acquire()
         pool.close()
 
-    def test_try_acquire_when_full(self):
+    def test_try_acquire_when_full(self, sandbox_factory):
         """try_acquire returns None when all sandboxes in use."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=1, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=1, min_idle=1)
         with pool.acquire() as _sandbox:
             result = pool.try_acquire()
             assert result is None
         pool.close()
 
-    def test_try_acquire_when_available(self):
+    def test_try_acquire_when_available(self, sandbox_factory):
         """try_acquire returns PooledSandbox."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=2, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=2, min_idle=1)
         sandbox = pool.try_acquire()
         assert sandbox is not None
         with sandbox:
@@ -103,18 +94,16 @@ class TestPoolAcquireRelease:
 
 
 class TestPoolLifecycle:
-    def test_close_prevents_acquire(self):
+    def test_close_prevents_acquire(self, sandbox_factory):
         """After close(), acquire raises PoolClosedError."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=2, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=2, min_idle=1)
         pool.close()
         with pytest.raises(eryx.PoolClosedError):
             pool.acquire()
 
-    def test_close_wakes_blocked_acquires(self):
+    def test_close_wakes_blocked_acquires(self, sandbox_factory):
         """Thread blocked on acquire is woken with PoolClosedError."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=1, min_idle=1, acquire_timeout_ms=30_000)
+        pool = sandbox_factory.create_pool(max_size=1, min_idle=1, acquire_timeout_ms=30_000)
         errors = []
 
         with pool.acquire() as _sandbox:
@@ -135,29 +124,26 @@ class TestPoolLifecycle:
 
         assert "closed" in errors
 
-    def test_use_after_release(self):
+    def test_use_after_release(self, sandbox_factory):
         """execute() after release raises ValueError."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=2, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=2, min_idle=1)
         with pool.acquire() as sandbox:
             sandbox.execute("pass")
         with pytest.raises(ValueError, match="released"):
             sandbox.execute("pass")
         pool.close()
 
-    def test_repeated_release(self):
+    def test_repeated_release(self, sandbox_factory):
         """release() is idempotent."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=2, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=2, min_idle=1)
         with pool.acquire() as sandbox:
             pass
         sandbox.release()
         pool.close()
 
-    def test_evict_idle(self):
+    def test_evict_idle(self, sandbox_factory):
         """evict_idle removes excess sandboxes beyond min_idle."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=3, min_idle=1, idle_timeout_ms=10)
+        pool = sandbox_factory.create_pool(max_size=3, min_idle=1, idle_timeout_ms=10)
         s1 = pool.acquire()
         s2 = pool.acquire()
         s1.release()
@@ -171,10 +157,9 @@ class TestPoolLifecycle:
 
 
 class TestPoolIsolation:
-    def test_fresh_state_across_leases(self):
+    def test_fresh_state_across_leases(self, sandbox_factory):
         """Globals from one lease don't leak to next (stateless execute)."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=1, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=1, min_idle=1)
         with pool.acquire() as sandbox:
             sandbox.execute("x = 42")
         with pool.acquire() as sandbox:
@@ -183,10 +168,9 @@ class TestPoolIsolation:
                 sandbox.execute("print(x)")
         pool.close()
 
-    def test_per_request_callbacks(self):
+    def test_per_request_callbacks(self, sandbox_factory):
         """Each lease gets its own callbacks."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=1, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=1, min_idle=1)
 
         def cb1():
             return {"from": "cb1"}
@@ -211,10 +195,9 @@ class TestPoolIsolation:
 
         pool.close()
 
-    def test_per_request_output_handlers(self):
+    def test_per_request_output_handlers(self, sandbox_factory):
         """on_stdout/on_stderr are per-lease, don't leak."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=1, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=1, min_idle=1)
         chunks1 = []
         chunks2 = []
 
@@ -234,10 +217,9 @@ class TestPoolIsolation:
 
 
 class TestPoolStats:
-    def test_stats_tracking(self):
+    def test_stats_tracking(self, sandbox_factory):
         """Stats reflect acquisitions and creations."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=3, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=3, min_idle=1)
 
         stats = pool.stats()
         assert stats.total_creations == 1
@@ -251,10 +233,9 @@ class TestPoolStats:
         assert stats.idle == 1
         pool.close()
 
-    def test_idle_count(self):
+    def test_idle_count(self, sandbox_factory):
         """idle reflects actual queue length."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=3, min_idle=1)
+        pool = sandbox_factory.create_pool(max_size=3, min_idle=1)
         assert pool.stats().idle == 1
 
         s1 = pool.acquire()
@@ -272,10 +253,9 @@ class TestPoolStats:
 
 
 class TestPoolGIL:
-    def test_other_threads_progress_during_acquire(self):
+    def test_other_threads_progress_during_acquire(self, sandbox_factory):
         """GIL is released during pool acquire wait."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(max_size=1, min_idle=1, acquire_timeout_ms=5000)
+        pool = sandbox_factory.create_pool(max_size=1, min_idle=1, acquire_timeout_ms=5000)
         progress = {"count": 0}
 
         with pool.acquire() as _sandbox:
@@ -309,11 +289,10 @@ class TestPoolGIL:
 
 
 class TestPoolNetworkAndSecrets:
-    def test_pool_network(self, http_server):
+    def test_pool_network(self, http_server, sandbox_factory):
         """Pooled sandboxes get the pool's network config."""
         host, port = http_server
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(
+        pool = sandbox_factory.create_pool(
             max_size=1,
             min_idle=1,
             network=eryx.NetConfig.permissive().allow_localhost(),
@@ -328,10 +307,9 @@ print(s.recv(12))
             assert b"HTTP/1.0 200" in sandbox.execute(code).stdout
         pool.close()
 
-    def test_pool_secrets(self):
+    def test_pool_secrets(self, sandbox_factory):
         """Pooled sandboxes see a placeholder for the pool's secrets, scrubbed by default."""
-        factory = eryx.SandboxFactory(cache=True)
-        pool = factory.create_pool(
+        pool = sandbox_factory.create_pool(
             max_size=1,
             min_idle=1,
             secrets={"TOKEN": {"value": "real-token-123"}},

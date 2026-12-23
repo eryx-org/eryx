@@ -51,7 +51,8 @@ MAX_TOTAL_PATCH_LINES = 2000
 GROUPS = {
     "windows": "Windows runners: `cargo check` of the workspace on Windows, and "
     "building pyeryx (crates/eryx-python, PyO3/maturin) and running its pytest "
-    "suite on Windows.",
+    "suite on Windows, and the runtime cache's concurrency tests (crates/eryx/src/cache.rs, "
+    "embedded.rs).",
     "macos": "macOS runners: the same two checks on macOS (arm64).",
     "docker": "Building the eryx-server Docker images (crates/eryx-server/Dockerfile, "
     "amd64 and arm64, all-languages and Python-only variants).",
