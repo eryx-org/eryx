@@ -41,7 +41,7 @@ fn test_link_runtime() -> Result<(), Box<dyn std::error::Error>> {
     let libc = decompress_zstd(&std::fs::read(libs_dir.join("libc.so.zst"))?);
     let libcxx = decompress_zstd(&std::fs::read(libs_dir.join("libc++.so.zst"))?);
     let libcxxabi = decompress_zstd(&std::fs::read(libs_dir.join("libc++abi.so.zst"))?);
-    let libpython = decompress_zstd(&std::fs::read(libs_dir.join("libpython3.14.so.zst"))?);
+    let libpython = decompress_zstd(&std::fs::read(libs_dir.join("libpython3.15.so.zst"))?);
     let wasi_clocks = decompress_zstd(&std::fs::read(
         libs_dir.join("libwasi-emulated-process-clocks.so.zst"),
     )?);
@@ -61,7 +61,7 @@ fn test_link_runtime() -> Result<(), Box<dyn std::error::Error>> {
     println!("  libc.so: {} bytes", libc.len());
     println!("  libc++.so: {} bytes", libcxx.len());
     println!("  libc++abi.so: {} bytes", libcxxabi.len());
-    println!("  libpython3.14.so: {} bytes", libpython.len());
+    println!("  libpython3.15.so: {} bytes", libpython.len());
     println!(
         "  libwasi-emulated-process-clocks.so: {} bytes",
         wasi_clocks.len()
@@ -120,7 +120,7 @@ fn test_link_runtime() -> Result<(), Box<dyn std::error::Error>> {
         .library("libc++abi.so", &libcxxabi, false)?
         .library("libc++.so", &libcxx, false)?
         // Python
-        .library("libpython3.14.so", &libpython, false)?
+        .library("libpython3.15.so", &libpython, false)?
         // Our runtime and bindings
         .library("liberyx_runtime.so", &runtime, false)?
         .library("liberyx_bindings.so", &bindings, false)?;

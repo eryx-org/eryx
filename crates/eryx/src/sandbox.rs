@@ -2625,17 +2625,17 @@ impl<R> SandboxBuilder<Python, R> {
     ///
     /// # Arguments
     ///
-    /// * `name` - The name of the .so file (e.g., "numpy/core/_multiarray_umath.cpython-314-wasm32-wasi.so")
+    /// * `name` - The name of the .so file (e.g., "numpy/core/_multiarray_umath.cpython-315-wasm32-wasi.so")
     /// * `bytes` - The raw WASM bytes of the compiled extension
     ///
     /// # Example
     ///
     /// ```rust,ignore
     /// // Load numpy native extension
-    /// let numpy_core = std::fs::read("numpy/core/_multiarray_umath.cpython-314-wasm32-wasi.so")?;
+    /// let numpy_core = std::fs::read("numpy/core/_multiarray_umath.cpython-315-wasm32-wasi.so")?;
     ///
     /// let sandbox = Sandbox::builder()
-    ///     .with_native_extension("numpy/core/_multiarray_umath.cpython-314-wasm32-wasi.so", numpy_core)
+    ///     .with_native_extension("numpy/core/_multiarray_umath.cpython-315-wasm32-wasi.so", numpy_core)
     ///     .with_site_packages("path/to/site-packages")  // For Python files
     ///     .build()?;
     ///

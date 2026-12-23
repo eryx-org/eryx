@@ -30,6 +30,7 @@ FloatingPointError
 FutureWarning
 GeneratorExit
 IOError
+ImportCycleError
 ImportError
 ImportWarning
 IndentationError
@@ -82,6 +83,7 @@ __build_class__
 __debug__
 __doc__
 __import__
+__lazy_import__
 __loader__
 __name__
 __package__
@@ -116,6 +118,7 @@ exit
 filter
 float
 format
+frozendict
 frozenset
 getattr
 globals
@@ -156,6 +159,7 @@ re
 repr
 reversed
 round
+sentinel
 set
 setattr
 slice

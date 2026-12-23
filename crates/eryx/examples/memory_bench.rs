@@ -213,7 +213,7 @@ async fn run_numpy_benchmark() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("numpy not found at /tmp/numpy");
         eprintln!("Download with:");
         eprintln!(
-            "  curl -sL https://github.com/dicej/wasi-wheels/releases/download/v0.0.2/numpy-wasi.tar.gz -o /tmp/numpy-wasi.tar.gz"
+            "  curl -fsSL https://github.com/eryx-org/eryx/releases/download/demo-assets/numpy-wasi-cp315.tar.gz -o /tmp/numpy-wasi.tar.gz"
         );
         eprintln!("  tar -xzf /tmp/numpy-wasi.tar.gz -C /tmp/");
         return Ok(());

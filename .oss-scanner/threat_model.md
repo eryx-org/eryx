@@ -3,7 +3,7 @@
 ## What this project does and where untrusted input enters
 
 Eryx runs untrusted Python, JavaScript and shell scripts inside a
-WebAssembly sandbox. Each language has its own guest component (CPython 3.14,
+WebAssembly sandbox. Each language has its own guest component (CPython 3.15,
 QuickJS and the brush shell, compiled to WASM), executed with Wasmtime. The
 host (the application embedding eryx) gives the guest capabilities
 explicitly: async callbacks, a virtual filesystem, policy-controlled TCP/TLS,

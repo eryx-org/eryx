@@ -311,7 +311,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # Exact patch version: other releases can marshal different bytecode.
-          python-version: "3.14.10"
+          python-version: "3.15.2"
 
       - name: Check stdlib bytecode is up to date
         run: scripts/compile-stdlib.sh --check
@@ -1087,7 +1087,7 @@ jobs:
       - name: Download numpy-wasi
         run: |
           curl -fSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/numpy-wasi.tar.gz" \
-            "https://github.com/eryx-org/eryx/releases/download/demo-assets/numpy-wasi.tar.gz"
+            "https://github.com/eryx-org/eryx/releases/download/demo-assets/numpy-wasi-cp315.tar.gz"
           echo "ERYX_TEST_NUMPY_WASI=$RUNNER_TEMP/numpy-wasi.tar.gz" >> "$GITHUB_ENV"
 
       - name: Install protoc
@@ -2342,7 +2342,7 @@ jobs:
           curl -fSL --retry 5 --retry-all-errors -o examples/humanize-4.15.0-py3-none-any.whl \
             "https://files.pythonhosted.org/packages/c5/7b/bca5613a0c3b542420cf92bd5e5fb8ebd5435ce1011a091f66bb7693285e/humanize-4.15.0-py3-none-any.whl"
           curl -fSL --retry 5 --retry-all-errors -o examples/numpy-wasi.tar.gz \
-            "https://github.com/eryx-org/eryx/releases/download/demo-assets/numpy-wasi.tar.gz"
+            "https://github.com/eryx-org/eryx/releases/download/demo-assets/numpy-wasi-cp315.tar.gz"
           ls -lh examples/
 
       - name: Install eryx dependencies
