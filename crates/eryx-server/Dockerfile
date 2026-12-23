@@ -2,8 +2,8 @@
 #
 # Build arg: "default" precompiles the runtime-<language>.wasm components in
 # crates/eryx-runtime/ (python, javascript and shell), "custom" uses pre-built
-# .cwasm files. CI uses RUNTIME_SOURCE=custom with the build-runtime-* artifacts
-# on amd64; those cwasms are x86-64 only, so arm64 uses "default".
+# .cwasm files. CI uses RUNTIME_SOURCE=custom with the build-runtime-* artifacts,
+# which must be for the image's architecture.
 ARG RUNTIME_SOURCE=default
 # The guest languages to build in, comma-separated. Python is always
 # included; with only `python` the image is Python-only, without the
@@ -56,8 +56,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
   --mount=type=cache,id=eryx-precompile-target,sharing=locked,target=/build/target \
   cpu="${ERYX_CPU_FEATURES:-$([ "$TARGETARCH" = arm64 ] && echo baseline || echo x86-64-v3)}" \
   && find Cargo.toml Cargo.lock crates -type f -exec touch {} + \
-  && ERYX_PRECOMPILE_BOOTSTRAP=1 \
-  cargo run --release -p eryx-precompile -- compile \
+  && ERYX_PRECOMPILE_BOOTSTRAP=1 cargo build --release -p eryx-precompile \
+  && cp target/release/eryx-precompile /usr/local/bin/ \
+  && eryx-precompile compile \
   crates/eryx-runtime/runtime-python.wasm \
   --language python \
   --preinit \
@@ -69,16 +70,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # The JavaScript and shell runtimes have no preinit. The shell also embeds
 # coreutils (the eryx `coreutils` feature), from crates/eryx-runtime/coreutils.wasm
 # (`mise run build-coreutils`).
-# Same package and features as the step above, so the same (locked) cache,
-# with the sources it touched.
+# It runs the step above's binary: eryx's build script watches the .cwasm files
+# this writes, so `cargo run` would rebuild eryx for each of them.
 ARG ERYX_LANGUAGES
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-  --mount=type=cache,id=eryx-precompile-target,sharing=locked,target=/build/target \
-  cpu="${ERYX_CPU_FEATURES:-$([ "$TARGETARCH" = arm64 ] && echo baseline || echo x86-64-v3)}"; \
+RUN cpu="${ERYX_CPU_FEATURES:-$([ "$TARGETARCH" = arm64 ] && echo baseline || echo x86-64-v3)}"; \
   for lang in ${ERYX_LANGUAGES//,/ }; do \
   [ "$lang" = python ] && continue; \
-  ERYX_PRECOMPILE_BOOTSTRAP=1 \
-  cargo run --release -p eryx-precompile -- compile \
+  eryx-precompile compile \
   "crates/eryx-runtime/runtime-$lang.wasm" \
   --language "$lang" \
   --cpu-features "$cpu" \
@@ -86,8 +84,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
   --no-verify || exit 1; \
   done; \
   case ",$ERYX_LANGUAGES," in *,shell,*) \
-  ERYX_PRECOMPILE_BOOTSTRAP=1 \
-  cargo run --release -p eryx-precompile -- compile \
+  eryx-precompile compile \
   crates/eryx-runtime/coreutils.wasm \
   --cpu-features "$cpu" \
   --output crates/eryx-runtime/coreutils.cwasm \
