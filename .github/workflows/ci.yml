@@ -342,6 +342,11 @@ jobs:
         id: lock
         run: echo "hash=$(scripts/lock-closure-hash.py eryx-guest-python eryx-runtime wasmtime)" >> "$GITHUB_OUTPUT"
 
+      # Likewise all of mise.toml, on a bump of a tool the build doesn't use.
+      - name: Hash the mise.toml entries it builds from
+        id: mise
+        run: echo "hash=$(scripts/mise-inputs-hash.py build-runtime-python update-prebuilt setup-eryx-runtime-tests)" >> "$GITHUB_OUTPUT"
+
       - name: Cache WASM runtime artifacts
         id: wasm-cache
         # Skipped on tag builds (see the note on `on.push.tags`); the cache-hit
@@ -356,6 +361,7 @@ jobs:
             crates/eryx-runtime/runtime-python.cwasm
             crates/eryx-runtime/runtime-windows.cwasm
             crates/eryx-runtime/runtime-macos.cwasm
+            crates/eryx-runtime/runtime-linux-arm64.cwasm
             crates/eryx-runtime/prebuilt/
             crates/eryx-guest-python/target/liberyx_runtime.so
           # NOTE: this key does not cover the cwasm's CPU-feature configuration,
@@ -369,8 +375,9 @@ jobs:
           # crates/eryx/src/wasm.rs). The version itself comes from Cargo.toml,
           # which the key covers. v7 -> v8: the engine enables the component
           # model's more async builtins (#816). v8 -> v9: runtimes carry their
-          # guest-sources hash, so a stale one fails to load.
-          key: wasm-runtime-v9-${{ hashFiles('crates/eryx-guest-python/src/**', 'crates/eryx-guest-call/**', 'crates/eryx-guest-python/clock_stubs.c', 'crates/eryx-guest-python/Cargo.toml', 'crates/wit-dylib-ffi/**', 'crates/eryx-runtime/build.rs', 'crates/eryx-runtime/src/**', 'crates/eryx-runtime/wit/**', 'crates/eryx-runtime/libs/*.zst', 'Cargo.toml', 'mise.toml', 'rust-toolchain.toml') }}-${{ steps.lock.outputs.hash }}
+          # guest-sources hash, so a stale one fails to load. v9 -> v10: the Linux
+          # arm64 cwasm.
+          key: wasm-runtime-v10-${{ hashFiles('crates/eryx-guest-python/src/**', 'crates/eryx-guest-call/**', 'crates/eryx-guest-python/clock_stubs.c', 'crates/eryx-guest-python/Cargo.toml', 'crates/wit-dylib-ffi/**', 'crates/eryx-runtime/build.rs', 'crates/eryx-runtime/src/**', 'crates/eryx-runtime/wit/**', 'crates/eryx-runtime/libs/*.zst', 'Cargo.toml', 'rust-toolchain.toml') }}-${{ steps.mise.outputs.hash }}-${{ steps.lock.outputs.hash }}
 
       - name: Touch cached artifacts
         if: steps.wasm-cache.outputs.cache-hit == 'true'
@@ -380,6 +387,7 @@ jobs:
           touch crates/eryx-runtime/runtime-python.cwasm
           touch crates/eryx-runtime/runtime-windows.cwasm
           touch crates/eryx-runtime/runtime-macos.cwasm
+          touch crates/eryx-runtime/runtime-linux-arm64.cwasm
           touch crates/eryx-runtime/prebuilt/*
           touch crates/eryx-guest-python/target/liberyx_runtime.so
 
@@ -393,6 +401,7 @@ jobs:
             crates/eryx-runtime/runtime-python.cwasm
             crates/eryx-runtime/runtime-windows.cwasm
             crates/eryx-runtime/runtime-macos.cwasm
+            crates/eryx-runtime/runtime-linux-arm64.cwasm
             crates/eryx-runtime/prebuilt/
             crates/eryx-guest-python/target/liberyx_runtime.so
           retention-days: 1
@@ -466,6 +475,10 @@ jobs:
           ERYX_CPU_FEATURES=baseline cargo run -p eryx --example precompile --features preinit --release -- \
             --target aarch64-apple-darwin \
             --output crates/eryx-runtime/runtime-macos.cwasm
+          # And the arm64 server images.
+          ERYX_CPU_FEATURES=baseline cargo run -p eryx --example precompile --features preinit --release -- \
+            --target aarch64-unknown-linux-gnu \
+            --output crates/eryx-runtime/runtime-linux-arm64.cwasm
         env:
           ERYX_PRECOMPILE_BOOTSTRAP: "1"
           # Use x86-64-v2 for portable cwasm across runner types
@@ -482,6 +495,7 @@ jobs:
             crates/eryx-runtime/runtime-python.cwasm
             crates/eryx-runtime/runtime-windows.cwasm
             crates/eryx-runtime/runtime-macos.cwasm
+            crates/eryx-runtime/runtime-linux-arm64.cwasm
             crates/eryx-runtime/prebuilt/
             crates/eryx-guest-python/target/liberyx_runtime.so
           key: ${{ steps.wasm-cache.outputs.cache-primary-key }}
@@ -496,6 +510,7 @@ jobs:
             crates/eryx-runtime/runtime-python.cwasm
             crates/eryx-runtime/runtime-windows.cwasm
             crates/eryx-runtime/runtime-macos.cwasm
+            crates/eryx-runtime/runtime-linux-arm64.cwasm
             crates/eryx-runtime/prebuilt/
             crates/eryx-guest-python/target/liberyx_runtime.so
           retention-days: 1
@@ -503,7 +518,7 @@ jobs:
   # Build and precompile the JavaScript guest runtime. It has its own cache key,
   # over only what it is built from, so changing another guest doesn't
   # rebuild it. Also cross-compiles the Windows and macOS cwasms the
-  # pyeryx jobs embed.
+  # pyeryx jobs embed, and the arm64 ones for the server images.
   build-runtime-javascript:
     name: Build JavaScript runtime
     runs-on: ubuntu-latest
@@ -528,6 +543,11 @@ jobs:
         id: lock
         run: echo "hash=$(scripts/lock-closure-hash.py eryx-guest-js eryx-runtime wasmtime)" >> "$GITHUB_OUTPUT"
 
+      # Likewise all of mise.toml, on a bump of a tool the build doesn't use.
+      - name: Hash the mise.toml entries it builds from
+        id: mise
+        run: echo "hash=$(scripts/mise-inputs-hash.py build-runtime-javascript)" >> "$GITHUB_OUTPUT"
+
       - name: Cache JavaScript runtime
         id: wasm-cache
         # See the Python runtime's cache step for the tag-build caveats.
@@ -539,11 +559,13 @@ jobs:
             crates/eryx-runtime/runtime-javascript.cwasm
             crates/eryx-runtime/runtime-javascript-windows.cwasm
             crates/eryx-runtime/runtime-javascript-macos.cwasm
+            crates/eryx-runtime/runtime-javascript-linux-arm64.cwasm
           # As with the Python key, the cwasm's engine and CPU-feature settings
           # aren't covered: bump the prefix when they change. v1 -> v2: v1
           # cwasms were built without the CPU presets (host features). v3 -> v4:
           # more async builtins (#816). v4 -> v5: the guest-sources hash.
-          key: wasm-runtime-javascript-v5-${{ hashFiles('crates/eryx-guest-js/**', 'crates/eryx/examples/precompile.rs', 'crates/eryx-runtime/src/preinit.rs', 'crates/eryx-guest-call/**', 'crates/eryx-guest-python/clock_stubs.c', 'crates/wit-dylib-ffi/**', 'crates/eryx-runtime/build.rs', 'crates/eryx-runtime/wit/**', 'crates/eryx-runtime/libs/*.zst', 'Cargo.toml', 'mise.toml', 'rust-toolchain.toml') }}-${{ steps.lock.outputs.hash }}
+          # v5 -> v6: the Linux arm64 cwasm.
+          key: wasm-runtime-javascript-v6-${{ hashFiles('crates/eryx-guest-js/**', 'crates/eryx/examples/precompile.rs', 'crates/eryx-runtime/src/preinit.rs', 'crates/eryx-guest-call/**', 'crates/eryx-guest-python/clock_stubs.c', 'crates/wit-dylib-ffi/**', 'crates/eryx-runtime/build.rs', 'crates/eryx-runtime/wit/**', 'crates/eryx-runtime/libs/*.zst', 'Cargo.toml', 'rust-toolchain.toml') }}-${{ steps.mise.outputs.hash }}-${{ steps.lock.outputs.hash }}
 
       - uses: ./.github/actions/setup-rust
         if: steps.wasm-cache.outputs.cache-hit != 'true'
@@ -579,6 +601,8 @@ jobs:
           # aarch64 has no psABI presets, so "baseline" is the portable setting.
           compile baseline --target aarch64-apple-darwin \
             --output crates/eryx-runtime/runtime-javascript-macos.cwasm
+          compile baseline --target aarch64-unknown-linux-gnu \
+            --output crates/eryx-runtime/runtime-javascript-linux-arm64.cwasm
         env:
           ERYX_PRECOMPILE_BOOTSTRAP: "1"
 
@@ -593,6 +617,7 @@ jobs:
             crates/eryx-runtime/runtime-javascript.cwasm
             crates/eryx-runtime/runtime-javascript-windows.cwasm
             crates/eryx-runtime/runtime-javascript-macos.cwasm
+            crates/eryx-runtime/runtime-javascript-linux-arm64.cwasm
           key: ${{ steps.wasm-cache.outputs.cache-primary-key }}
 
       - name: Upload JavaScript runtime
@@ -605,7 +630,7 @@ jobs:
   # Build and precompile the shell guest runtime. It has its own cache key,
   # over only what it is built from, so changing another guest doesn't
   # rebuild it. Also cross-compiles the Windows and macOS cwasms the
-  # pyeryx jobs embed.
+  # pyeryx jobs embed, and the arm64 ones for the server images.
   build-runtime-shell:
     name: Build shell runtime
     runs-on: ubuntu-latest
@@ -625,6 +650,11 @@ jobs:
         with:
           persist-credentials: false
 
+      # All of mise.toml would bust this key on a bump of a tool the build doesn't use.
+      - name: Hash the mise.toml entries it builds from
+        id: mise
+        run: echo "hash=$(scripts/mise-inputs-hash.py build-runtime-shell build-coreutils)" >> "$GITHUB_OUTPUT"
+
       - name: Cache shell runtime
         id: wasm-cache
         # See the Python runtime's cache step for the tag-build caveats.
@@ -636,10 +666,12 @@ jobs:
             crates/eryx-runtime/runtime-shell.cwasm
             crates/eryx-runtime/runtime-shell-windows.cwasm
             crates/eryx-runtime/runtime-shell-macos.cwasm
+            crates/eryx-runtime/runtime-shell-linux-arm64.cwasm
             crates/eryx-runtime/coreutils.wasm
             crates/eryx-runtime/coreutils.cwasm
             crates/eryx-runtime/coreutils-windows.cwasm
             crates/eryx-runtime/coreutils-macos.cwasm
+            crates/eryx-runtime/coreutils-linux-arm64.cwasm
           # As with the Python key, the cwasm's engine and CPU-feature settings
           # aren't covered: bump the prefix when they change. v1 -> v2: v1
           # cwasms were built without the CPU presets (host features). v2 -> v3:
@@ -648,8 +680,8 @@ jobs:
           # coreutils.cwasm carries its instance-metadata stamp (#942). v6 -> v7:
           # the guest-sources hash. v7 -> v8: the precompile example stamps
           # coreutils.cwasm too (it never had, so v7's were unstamped). v8 -> v9:
-          # coreutils.wasm too, which the arm64 Docker build precompiles.
-          key: wasm-runtime-shell-v9-${{ hashFiles('crates/eryx-guest-shell/**', 'crates/eryx-runtime/wit/**', 'clis/coreutils.toml', 'clis/patches/patch-uucore-wasip2.sh', 'crates/eryx-build/**', 'Cargo.toml', 'mise.toml', 'rust-toolchain.toml') }}
+          # coreutils.wasm too. v9 -> v10: the Linux arm64 cwasms.
+          key: wasm-runtime-shell-v10-${{ hashFiles('crates/eryx-guest-shell/**', 'crates/eryx-runtime/wit/**', 'clis/coreutils.toml', 'clis/patches/patch-uucore-wasip2.sh', 'crates/eryx-build/**', 'Cargo.toml', 'rust-toolchain.toml') }}-${{ steps.mise.outputs.hash }}
 
       - uses: ./.github/actions/setup-rust
         if: steps.wasm-cache.outputs.cache-hit != 'true'
@@ -686,6 +718,8 @@ jobs:
           # aarch64 has no psABI presets, so "baseline" is the portable setting.
           compile baseline --target aarch64-apple-darwin \
             --output crates/eryx-runtime/runtime-shell-macos.cwasm
+          compile baseline --target aarch64-unknown-linux-gnu \
+            --output crates/eryx-runtime/runtime-shell-linux-arm64.cwasm
 
           # The shell's embedded commands (the `coreutils` feature): built from
           # clis/coreutils.toml, precompiled like the runtime but as a command.
@@ -696,6 +730,8 @@ jobs:
             --output crates/eryx-runtime/coreutils-windows.cwasm
           compile baseline --target aarch64-apple-darwin \
             --output crates/eryx-runtime/coreutils-macos.cwasm
+          compile baseline --target aarch64-unknown-linux-gnu \
+            --output crates/eryx-runtime/coreutils-linux-arm64.cwasm
         env:
           ERYX_PRECOMPILE_BOOTSTRAP: "1"
 
@@ -710,10 +746,12 @@ jobs:
             crates/eryx-runtime/runtime-shell.cwasm
             crates/eryx-runtime/runtime-shell-windows.cwasm
             crates/eryx-runtime/runtime-shell-macos.cwasm
+            crates/eryx-runtime/runtime-shell-linux-arm64.cwasm
             crates/eryx-runtime/coreutils.wasm
             crates/eryx-runtime/coreutils.cwasm
             crates/eryx-runtime/coreutils-windows.cwasm
             crates/eryx-runtime/coreutils-macos.cwasm
+            crates/eryx-runtime/coreutils-linux-arm64.cwasm
           key: ${{ steps.wasm-cache.outputs.cache-primary-key }}
 
       - name: Upload shell runtime
@@ -853,6 +891,11 @@ jobs:
         id: lock
         run: echo "hash=$(scripts/lock-closure-hash.py wasmtime)" >> "$GITHUB_OUTPUT"
 
+      # Likewise all of mise.toml, on a bump of a tool the build doesn't use.
+      - name: Hash the mise.toml entries it builds from
+        id: mise
+        run: echo "hash=$(scripts/mise-inputs-hash.py test-bundler)" >> "$GITHUB_OUTPUT"
+
       - name: Cache bundler
         id: wasm-cache
         # See the Python runtime's cache step for the tag-build caveats.
@@ -869,7 +912,7 @@ jobs:
           # async builtins (#816). v2 -> v3: the instance-metadata stamp (#942).
           # v3 -> v4: v3's were still unstamped (the precompile example didn't
           # stamp commands; precompiling does now, and the example checks it).
-          key: wasm-bundler-v4-${{ hashFiles('crates/eryx-bundler/src/**', 'crates/eryx-bundler/vendor/**', 'crates/eryx-bundler/tests/**', 'crates/eryx-bundler/Cargo.*', 'crates/eryx-bundler/smoke.sh', 'Cargo.toml', 'mise.toml', 'rust-toolchain.toml') }}-${{ steps.lock.outputs.hash }}
+          key: wasm-bundler-v4-${{ hashFiles('crates/eryx-bundler/src/**', 'crates/eryx-bundler/vendor/**', 'crates/eryx-bundler/tests/**', 'crates/eryx-bundler/Cargo.*', 'crates/eryx-bundler/smoke.sh', 'Cargo.toml', 'rust-toolchain.toml') }}-${{ steps.mise.outputs.hash }}-${{ steps.lock.outputs.hash }}
 
       - uses: ./.github/actions/setup-rust
         if: steps.wasm-cache.outputs.cache-hit != 'true'
@@ -1732,8 +1775,12 @@ jobs:
           rustup default "$RUST_VERSION"
 
       - name: Configure Rust cache
+        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Shared with runtime-cache-windows, which only restores it: the
+          # 10 GB repo limit has no room for another Windows entry.
+          shared-key: windows-release
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           prefix-key: v2
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/multi-guest' }}
@@ -1759,13 +1806,13 @@ jobs:
           maturin develop --release
           uv export --extra dev --no-dev --no-hashes --no-emit-project --frozen | uv pip install -r -
 
-      # Windows file-sharing rules make concurrent use of the runtime cache
-      # fail where POSIX would work (#850), and these tests run nowhere else on
-      # Windows. The test build has its own features and dev-dependencies, so
-      # it doesn't reuse maturin's build above; rust-cache covers it instead.
-      - name: Run runtime cache concurrency tests
-        shell: bash
-        run: cargo test --release -p eryx --features embedded --lib -- concurrent
+      # Its features and dev-dependencies differ from maturin's build above, so
+      # build them too whenever this job is about to save the shared entry.
+      - name: Build runtime-cache-windows's dependencies for the shared cache
+        if: >-
+          steps.rust-cache.outputs.cache-hit != 'true'
+          && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/multi-guest')
+        run: cargo test --release -p eryx --features embedded --lib --no-run
 
       - name: Run Python tests
         shell: bash
@@ -1773,6 +1820,69 @@ jobs:
         run: |
           source ../../.venv/Scripts/activate
           pytest tests/ -v -n auto
+
+  # Windows file-sharing rules make concurrent use of the runtime cache fail
+  # where POSIX would work (#850), and these tests run nowhere else on Windows.
+  # A job of its own because it shares no build with the Python bindings'.
+  runtime-cache-windows:
+    name: Runtime Cache (Windows)
+    runs-on: windows-latest
+    needs: [changes, build-runtime-python]
+    if: >-
+      needs.changes.outputs.full == 'true'
+      && (github.event_name == 'push'
+      || needs.changes.outputs.core == 'true')
+      && needs.changes.outputs.gate-windows != 'false'
+    env:
+      # As in python-bindings-windows, whose cache entry this reads: rust-cache's
+      # key covers it.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download WASM artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasm-runtime
+          path: crates/
+
+      - name: Mark WASM artifacts as current
+        shell: bash
+        run: |
+          touch crates/eryx-runtime/runtime-python.wasm
+          touch crates/eryx-runtime/prebuilt/*
+
+      - name: Use the Windows cwasms
+        shell: bash
+        run: |
+          # Cross-compiled by build-runtime-python; embedded by the eryx build.
+          mv crates/eryx-runtime/runtime-windows.cwasm crates/eryx-runtime/runtime-python.cwasm
+          touch crates/eryx-runtime/*.cwasm
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          RUST_VERSION=$(sed -n 's/^rust = { version = "\([^"]*\)".*/\1/p' mise.toml)
+          if [ -z "$RUST_VERSION" ]; then
+            echo "could not read the rust pin from mise.toml" >&2
+            exit 1
+          fi
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - name: Configure Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Saved by python-bindings-windows.
+          shared-key: windows-release
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          prefix-key: v2
+          save-if: false
+
+      - name: Run runtime cache concurrency tests
+        run: cargo test --release -p eryx --features embedded --lib -- concurrent
 
   # Test Python bindings on macOS. Wasmtime's trap handling differs there
   # (Mach ports vs Unix signals), which broke forked children (test_fork.py)
@@ -2301,10 +2411,10 @@ jobs:
 
   # Build Docker images for the gRPC server, for linux/amd64 and linux/arm64,
   # each natively on its own runner (QEMU is far too slow for these builds).
-  # amd64 uses the pre-built runtime-python.cwasm from build-runtime-python to
-  # skip the expensive WASM precompilation step inside Docker. Those cwasms are
-  # x86-64 only, so arm64 precompiles the runtime-<language>.wasm files from the
-  # same artifacts inside Docker (RUNTIME_SOURCE=default). Pull requests only
+  # Both use the cwasms the build-runtime-* jobs precompiled for their
+  # architecture (RUNTIME_SOURCE=custom), to skip the expensive WASM
+  # precompilation inside Docker; release-dry-run.yml covers that path
+  # (RUNTIME_SOURCE=default). Pull requests only
   # build; main and release tags push each platform's image by digest, and
   # docker-manifest tags the multi-platform image made from them.
   # The Python-only server image (ERYX_LANGUAGES=python): reports its size,
@@ -2332,13 +2442,8 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-latest
-            runtime-source: custom
-            cpu-features: x86-64-v2
-          # No cpu-features: an empty ERYX_CPU_FEATURES takes the Dockerfile's
-          # per-architecture default, "baseline" on arm64.
           - arch: arm64
             runner: ubuntu-26.04-arm
-            runtime-source: default
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2350,17 +2455,16 @@ jobs:
           name: wasm-runtime
           path: crates/
 
-      # arm64 precompiles every runtime itself, so it drops the x86-64 cwasms:
-      # one the image's precompile stage skipped would otherwise be embedded.
-      - name: Prepare the cwasms for Docker build context
-        env:
-          RUNTIME_SOURCE: ${{ matrix.runtime-source }}
+      # One left as x86-64 would be embedded all the same and fail at run time.
+      - name: Use the arm64 cwasms
+        if: matrix.arch == 'arm64'
+        working-directory: crates/eryx-runtime
         run: |
-          if [ "$RUNTIME_SOURCE" = custom ]; then
-            cp crates/eryx-runtime/runtime-python.cwasm crates/eryx-server/runtime-python.cwasm
-          else
-            rm -f crates/eryx-runtime/*.cwasm
-          fi
+          mv runtime-linux-arm64.cwasm runtime-python.cwasm
+          readelf -h runtime-python.cwasm | grep -q AArch64
+
+      - name: Prepare the Python cwasm for Docker build context
+        run: cp crates/eryx-runtime/runtime-python.cwasm crates/eryx-server/runtime-python.cwasm
 
       - name: Log in to Docker Hub
         if: env.PUBLISH == 'true'
@@ -2395,9 +2499,8 @@ jobs:
           file: crates/eryx-server/Dockerfile
           platforms: linux/${{ matrix.arch }}
           build-args: |
-            RUNTIME_SOURCE=${{ matrix.runtime-source }}
+            RUNTIME_SOURCE=custom
             RUNTIME_CWASM=crates/eryx-server/runtime-python.cwasm
-            ERYX_CPU_FEATURES=${{ matrix.cpu-features }}
             ERYX_LANGUAGES=python
           # Push or load, never both: some BuildKit versions refuse the pair
           # (docker/build-push-action#727). The bare local tag is only for the
@@ -2414,6 +2517,24 @@ jobs:
         run: |
           size=$(docker image inspect eryx-server:python-only | jq '.[0].Size')
           echo "Python-only $ARCH image size: $size bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The arm64 runtime was cross-compiled, so check that it runs.
+      - name: Execute Python in the image
+        if: env.PUBLISH != 'true'
+        run: |
+          docker run -d --name eryx -p 50051:50051 eryx-server:python-only
+          trap 'docker logs eryx; docker rm -f eryx' EXIT
+          for _ in $(seq 30); do
+            (exec 3<>/dev/tcp/127.0.0.1/50051) 2>/dev/null && break
+            sleep 2
+          done
+          out=$(docker run --rm --network host -v "$PWD/crates/eryx-server/proto:/proto:ro" \
+            fullstorydev/grpcurl:v1.9.3 -plaintext -import-path /proto -proto eryx/v1/eryx.proto \
+            -d '{"execute_request": {"code": "print(6 * 7)", "language": "LANGUAGE_PYTHON"}}' \
+            localhost:50051 eryx.v1.Eryx/Execute 2>&1) || true
+          echo "$out"
+          # "NDIK" is base64 for "42\n".
+          grep -Eq '"stdout": *"NDIK"' <<<"$out"
 
       - name: Export digest
         if: env.PUBLISH == 'true'
@@ -2454,11 +2575,8 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-latest
-            runtime-source: custom
-            cpu-features: x86-64-v2
           - arch: arm64
             runner: ubuntu-26.04-arm
-            runtime-source: default
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2470,7 +2588,6 @@ jobs:
           name: wasm-runtime
           path: crates/
 
-      # The cwasms (amd64), or the .wasm files they're precompiled from (arm64).
       - name: Download guest runtimes
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2478,17 +2595,23 @@ jobs:
           merge-multiple: true
           path: crates/eryx-runtime/
 
-      # arm64 precompiles every runtime itself, so it drops the x86-64 cwasms:
-      # one the image's precompile stage skipped would otherwise be embedded.
-      - name: Prepare the cwasms for Docker build context
-        env:
-          RUNTIME_SOURCE: ${{ matrix.runtime-source }}
+      # One left as x86-64 would be embedded all the same and fail at run time.
+      - name: Use the arm64 cwasms
+        if: matrix.arch == 'arm64'
+        working-directory: crates/eryx-runtime
         run: |
-          if [ "$RUNTIME_SOURCE" = custom ]; then
-            cp crates/eryx-runtime/runtime-python.cwasm crates/eryx-server/runtime-python.cwasm
-          else
-            rm -f crates/eryx-runtime/*.cwasm
-          fi
+          mv runtime-linux-arm64.cwasm runtime-python.cwasm
+          for name in runtime-javascript runtime-shell coreutils; do
+            mv "$name-linux-arm64.cwasm" "$name.cwasm"
+          done
+          # Not built for arm64 Linux: `env pack` loads it from setup's cache.
+          rm eryx-bundler.cwasm
+          for cwasm in runtime-python.cwasm runtime-javascript.cwasm runtime-shell.cwasm coreutils.cwasm; do
+            readelf -h "$cwasm" | grep -q AArch64 || { echo "::error::$cwasm is not for arm64"; exit 1; }
+          done
+
+      - name: Prepare the Python cwasm for Docker build context
+        run: cp crates/eryx-runtime/runtime-python.cwasm crates/eryx-server/runtime-python.cwasm
 
       - name: Log in to Docker Hub
         if: env.PUBLISH == 'true'
@@ -2522,9 +2645,8 @@ jobs:
           file: crates/eryx-server/Dockerfile
           platforms: linux/${{ matrix.arch }}
           build-args: |
-            RUNTIME_SOURCE=${{ matrix.runtime-source }}
+            RUNTIME_SOURCE=custom
             RUNTIME_CWASM=crates/eryx-server/runtime-python.cwasm
-            ERYX_CPU_FEATURES=${{ matrix.cpu-features }}
           tags: ${{ env.PUBLISH == 'true' && 'sd2k/eryx-server' || '' }}
           outputs: ${{ env.PUBLISH == 'true' && 'type=image,push-by-digest=true,name-canonical=true,push=true' || '' }}
           labels: ${{ steps.meta.outputs.labels }}
