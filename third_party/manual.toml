@@ -433,9 +433,9 @@ covers = [{ path = "crates/eryx-runtime/libs/wasi_snapshot_preview1.reactor.wasm
 
 [[component]]
 name = "wasi_snapshot_preview1 command adapter (Wasmtime)"
-version = "51.0.2"
+version = "52.0.1"
 license = "Apache-2.0 WITH LLVM-exception"
-url = "https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.2"
+url = "https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.1"
 # Adapts WASI preview 1 command modules into components (#993): the release
 # asset of the wasmtime eryx links, so a wasmtime bump fails this check until
 # the adapter is replaced with the new release's. `mise run
@@ -447,9 +447,9 @@ url = "https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.2"
 files = ["third_party/licenses/wasmtime-LICENSE"]
 artifacts = ["host"]
 crate = "wasmtime"
-crate_version = "51.0.2"
+crate_version = "52.0.1"
 update = "mise run update-preview1-adapter"
-covers = [{ path = "crates/eryx/adapters/wasi_snapshot_preview1.command.wasm", sha256 = "441be21720f376680b99bc15c03509da26368c7b28c346d24fef06e8e43dabc2" }]
+covers = [{ path = "crates/eryx/adapters/wasi_snapshot_preview1.command.wasm", sha256 = "e4ce74157b24d8cfee1c110bf43fa4b036c61483796f7fe6311d42bd818128a6" }]
 
 [[component]]
 name = "QuickJS-ng"
@@ -613,7 +613,7 @@ crate_version = "0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72"
 
 [[component]]
 name = "wit-dylib (generated bindings)"
-version = "0.263.0"
+version = "0.264.0"
 license = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
 url = "https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wit-dylib"
 # liberyx_bindings.so is code wit-dylib generates for the sandbox world, at
@@ -622,7 +622,7 @@ files = ["third_party/licenses/wasm-tools-LICENSE-Apache-2.0_WITH_LLVM-exception
 artifacts = ["runtime-python", "runtime-javascript"]
 covers = [{ path = "crates/eryx-runtime/prebuilt/liberyx_bindings.so.zst" }]
 crate = "wit-dylib"
-crate_version = "0.263.0"
+crate_version = "0.264.0"
 
 [[component]]
 name = "eryx's Python guest"

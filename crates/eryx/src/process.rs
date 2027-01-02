@@ -4470,7 +4470,12 @@ pub(crate) mod tests {
             let world = format!("package eryx:probe;\nworld probe {{ import {interface}; }}\n");
             let package = resolve.push_str("probe.wit", &world).unwrap();
             let world = resolve.select_world(&[package], Some("probe")).unwrap();
-            let mut module = wit_component_wasmtime::dummy_module(&resolve, world, abi);
+            let mut module = wit_component_wasmtime::dummy_module(
+                &resolve,
+                world,
+                abi,
+                wit_component_wasmtime::IndexType::I32,
+            );
             wit_component_wasmtime::embed_component_metadata(
                 &mut module,
                 &resolve,
