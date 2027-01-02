@@ -16,7 +16,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 eryx-diskfs = { path = "../eryx-diskfs" }
-wit-bindgen = "0.63"
+wit-bindgen = "0.64"
 
 [profile.release]
 opt-level = 3
