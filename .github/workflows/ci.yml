@@ -976,7 +976,7 @@ jobs:
       - name: Install protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
-          version: "36.2"
+          version: "37.1"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download WASM artifacts
@@ -1093,7 +1093,7 @@ jobs:
       - name: Install protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
-          version: "36.2"
+          version: "37.1"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       # No apt anywhere in this workflow, deliberately. Beyond the dpkg-lock
@@ -1388,7 +1388,7 @@ jobs:
       - name: Install protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
-          version: "36.2"
+          version: "37.1"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download WASM artifacts
