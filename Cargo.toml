@@ -99,7 +99,7 @@ tracing-error = "0.2"
 tracing-opentelemetry = "0.34"
 url = "2.5"            # redirect targets on credentialed requests
 uuid = "1"
-walkdir = "2.5"
+walkdir = "3.0"
 # Browser WASM bindings. Exact pin: must match the mise `cargo:wasm-bindgen-cli`
 # version, and lets Renovate move the =-pinned js-sys/web-sys family with it.
 wasm-bindgen = "=0.2.132"
