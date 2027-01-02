@@ -364,10 +364,14 @@ async fn the_proxy_can_be_reached_over_tls() {
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     let der = cert.cert.der().to_vec();
     let key = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![CertificateDer::from(der.clone())], key)
-        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![CertificateDer::from(der.clone())], key)
+    .unwrap();
     let (port, seen) = fake_proxy(Some(config)).await;
     let proxy = EgressProxy::new(&format!("https://127.0.0.1:{port}"))
         .unwrap()

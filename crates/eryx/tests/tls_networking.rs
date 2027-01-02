@@ -43,10 +43,14 @@ impl TestServer {
         let certs = vec![CertificateDer::from(cert_der.clone())];
         let key = PrivateKeyDer::try_from(key_der).expect("Invalid private key");
 
-        let server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("Failed to build server config");
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("default TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("Failed to build server config");
 
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
 

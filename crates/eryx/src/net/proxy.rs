@@ -443,7 +443,9 @@ impl Ca {
             .signed_by(&key, &self.issuer)
             .map_err(|e| e.to_string())?;
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-        let mut config = ServerConfig::builder()
+        let mut config = ServerConfig::builder_with_provider(super::policy::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
             .with_no_client_auth()
             .with_single_cert(vec![cert.der().clone()], key)
             .map_err(|e| e.to_string())?;
@@ -1294,7 +1296,9 @@ mod tests {
         let der = cert.cert.der().to_vec();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
         let acceptor = TlsAcceptor::from(Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(crate::net::policy::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.cert.der().clone()], key)
                 .unwrap(),
@@ -1372,9 +1376,12 @@ mod tests {
     ) -> tokio_rustls::client::TlsStream<TcpStream> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(proxy.ca_der.clone()).unwrap();
-        let mut config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut config =
+            rustls::ClientConfig::builder_with_provider(crate::net::policy::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         TlsConnector::from(Arc::new(config))
             .connect(ServerName::try_from(host.to_string()).unwrap(), stream)
@@ -2677,7 +2684,9 @@ mod tests {
         let der = cert.cert.der().to_vec();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
         let acceptor = TlsAcceptor::from(Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(crate::net::policy::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.cert.der().clone()], key)
                 .unwrap(),
@@ -2863,7 +2872,9 @@ mod tests {
         let der = cert.cert.der().to_vec();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
         let acceptor = TlsAcceptor::from(Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(crate::net::policy::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.cert.der().clone()], key)
                 .unwrap(),
@@ -2934,7 +2945,9 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["api.test".into()]).unwrap();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
         let acceptor = TlsAcceptor::from(Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(crate::net::policy::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.cert.der().clone()], key)
                 .unwrap(),
@@ -2942,7 +2955,9 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
         let connector = TlsConnector::from(Arc::new(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(crate::net::policy::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         ));

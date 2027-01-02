@@ -29,6 +29,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use rustls::ClientConfig;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
@@ -45,6 +46,20 @@ use super::{
     request_matches_rules, request_start, same_host, strip_port, switches_protocols,
 };
 use crate::secrets::SecretConfig;
+
+/// The TLS crypto provider: the one the host process installed, or else
+/// aws-lc-rs, installed as the process default as rustls itself would.
+pub(super) fn crypto_provider() -> Arc<CryptoProvider> {
+    if let Some(provider) = CryptoProvider::get_default() {
+        return Arc::clone(provider);
+    }
+    // Losing a race to install one is fine: the winner's is used.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    CryptoProvider::get_default().map_or_else(
+        || Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        Arc::clone,
+    )
+}
 
 /// A sandbox's network policy: its [`NetConfig`], its secrets, and the TLS
 /// roots it trusts.
@@ -86,7 +101,9 @@ impl NetPolicy {
             }
         }
 
-        let tls_config = ClientConfig::builder()
+        let tls_config = ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
             .with_root_certificates(root_store)
             .with_no_client_auth();
 

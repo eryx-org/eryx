@@ -600,7 +600,7 @@ crate_version = "0.47.0"
 
 [[component]]
 name = "jemalloc"
-version = "5.3.1"
+version = "5.4.0"
 license = "BSD-2-Clause"
 url = "https://github.com/jemalloc/jemalloc"
 # The C library tikv-jemalloc-sys vendors and eryx-server links as its
@@ -609,7 +609,7 @@ url = "https://github.com/jemalloc/jemalloc"
 files = ["third_party/licenses/jemalloc-COPYING"]
 artifacts = ["host"]
 crate = "tikv-jemalloc-sys"
-crate_version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
+crate_version = "0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72"
 
 [[component]]
 name = "wit-dylib (generated bindings)"
