@@ -34,8 +34,8 @@ eryx = "eryx.__main__:main"
 pyeryx = "eryx.__main__:main"
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-asyncio", "pytest-xdist", "mypy", "requests", "httpx", "mcp>=2,<2.4"]
-serve = ["mcp>=2,<2.4"]
+dev = ["pytest", "pytest-asyncio", "pytest-xdist", "mypy", "requests", "httpx", "mcp>=2,<2.5"]
+serve = ["mcp>=2,<2.5"]
 # The JavaScript and shell runtimes, which the pyeryx wheel doesn't include.
 # The versions must match pyeryx's exactly (tests/test_languages.py checks).
 javascript = ["pyeryx-runtime-javascript==0.18.0"]
