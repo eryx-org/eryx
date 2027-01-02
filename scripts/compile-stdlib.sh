@@ -5,7 +5,7 @@
 # own .pyc files; without these, every import outside the pre-init snapshot
 # recompiles from source and burns fuel (#727).
 #
-# Run this after changing the stdlib contents, with a python3.14 on PATH (the
+# Run this after changing the stdlib contents, with a python3.15 on PATH (the
 # .pyc magic number must match the guest's CPython, or imports silently fall
 # back to compiling). Rewrites both archives in crates/eryx/.
 #
@@ -30,20 +30,22 @@ cd "$(dirname "$0")/../crates/eryx"
 check=0
 [[ "${1:-}" == "--check" ]] && check=1
 
-PYTHON="${PYTHON:-python3.14}"
-"$PYTHON" -c 'import sys; assert sys.version_info[:2] == (3, 14), sys.version' \
-    || { echo "need CPython 3.14 (set PYTHON=...)"; exit 1; }
+PYTHON="${PYTHON:-python3.15}"
+"$PYTHON" -c 'import sys; assert sys.version_info[:2] == (3, 15), sys.version' \
+    || { echo "need CPython 3.15 (set PYTHON=...)"; exit 1; }
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 tar -I zstd -xf python-stdlib.tar.zst -C "$work"
 find "$work" -name __pycache__ -prune -exec rm -rf {} +
-# -j is pinned: marshal output differs between serial (-j 1) and parallel
-# compilation, so a machine-dependent worker count would break --check.
+# Serial (-j 1): marshal's output depends on what the compiling process has
+# compiled before, so parallel workers that split the files differently per
+# run make --check flaky (3.15's webbrowser.pyc differs about one run in
+# three with -j 4).
 # -s/-p record the in-sandbox path (/python-stdlib/...) as each file's name,
 # so the bytecode doesn't embed this temp dir and tracebacks match the guest.
-"$PYTHON" -m compileall -q -j 4 --invalidation-mode unchecked-hash \
+"$PYTHON" -m compileall -q -j 1 --invalidation-mode unchecked-hash \
     -s "$work" -p / "$work/python-stdlib"
 
 if [[ $check == 1 ]]; then

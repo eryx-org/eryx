@@ -13,12 +13,12 @@
 //! ```text
 //! ┌─────────────────────────────────────────────────────────────────────┐
 //! │                    Base Libraries (embedded)                         │
-//! │   libc.so, libpython3.14.so, liberyx_runtime.so, etc.               │
+//! │   libc.so, libpython3.15.so, liberyx_runtime.so, etc.               │
 //! └─────────────────────────────────────────────────────────────────────┘
 //!                               +
 //! ┌─────────────────────────────────────────────────────────────────────┐
 //! │                    Native Extensions (user-provided)                 │
-//! │   numpy/*.cpython-314-wasm32-wasi.so, etc.                          │
+//! │   numpy/*.cpython-315-wasm32-wasi.so, etc.                          │
 //! └─────────────────────────────────────────────────────────────────────┘
 //!                               ↓
 //!                     wit_component::Linker
@@ -36,7 +36,7 @@ use crate::link_order::BaseLibraries;
 /// A native extension to be linked into the component.
 #[derive(Debug, Clone)]
 pub struct NativeExtension {
-    /// The name of the .so file (e.g., "_multiarray_umath.cpython-314-wasm32-wasi.so")
+    /// The name of the .so file (e.g., "_multiarray_umath.cpython-315-wasm32-wasi.so")
     pub name: String,
     /// The raw WASM bytes of the .so file
     pub bytes: Vec<u8>,
@@ -69,10 +69,10 @@ pub mod base_libraries {
         "/libs/libc++abi.so.zst"
     ));
 
-    /// libpython3.14.so - Python interpreter
+    /// libpython3.15.so - Python interpreter
     pub const LIBPYTHON: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/libs/libpython3.14.so.zst"
+        "/libs/libpython3.15.so.zst"
     ));
 
     /// libwasi-emulated-mman.so - WASI memory management emulation
@@ -304,7 +304,7 @@ mod tests {
             .and_then(|v| v.strip_suffix('"'));
         assert_eq!(
             Some(crate::WHEEL_ABI),
-            sdk.map(|s| format!("cp314-wasip2-sdk{s}")).as_deref()
+            sdk.map(|s| format!("cp315-wasip2-sdk{s}")).as_deref()
         );
     }
 

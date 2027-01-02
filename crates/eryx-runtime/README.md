@@ -4,18 +4,20 @@ Python WASM runtime component for the eryx sandbox.
 
 ## CPython Version
 
-This runtime uses **CPython 3.14** compiled for WASI (WebAssembly System Interface).
+This runtime uses **CPython 3.15** compiled for WASI (WebAssembly System Interface).
 
 The WASI-compiled CPython and supporting libraries are built via the
 [componentize-py](https://github.com/bytecodealliance/componentize-py)'s own
-`cargo build` pipeline at commit `4866501` ("Update to wasi-sdk-34", the last on CPython 3.14;
-later ones moved to 3.15), which downloads and compiles CPython 3.14 from `dicej/cpython`'s
-`v3.14.0-wasi-sdk-30` source tarball against wasi-sdk-34 tools. The sysroot libs are the
-SDK's own `wasm32-wasip2` ones (`libc++`/`libc++abi` from its `noeh` directory), and every
+`cargo build` pipeline at commit `d9acde8` ("Update to WASI-SDK 35"), which takes the
+stock CPython 3.15.2 build (`ricochet/cpython`'s `v3.15.2-wasi-sdk-35` release) and
+wasi-sdk-35. The sysroot libs are the SDK's own `wasm32-wasip2` ones; `libc++`/`libc++abi`
+come from its `noeh` directory, not the `eh` one componentize-py ships, because libpython
+has no exception-handling code (C++ exceptions are #806). Every
 `.so` is stripped as componentize-py strips it (`wasm-tools strip`'s defaults) before
-`zstd -19`; stripping wasi-sdk-33's libs this way reproduced the previous vendored ones
-byte for byte. All of `libpython3.14.so` and the generic WASI sysroot libs (`libc.so`, `libc++.so`,
-`libc++abi.so`, `libwasi-emulated-*.so`) come from this single build's `OUT_DIR`, so they're
+`zstd -19`; this reproduces the libs componentize-py strips itself
+byte for byte. All of `libpython3.15.so` and the generic WASI sysroot libs (`libc.so`, `libc++.so`,
+`libc++abi.so`, `libwasi-emulated-*.so`) come from this single build (its `OUT_DIR`, and
+the wasi-sdk it downloaded there for the `noeh` libc++), so they're
 guaranteed to be built consistently against the same wasi-sdk/wasi-libc revision — mixing a
 freshly-built libc with an old libpython (or vice versa) silently breaks CPython's
 reference-counting-based object finalization (`__del__`/`gc.collect()` never fire), so these
@@ -31,7 +33,7 @@ re-vendored in lockstep with the CPython/libc bundle above.
 
 This crate builds the runtime-python.wasm component by linking together:
 - `eryx-guest-python` - Rust crate that provides the Python execution engine
-- `libpython3.14.so` - WASI-compiled CPython 3.14
+- `libpython3.15.so` - WASI-compiled CPython 3.15
 - WASI support libraries (libc, libc++, etc.)
 
 The build process uses `wit-dylib` and `wit-component` to create a fully linked WASM component.
@@ -100,7 +102,7 @@ The runtime exposes the `eryx:sandbox` world with:
 │    ↓ calls                                                  │
 │  liberyx_runtime.so (eryx-guest-python crate)               │
 │    ↓ FFI                                                    │
-│  libpython3.14.so (CPython for WASI)                        │
+│  libpython3.15.so (CPython for WASI)                        │
 │    ↓ uses                                                   │
 │  libc.so, libc++.so, WASI emulation libs                    │
 └─────────────────────────────────────────────────────────────┘

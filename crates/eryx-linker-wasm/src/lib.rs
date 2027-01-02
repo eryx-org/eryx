@@ -44,7 +44,7 @@ impl NativeExtension {
 /// * `libc` - libc.so bytes
 /// * `libcxx` - libc++.so bytes
 /// * `libcxxabi` - libc++abi.so bytes
-/// * `libpython` - libpython3.14.so bytes
+/// * `libpython` - libpython3.15.so bytes
 /// * `wasi_mman` - libwasi-emulated-mman.so bytes
 /// * `wasi_clocks` - libwasi-emulated-process-clocks.so bytes
 /// * `wasi_getpid` - libwasi-emulated-getpid.so bytes

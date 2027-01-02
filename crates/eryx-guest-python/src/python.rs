@@ -3264,6 +3264,10 @@ pub fn finalize_preinit() {
 (lambda m: m and setattr(m, 'tempdir', None))(__import__('sys').modules.get('tempfile'))",
             )
         };
+        // 3.15's traceback imports _colorize (and with it dataclasses) only
+        // when it first formats an exception: ~29ms in every fresh instance
+        // whose code raises. Import it into the snapshot too.
+        let _ = unsafe { run_in_main(c"__import__('_colorize')") };
         reset_wasi_state();
         // Pre-init executions ran with the pre-init mounts; each instance
         // restored from the snapshot must look for its own.

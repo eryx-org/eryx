@@ -1,7 +1,7 @@
 """Guards CPython object finalization inside the sandbox.
 
 These tests look like they test CPython itself, but they exist to catch a
-specific vendoring mistake: `crates/eryx-runtime/libs/libpython3.14.so` and
+specific vendoring mistake: `crates/eryx-runtime/libs/libpython3.15.so` and
 `libc.so` must be built together from the same wasi-libc revision. Mixing
 vintages links cleanly and boots fine, but silently breaks refcount-based
 finalization — `__del__` never fires, so buffered writes never flush and files

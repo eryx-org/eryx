@@ -33,7 +33,7 @@ const BASE_LIB_NAMES = [
   "libc.so.zst",
   "libc++.so.zst",
   "libc++abi.so.zst",
-  "libpython3.14.so.zst",
+  "libpython3.15.so.zst",
   "libwasi-emulated-mman.so.zst",
   "libwasi-emulated-process-clocks.so.zst",
   "libwasi-emulated-getpid.so.zst",
@@ -111,7 +111,7 @@ async function linkExtensions(
     get("libc.so"),
     get("libc++.so"),
     get("libc++abi.so"),
-    get("libpython3.14.so"),
+    get("libpython3.15.so"),
     get("libwasi-emulated-mman.so"),
     get("libwasi-emulated-process-clocks.so"),
     get("libwasi-emulated-getpid.so"),
@@ -402,7 +402,7 @@ async function setupEnvironmentAndFilesystem(): Promise<void> {
  *
  * Returns entries whose filenames end in `.so` and contain `wasm32-wasi`.
  * The `name` field is set to the full installed filesystem path (e.g.,
- * `/site-packages/numpy/core/_multiarray_umath.cpython-314-wasm32-wasi.so`)
+ * `/site-packages/numpy/core/_multiarray_umath.cpython-315-wasm32-wasi.so`)
  * because wit-component's built-in libdl uses exact string matching in
  * `dlopen()` — the name must match what Python's import system passes.
  */

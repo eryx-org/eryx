@@ -2,7 +2,7 @@ export const RUN_EXAMPLES: Record<string, { label: string; code: string }> = {
   hello: {
     label: "Hello World",
     code: `print("Hello from eryx!")
-print("Python 3.14 in WebAssembly!")`,
+print("Python 3.15 in WebAssembly!")`,
   },
   math: {
     label: "Math",

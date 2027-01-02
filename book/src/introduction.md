@@ -1,6 +1,6 @@
 # Introduction
 
-**Eryx** is a WebAssembly sandbox for running untrusted code. It runs **Python** (real CPython 3.14), **JavaScript** (QuickJS) and a **bash-compatible shell** that runs real CLI tools. It's designed for AI agents and applications that need to execute code safely, with fine-grained control over what that code can access.
+**Eryx** is a WebAssembly sandbox for running untrusted code. It runs **Python** (real CPython 3.15), **JavaScript** (QuickJS) and a **bash-compatible shell** that runs real CLI tools. It's designed for AI agents and applications that need to execute code safely, with fine-grained control over what that code can access.
 
 > **eryx** (noun): A genus of sand boas (Erycinae) — non-venomous snakes that live _in_ sand.
 > Perfect for code running inside a sandbox.
@@ -18,7 +18,7 @@ Or try it in the browser at [demo.eryx.run](https://demo.eryx.run).
 
 ### Three guest languages, one API
 
-- **Python** — The full CPython 3.14 interpreter compiled to WebAssembly, using techniques from [componentize-py](https://github.com/bytecodealliance/componentize-py). It's not a reimplementation or a subset: `json`, `sqlite3`, `pathlib`, `asyncio` and the rest of the standard library work, and you can add `.whl` and `.tar.gz` packages, including WASI builds of native extensions.
+- **Python** — The full CPython 3.15 interpreter compiled to WebAssembly, using techniques from [componentize-py](https://github.com/bytecodealliance/componentize-py). It's not a reimplementation or a subset: `json`, `sqlite3`, `pathlib`, `asyncio` and the rest of the standard library work, and you can add `.whl` and `.tar.gz` packages, including WASI builds of native extensions.
 - **JavaScript** — QuickJS (quickjs-ng), with `fetch` and `node:fs`.
 - **Shell** — A bash-compatible shell (brush), with pipelines, nested `sh` and `bash`, shebang scripts and a built-in `grep`.
 - Callbacks, resource limits, sessions and snapshots work the same way in each. See [Guest Languages](./guide/sandboxes.md#guest-languages).

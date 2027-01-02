@@ -6,7 +6,7 @@
 [![npm](https://img.shields.io/npm/v/@eryx-org/eryx.svg)](https://www.npmjs.com/package/@eryx-org/eryx)
 [![docs](https://img.shields.io/badge/docs-docs.eryx.run-blue)](https://docs.eryx.run)
 
-A WebAssembly sandbox for running untrusted code from AI agents and users: **Python** (real CPython 3.14), **JavaScript** (QuickJS), and a **bash-compatible shell** that runs real CLI tools such as coreutils, ripgrep, jq, curl, git and gh. It has memory and CPU limits, and no filesystem or network access by default. Networking and secrets are host-controlled, and async host callbacks give the access you _do_ want to allow.
+A WebAssembly sandbox for running untrusted code from AI agents and users: **Python** (real CPython 3.15), **JavaScript** (QuickJS), and a **bash-compatible shell** that runs real CLI tools such as coreutils, ripgrep, jq, curl, git and gh. It has memory and CPU limits, and no filesystem or network access by default. Networking and secrets are host-controlled, and async host callbacks give the access you _do_ want to allow.
 
 Embed it from **Rust**, **Python** or **JavaScript**, or run it as an **MCP server** or a **gRPC server**. [Try the demo](https://demo.eryx.run) or [read the docs](https://docs.eryx.run).
 
@@ -19,7 +19,7 @@ Embed it from **Rust**, **Python** or **JavaScript**, or run it as an **MCP serv
 
 ### Three guest languages, one API
 
-- **Python**: full CPython 3.14, not a subset, so the standard library and most pure-Python packages just work. Add `.whl` and `.tar.gz` packages, including WASI builds of native extensions.
+- **Python**: full CPython 3.15, not a subset, so the standard library and most pure-Python packages just work. Add `.whl` and `.tar.gz` packages, including WASI builds of native extensions.
 - **JavaScript**: QuickJS (quickjs-ng), with `fetch` and `node:fs`.
 - **Shell**: a bash-compatible shell (brush). Pipelines, nested `sh` and `bash`, and shebang scripts work, and `grep` is built in.
 - Callbacks, resource limits, sessions and snapshots work the same way in each.

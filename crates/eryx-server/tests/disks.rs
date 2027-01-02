@@ -1310,8 +1310,8 @@ except OSError as e:
 }
 
 /// A disk is as large as it was made, and the code is told when it is
-/// full: ENOSPC for a positional write, and as on a mount past its budget,
-/// EIO for one through a stream. What fitted is kept.
+/// full: ENOSPC, for a positional write and, as on a mount past its budget,
+/// for one through a stream. What fitted is kept.
 #[tokio::test]
 async fn a_full_disk_refuses_more() {
     let store = ObjectServer::start().await;
@@ -1348,7 +1348,7 @@ print(open('/mnt/v/kept').read(), os.path.getsize('/mnt/v/big'))
     .await;
     // 32 chunks, less the few that hold the filesystem's own records. The
     // write that didn't fit wrote nothing.
-    assert_eq!(stdout(&run.result), "ENOSPC 24\nEIO\nfits 1572864\n");
+    assert_eq!(stdout(&run.result), "ENOSPC 24\nENOSPC\nfits 1572864\n");
     let left = &run.result.disks[0];
     assert!(left.changed && left.error.is_empty(), "{left:?}");
     let stats = left.stats.unwrap();

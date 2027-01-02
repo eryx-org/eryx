@@ -16,7 +16,7 @@
   <div class="status error">{state.message}</div>
 {:else}
   <div class="status success">
-    Sandbox loaded in {state.loadTime}s. Ready to run Python 3.14!
+    Sandbox loaded in {state.loadTime}s. Ready to run Python 3.15!
   </div>
 {/if}
 

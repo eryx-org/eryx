@@ -566,7 +566,7 @@ fn build_python_component(manifest_dir: &Path, runtime_so: &Path) {
     let wasi_signal = read("libwasi-emulated-signal.so");
     let wasi_mman = read("libwasi-emulated-mman.so");
     let wasi_getpid = read("libwasi-emulated-getpid.so");
-    let libpython = read("libpython3.14.so");
+    let libpython = read("libpython3.15.so");
     let runtime = std::fs::read(runtime_so).expect("failed to read liberyx_runtime.so");
     let bindings = sandbox_bindings(manifest_dir, "liberyx_runtime.so");
 

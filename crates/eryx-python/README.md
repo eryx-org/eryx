@@ -2,7 +2,7 @@
 
 Python bindings for the [Eryx](https://github.com/eryx-org/eryx) sandbox - execute untrusted Python code securely inside WebAssembly, from within a Python host.
 
-Eryx runs full **CPython 3.14** (not a limited subset), with memory and CPU limits, no filesystem or network access by default, and async host callbacks for the access you _do_ want to allow. **Used in production at [Grafana](https://grafana.com/).**
+Eryx runs full **CPython 3.15** (not a limited subset), with memory and CPU limits, no filesystem or network access by default, and async host callbacks for the access you _do_ want to allow. **Used in production at [Grafana](https://grafana.com/).**
 
 ## Installation
 
@@ -57,7 +57,7 @@ print(f"Execution took {result.duration_ms:.2f}ms")
 
 ## Python Version
 
-The sandbox runs **CPython 3.14** compiled to WebAssembly (WASI). This is the same
+The sandbox runs **CPython 3.15** compiled to WebAssembly (WASI). This is the same
 Python build used by [componentize-py](https://github.com/bytecodealliance/componentize-py)
 from the Bytecode Alliance.
 

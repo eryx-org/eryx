@@ -4,7 +4,7 @@ This document outlines project-specific knowledge for AI agents (and humans) wor
 
 ## What is Eryx?
 
-Eryx is a Rust library that executes Python code in a WebAssembly sandbox with async callbacks. It embeds CPython 3.14 compiled to WASM (from [componentize-py](https://github.com/bytecodealliance/componentize-py)).
+Eryx is a Rust library that executes Python code in a WebAssembly sandbox with async callbacks. It embeds CPython 3.15 compiled to WASM (from [componentize-py](https://github.com/bytecodealliance/componentize-py)).
 
 Key capabilities:
 - Run untrusted Python code safely in a sandbox

@@ -269,7 +269,7 @@ def markupsafe_wheel():
     """
     # Use the bundled WASI wheel
     fixtures_dir = Path(__file__).parent / "fixtures"
-    wasi_wheel = fixtures_dir / "markupsafe-3.0.2-cp314-cp314-wasi_0_0_0_wasm32.whl"
+    wasi_wheel = fixtures_dir / "markupsafe-3.0.2-cp315-cp315-wasi_0_0_0_wasm32.whl"
     if not wasi_wheel.exists():
         raise RuntimeError(f"Bundled WASI wheel not found: {wasi_wheel}")
     return wasi_wheel
@@ -316,7 +316,7 @@ def _filter_pure_python_wheels(wheels: list[Path]) -> list[Path]:
     """Filter out wheels with native extensions (not compatible with sandbox).
 
     Pure Python wheels have '-py3-none-any.whl' in their filename.
-    Platform-specific wheels contain things like 'cp314-cp314-linux'.
+    Platform-specific wheels contain things like 'cp315-cp315-linux'.
     """
     pure_wheels = []
     for w in wheels:
