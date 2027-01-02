@@ -39,7 +39,7 @@ jobs:
           persist-credentials: false
 
       - name: Run DockSec
-        uses: OWASP/DockSec@d52c8e928552dc39003abda21ac6bc4662b06c39 # v2026.9.21
+        uses: OWASP/DockSec@96d5f8d7aef48b8a407efdaffab73997b36cdc4c # v2027.1.1
         with:
           dockerfile: ${{ env.DOCKERFILE }}
           scan_only: 'true'
