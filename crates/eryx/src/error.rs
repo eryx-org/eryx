@@ -215,7 +215,7 @@ pub enum ErrorKind {
     #[error("{}", incompatible_message(built_by, expected, *guest))]
     #[non_exhaustive]
     IncompatiblePrecompiled {
-        /// The version string stored in the file, e.g. `eryx 0.13.0 (wasmtime 50)`.
+        /// The version string stored in the file, e.g. `eryx 0.19.0 (wasmtime 52.0.1)`.
         /// Files from eryx releases before 0.13.0 store only wasmtime's major
         /// version.
         built_by: String,
