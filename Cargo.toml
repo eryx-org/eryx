@@ -16,7 +16,7 @@ exclude = [
 # - cargo-nextest: Fast test runner (`cargo nextest run`)
 
 [workspace.package]
-version = "0.17.1"
+version = "0.18.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -37,10 +37,10 @@ clap = { version = "^4.6.6", features = ["derive", "env"] } #unified
 criterion = { version = "0.8", features = ["async_tokio"] } # benchmarking
 crossterm = "0.29"                                          # terminal control
 dashmap = "6"                                               # concurrent maps
-eryx = { path = "crates/eryx", version = "^0.17.1" }
-eryx-macros = { path = "crates/eryx-macros", version = "^0.17.1" }
-eryx-runtime = { path = "crates/eryx-runtime", version = "^0.17.1" } #unified
-eryx-vfs = { path = "crates/eryx-vfs", version = "^0.15.0" } #unified
+eryx = { path = "crates/eryx", version = "^0.18.0" }
+eryx-macros = { path = "crates/eryx-macros", version = "^0.18.0" }
+eryx-runtime = { path = "crates/eryx-runtime", version = "^0.18.0" } #unified
+eryx-vfs = { path = "crates/eryx-vfs", version = "^0.16.0" } #unified
 # No version: eryx-disk isn't published, so nothing published may depend on
 # it (a path-only dev-dependency is dropped when a crate is packaged).
 eryx-disk = { path = "crates/eryx-disk", default-features = false }
