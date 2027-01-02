@@ -53,8 +53,8 @@ http-body = "1"
 http-body-util = "0.1"
 ipnet = "2"
 libc = "0.2"
-# Chunk compression in the disk filesystem. Its safe encoder and decoder.
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+# Chunk compression in the disk filesystem. All safe Rust.
+lz4_flex = { version = "1.0", default-features = false, features = ["std"] }
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false, features = ["http-listener"] }
 opentelemetry = "0.33"
@@ -99,7 +99,7 @@ tracing-error = "0.2"
 tracing-opentelemetry = "0.34"
 url = "2.5"            # redirect targets on credentialed requests
 uuid = "1"
-walkdir = "2.5"
+walkdir = "3.0"
 # Browser WASM bindings. Exact pin: must match the mise `cargo:wasm-bindgen-cli`
 # version, and lets Renovate move the =-pinned js-sys/web-sys family with it.
 wasm-bindgen = "=0.2.132"

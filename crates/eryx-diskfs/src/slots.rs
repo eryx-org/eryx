@@ -518,6 +518,19 @@ mod tests {
         assert_eq!(decode(&cut, 5000), Err(Errno::Io));
     }
 
+    /// Disks outlive eryx versions: a chunk lz4_flex 0.14 compressed.
+    #[test]
+    fn a_chunk_an_older_lz4_flex_wrote_still_reads() {
+        let mut stored = vec![LZ4, 136, 0, 0, 0, 255, 2];
+        stored.extend_from_slice(b"eryx disk chunk, ");
+        stored.extend_from_slice(&[17, 0, 94, 96]);
+        stored.extend_from_slice(b"hunk, ");
+        assert_eq!(
+            decode(&stored, 136).unwrap(),
+            b"eryx disk chunk, ".repeat(8)
+        );
+    }
+
     #[test]
     fn the_file_reads_back_what_was_written_across_slots_and_evictions() {
         let mut slots = Slots::open(MemoryChunks::new(GEOMETRY), 0).unwrap();
