@@ -241,7 +241,9 @@ impl Egress {
                     .add(CertificateDer::from(der.clone()))
                     .map_err(|e| format!("egress proxy root certificate: {e}"))?;
             }
-            let mut config = ClientConfig::builder()
+            let mut config = ClientConfig::builder_with_provider(super::policy::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             config.alpn_protocols = vec![b"http/1.1".to_vec()];

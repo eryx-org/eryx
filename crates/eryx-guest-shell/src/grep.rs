@@ -741,7 +741,7 @@ impl Opts {
                     'o' => opts.only_matching = true,
                     'a' => opts.text = true,
                     'I' => opts.skip_binary = true,
-                    'A' | 'B' | 'C' => {
+                    'A'..='C' => {
                         let n = Some(parse_context(&value()?)?);
                         match c {
                             'A' => opts.after = n,
