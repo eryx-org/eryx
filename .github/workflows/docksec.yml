@@ -39,7 +39,7 @@ jobs:
           persist-credentials: false
 
       - name: Run DockSec
-        uses: OWASP/DockSec@5781c2948de174858d69dc3ceb4ec6ee01a558dc # v2026.12.30
+        uses: OWASP/DockSec@96d5f8d7aef48b8a407efdaffab73997b36cdc4c # v2027.1.1
         with:
           dockerfile: ${{ env.DOCKERFILE }}
           scan_only: 'true'
@@ -62,7 +62,7 @@ jobs:
         # upload would fail every time, turning a routine fork contribution into a red
         # required check. Skip it there instead of forcing a failure.
         if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: sarif-out
           category: docksec
