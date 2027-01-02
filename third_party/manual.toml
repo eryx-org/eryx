@@ -433,9 +433,9 @@ covers = [{ path = "crates/eryx-runtime/libs/wasi_snapshot_preview1.reactor.wasm
 
 [[component]]
 name = "wasi_snapshot_preview1 command adapter (Wasmtime)"
-version = "51.0.0"
+version = "51.0.2"
 license = "Apache-2.0 WITH LLVM-exception"
-url = "https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.0"
+url = "https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.2"
 # Adapts WASI preview 1 command modules into components (#993): the release
 # asset of the wasmtime eryx links, so a wasmtime bump fails this check until
 # the adapter is replaced with the new release's. `mise run
@@ -447,9 +447,9 @@ url = "https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.0"
 files = ["third_party/licenses/wasmtime-LICENSE"]
 artifacts = ["host"]
 crate = "wasmtime"
-crate_version = "51.0.0"
+crate_version = "51.0.2"
 update = "mise run update-preview1-adapter"
-covers = [{ path = "crates/eryx/adapters/wasi_snapshot_preview1.command.wasm", sha256 = "4e0172e3d210cd5080c08cdd1708cf272a5ea731b1121329c3e56705f5c6f91c" }]
+covers = [{ path = "crates/eryx/adapters/wasi_snapshot_preview1.command.wasm", sha256 = "441be21720f376680b99bc15c03509da26368c7b28c346d24fef06e8e43dabc2" }]
 
 [[component]]
 name = "QuickJS-ng"
