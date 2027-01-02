@@ -11,7 +11,7 @@ ARG RUNTIME_SOURCE=default
 ARG ERYX_LANGUAGES=python,javascript,shell
 
 # ---------- Stage 1: Precompile WASM runtime (only when RUNTIME_SOURCE=default) ----------
-FROM rust:1.100-bookworm AS precompile
+FROM rust:1.101-bookworm AS precompile
 
 # bash, so that ERYX_LANGUAGES splits without a pipe, and pipefail for any
 # pipe added later.
@@ -105,7 +105,7 @@ COPY ${RUNTIME_CWASM} /build/crates/eryx-runtime/runtime-python.cwasm
 FROM runtime-${RUNTIME_SOURCE} AS runtime
 
 # ---------- Stage 2: Build the server binary ----------
-FROM rust:1.100-bookworm AS builder
+FROM rust:1.101-bookworm AS builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
