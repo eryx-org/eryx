@@ -10,25 +10,21 @@
  */
 const fs = require('fs');
 
-// webpack tries to bundle the dynamic node:fs/promises import in fetchWithNode
-// and fails; mark it webpackIgnore and fall back to fetch when unavailable.
-const fsOriginal = `	if (context.fileCache.node) {
-		context.fileCache.fs = context.fileCache.fs || await import("node:fs/promises");
+// webpack can't resolve the dynamic node:fs/promises import in fetchCompile;
+// mark it webpackIgnore and fall back to fetch when unavailable.
+const fsOriginal = `		context.fileCache.fs ??= await import(moduleUrl.href);
 		return context.WebAssembly.compile(await context.fileCache.fs.readFile(url));
-	}`;
+`;
 
-const fsPatched = `	if (context.fileCache.node) {
-		if (!context.fileCache.fs) {
-			try {
-				context.fileCache.fs = await import(/* webpackIgnore: true */ "node:fs/promises");
-			} catch {
-				// Fallback for environments where node:fs/promises is unavailable
-			}
+const fsPatched = `		try {
+			context.fileCache.fs ??= await import(/* webpackIgnore: true */ moduleUrl.href);
+		} catch {
+			// Fallback for environments where node:fs/promises is unavailable
 		}
 		if (context.fileCache.fs) {
 			return context.WebAssembly.compile(await context.fileCache.fs.readFile(url));
 		}
-	}`;
+`;
 
 // One per guest language, and the shell's bundled coreutils.
 for (const path of [
