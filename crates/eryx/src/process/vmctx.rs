@@ -352,6 +352,8 @@ impl Counts {
             num_defined_tables: self.tables,
             num_defined_memories: self.memories,
             num_owned_memories: self.owned_memories,
+            // Only with memory watchpoints, which eryx never turns on.
+            num_shadow_memories: 0,
             num_defined_globals: self.globals,
             num_defined_tags: self.tags,
             num_escaped_funcs: u32::try_from(self.escaped.len()).unwrap_or(u32::MAX),

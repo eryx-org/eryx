@@ -3904,10 +3904,10 @@ impl Executor {
     const MIN_HOST_STACK: usize = 512 * 1024;
 
     /// The version string eryx stores in every precompiled component, e.g.
-    /// `eryx 0.13.0 (wasmtime 50)`.
+    /// `eryx 0.19.0 (wasmtime 52.0.1)`.
     ///
     /// wasmtime refuses to load a component whose stored string differs from
-    /// the engine's. Its default string is only wasmtime's major version, but a
+    /// the engine's. Its default string is only wasmtime's own version, but a
     /// precompiled runtime also depends on eryx's WIT interface, linked
     /// libraries and engine config, any of which can change in an eryx
     /// release. Naming the eryx version makes a stale file fail with

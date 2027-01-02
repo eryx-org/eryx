@@ -105,6 +105,7 @@
         "wasmtime",
         "wasmtime-wasi",
         "wasmtime-wasi-io",
+        "wasmtime-wasi-http",
         "wasmtime-wizer",
         // =-pinned to wasmtime's own version; see Cargo.toml.
         "wasmtime-environ",

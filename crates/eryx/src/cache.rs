@@ -309,7 +309,7 @@ fn link_environment_hash() -> [u8; 32] {
 /// not compatible across wasmtime versions.
 fn wasmtime_version() -> &'static str {
     // Taken from wasmtime itself rather than hand-maintained: its default
-    // `ModuleVersionStrategy` reports wasmtime's own `CARGO_PKG_VERSION_MAJOR`,
+    // `ModuleVersionStrategy` reports wasmtime's own version, patch included,
     // which is exactly the granularity `.cwasm` compatibility breaks at. The
     // borrow is tied to the strategy value, so leak a copy once to get the
     // `'static` string the cache key holds.

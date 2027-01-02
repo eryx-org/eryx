@@ -60,7 +60,7 @@ def _forge_other_version(path):
     keeps the same length.
     """
     data = bytearray(path.read_bytes())
-    matches = list(re.finditer(rb"eryx \d[^\x00()]* \(wasmtime \d+\)", data))
+    matches = list(re.finditer(rb"eryx \d[^\x00()]* \(wasmtime [\d.]+\)", data))
     assert len(matches) == 1, "the factory should record one eryx version"
     match = matches[0]
     assert data[match.start() - 1] == len(match.group())
