@@ -10,11 +10,11 @@ runs:
     - uses: ./.github/actions/setup-binstall
 
     - name: Install mise
-      uses: jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f # v5.9.1
+      uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
       with:
         # Pinned for reproducibility: mise-action installs the latest mise by
         # default, and an auto-upgrade to 2026.8.2 broke CI (its new aube
         # supply-chain trust gate rejected a jco transitive dep). See the
         # trust_policy_excludes note in js/mise.toml. Bump deliberately.
-        version: 2026.12.23
+        version: 2027.1.1
         cache: false # We handle caching ourselves to include ~/.rustup
