@@ -2246,8 +2246,8 @@ jobs:
         run: |
           mkdir -p deploy/latest/book
           mkdir -p "deploy/$VERSION/book"
-          cp -r book/book/* deploy/latest/book/
-          cp -r book/book/* "deploy/$VERSION/book/"
+          cp -R book/book/* deploy/latest/book/
+          cp -R book/book/* "deploy/$VERSION/book/"
           echo "docs.eryx.run" > deploy/CNAME
           cat > deploy/index.html << 'HTMLEOF'
           <!DOCTYPE html>
@@ -2461,7 +2461,7 @@ jobs:
         working-directory: crates/eryx-runtime
         run: |
           mv runtime-linux-arm64.cwasm runtime-python.cwasm
-          readelf -h runtime-python.cwasm | grep -q AArch64
+          readelf -h runtime-python.cwasm | grep AArch64
 
       - name: Prepare the Python cwasm for Docker build context
         run: cp crates/eryx-runtime/runtime-python.cwasm crates/eryx-server/runtime-python.cwasm
@@ -2607,7 +2607,7 @@ jobs:
           # Not built for arm64 Linux: `env pack` loads it from setup's cache.
           rm eryx-bundler.cwasm
           for cwasm in runtime-python.cwasm runtime-javascript.cwasm runtime-shell.cwasm coreutils.cwasm; do
-            readelf -h "$cwasm" | grep -q AArch64 || { echo "::error::$cwasm is not for arm64"; exit 1; }
+            readelf -h "$cwasm" | grep AArch64 || { echo "::error::$cwasm is not for arm64"; exit 1; }
           done
 
       - name: Prepare the Python cwasm for Docker build context
