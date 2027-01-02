@@ -54,7 +54,7 @@ http-body-util = "0.1"
 ipnet = "2"
 libc = "0.2"
 # Chunk compression in the disk filesystem. Its safe encoder and decoder.
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+lz4_flex = { version = "1.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false, features = ["http-listener"] }
 opentelemetry = "0.33"
